@@ -377,6 +377,9 @@ const state = {
   branches: {},        // nodeId → { index, count, ids }
   editing: null,       // { nodeId, parentId } 正在编辑的旧提问
   attachments: [],     // 待发送的附件（已上传到官方 Files API）
+  deepMode: false,     // 下一条消息是否走深度（hermes agent 后端）
+  deepLocked: false,   // 当前会话已绑定 hermes——永久线性深度,不可切回
+  deepPoll: null,      // 断连恢复轮询的 timer
 };
 
 const LS = {
@@ -430,6 +433,7 @@ const els = {
   keyDot: $('#keyDot'),
   toast: $('#toast'),
   btnThink: $('#btnThink'),
+  btnDeep: $('#btnDeep'),
   btnJumpLatest: $('#btnJumpLatest'),
   sourcesScrim: $('#sourcesScrim'),
   sourcesDrawer: $('#sourcesDrawer'),
@@ -438,11 +442,29 @@ const els = {
   btnCloseSources: $('#btnCloseSources'),
 };
 
+function authToken() {
+  return localStorage.getItem('ds.token') || '';
+}
+
+function authHeaders(extra = {}) {
+  const t = authToken();
+  return t ? { ...extra, Authorization: 'Bearer ' + t } : extra;
+}
+
+function showAuthGate() {
+  const gate = document.getElementById('authGate');
+  if (gate) gate.hidden = false;
+}
+
 async function api(path, opts = {}) {
   const res = await fetch(path, {
-    headers: { 'Content-Type': 'application/json' },
     ...opts,
+    headers: authHeaders({ 'Content-Type': 'application/json', ...(opts.headers || {}) }),
   });
+  if (res.status === 401) {
+    showAuthGate();
+    throw new Error('需要访问令牌');
+  }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
   return data;
@@ -497,7 +519,8 @@ async function init() {
 
   bindEvents();
   autosize();
-  els.input.focus();
+  // 手机端不抢焦点：键盘弹起吃掉半屏，用户多半是想先读/先翻，不是自己打字
+  if (!matchMedia('(pointer: coarse)').matches) els.input.focus();
 }
 
 async function loadConfig() {
@@ -546,6 +569,7 @@ function renderSessionList() {
       item.dataset.id = s.id;
       item.append(el('span', 's-title', s.title || '新对话'));
       if (s.model === 'deepseek-v4-pro') item.append(el('span', 's-badge', 'Pro'));
+      if (s.hermesId) item.append(el('span', 's-badge deep', '深度'));
       const del = el('button', 's-del');
       del.title = '删除对话';
       del.innerHTML = `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M9 7V5h6v2M6 7l1 13h10l1-13"/></svg>`;
@@ -580,10 +604,13 @@ async function openSession(id) {
   state.streamToken += 1;   // 让旧会话里在途的流作废
   try {
     const { session } = await api(`/api/sessions/${id}`);
+    untrackDeepRun();
     state.sessionId = session.id;
     state.messages = session.messages || [];
     state.branches = session.branches || {};
     state.model = session.model || state.model;
+    state.deepLocked = !!session.hermesId;
+    syncDeepUI();
     els.modelSelect.value = state.model;
     LS.set('sessionId', id);
     LS.set('model', state.model);
@@ -591,6 +618,12 @@ async function openSession(id) {
     renderMessages();
     renderSessionList();
     scrollToBottom(true);
+    // 断连恢复: 这个会话的深度任务还在跑——开始追踪,跑完自动更新
+    if (session.deepRunning) {
+      const secs = Math.floor((Date.now() - session.deepRunning.startedAt) / 1000);
+      els.hintText.textContent = `深度任务执行中（已运行 ${Math.floor(secs / 60)} 分 ${secs % 60} 秒）…`;
+      trackDeepRun(session.id);
+    }
   } catch (err) {
     toast(`打开会话失败：${err.message}`, true);
   }
@@ -664,6 +697,36 @@ function renderMessages() {
     }
   }
   paintBranches();
+  applyAccurateCV();
+}
+
+/* 精确高度版 content-visibility：估计值取实测高度，
+   锚定依赖准确几何不失真，滚动省掉屏外渲染（移植自旧安卓端） */
+const cvHeights = {};
+// 宽度变化（旋转/分屏）会让缓存高度全部失真：整表作废重测
+let cvWidth = 0;
+function applyAccurateCV() {
+  const w = els.messages.clientWidth;
+  if (w !== cvWidth) {
+    cvWidth = w;
+    for (const k in cvHeights) delete cvHeights[k];
+    els.messages.querySelectorAll('.msg.cv').forEach((n) => {
+      n.classList.remove('cv');
+      n.style.containIntrinsicSize = '';
+    });
+  }
+  const nodes = els.messages.querySelectorAll('.msg[data-id]');
+  for (const n of nodes) {
+    const h = Math.round(n.getBoundingClientRect().height);
+    if (h > 0) cvHeights[n.getAttribute('data-id')] = h;
+  }
+  for (const n of nodes) {
+    const h = cvHeights[n.getAttribute('data-id')];
+    if (h > 0) {
+      n.classList.add('cv');
+      n.style.containIntrinsicSize = 'auto ' + h + 'px';
+    }
+  }
 }
 
 /** 给每条消息挂上「同一位置有几个版本」的切换器 */
@@ -720,6 +783,7 @@ async function switchBranch(nodeId, dir) {
 function addUserMessage(text, nodeId, files) {
   els.messages.querySelector('.welcome')?.remove();
   const msg = el('div', 'msg user');
+  if (state.deepLocked) msg.classList.add('deep-linear');   // 线性线程: 隐藏编辑入口
   if (nodeId) msg.dataset.id = nodeId;
   msg.innerHTML = `
     <div class="msg-body">
@@ -728,6 +792,10 @@ function addUserMessage(text, nodeId, files) {
       <div class="msg-actions user-actions">
         <button class="act-edit" type="button" title="编辑这条提问（发送后保留旧版本）" aria-label="编辑提问">
           <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4L19.5 8.5a2.1 2.1 0 0 0-3-3L5 17Z"/><path d="m14.5 7 3 3"/></svg>
+        </button>
+        <button class="act-rewind" type="button" title="从这里回退：删掉这条及之后的所有内容，重新发问" aria-label="回退到这里">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5v0a5.5 5.5 0 0 1-5.5 5.5H11"/></svg>
+          <span class="act-label">回退</span>
         </button>
       </div>
     </div>`;
@@ -743,6 +811,36 @@ function addUserMessage(text, nodeId, files) {
     }
   } else {
     msg.querySelector('.msg-files')?.remove();
+  }
+  // 深度会话专属: 回退按钮(线性线程的"后悔药")
+  const rewindBtn = msg.querySelector('.act-rewind');
+  if (state.deepLocked && nodeId) {
+    rewindBtn.hidden = false;
+    rewindBtn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      if (!confirm('回退到这里？这条提问及之后的所有内容都会被删掉（原深度线程封存，新线程会带上之前的完整上下文）。')) return;
+      try {
+        await api(`/api/sessions/${state.sessionId}/rewind`, {
+          method: 'POST',
+          body: JSON.stringify({ nodeId }),
+        });
+        // 提问原文回填输入框——回退就是为了换个问法/换个方向
+        els.input.value = text;
+        autosize();
+        updateSendState();
+        // 重载会话视图
+        const { session } = await api(`/api/sessions/${state.sessionId}`);
+        state.messages = session.messages || [];
+        state.branches = session.branches || {};
+        renderMessages();
+        scrollToBottom(true);
+        toast('已回退，重新编辑或直接发送');
+      } catch (err) {
+        toast(`回退失败：${err.message}`, true);
+      }
+    });
+  } else {
+    rewindBtn.hidden = true;
   }
   els.messages.append(msg);
   return msg;
@@ -776,7 +874,7 @@ function startEdit(nodeId) {
   const grow = () => { ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight, 300) + 'px'; };
   ta.addEventListener('input', grow);
   ta.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); confirmEdit(); }
+    if (e.key === 'Enter' && !e.shiftKey && !coarse) { e.preventDefault(); confirmEdit(); }
     else if (e.key === 'Escape') { e.preventDefault(); cancelEdit(); }
   });
   bubble.querySelector('.edit-cancel').addEventListener('click', cancelEdit);
@@ -784,7 +882,7 @@ function startEdit(nodeId) {
   grow();
   ta.focus();
   ta.setSelectionRange(ta.value.length, ta.value.length);
-  msgEl.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  msgEl.scrollIntoView({ block: 'center', behavior: 'smooth' });
 }
 
 function cancelEdit() {
@@ -819,6 +917,7 @@ function confirmEdit() {
 function addAssistantMessage(text = '', reasoning = '', tools = [], model = '', nodeId = '', annotationList = null) {
   els.messages.querySelector('.welcome')?.remove();
   const msg = el('div', 'msg assistant');
+  if (state.deepLocked) msg.classList.add('deep-linear');   // 线性线程: 隐藏重生成入口
   if (nodeId) msg.dataset.id = nodeId;
   msg.innerHTML = `
     <div class="msg-avatar" aria-hidden="true"><svg viewBox="0 0 28 28" width="19" height="19" fill="none">
@@ -919,6 +1018,14 @@ function addAssistantMessage(text = '', reasoning = '', tools = [], model = '', 
     fail(msg2) {
       prose.querySelector('.caret-blink')?.remove();
       const box = el('div', 'err-box', msg2);
+      // 手动重试：重新生成语义复用已有提问节点（幂等），普通发送则回填重发
+      const retryBtn = el('button', 'err-retry', '重试');
+      retryBtn.type = 'button';
+      retryBtn.addEventListener('click', () => {
+        box.remove();
+        retrySend();
+      });
+      box.appendChild(retryBtn);
       msg.querySelector('.msg-body').insertBefore(box, actions);
     },
     /** 中止：保留已生成的内容，只在末尾标一句「已停止」 */
@@ -1286,11 +1393,11 @@ async function uploadFile(file) {
   const purpose = purposeFor(file.name, file.type);
   const res = await fetch('/api/files', {
     method: 'POST',
-    headers: {
+    headers: authHeaders({
       'X-Filename': encodeURIComponent(file.name),
       'X-Purpose': purpose,
       'Content-Type': 'application/octet-stream',
-    },
+    }),
     body: file,
   });
   const data = await res.json().catch(() => ({}));
@@ -1470,6 +1577,21 @@ function clearStreamAnchor() {
  * regenNodeId：只给「重新生成」用。传入一个提问节点 id 时，
  * 不新增提问，直接让模型对同一句提问再答一次，结果作为该提问的另一个回答版本。
  */
+/* 重试上下文：每次发送启动时刷新。重试语义按路径分——
+   重新生成：直接重放 regenNodeId（服务端复用提问节点，幂等）；
+   普通发送：回填文本重发（边缘情况：服务端已收到但流断在路上，会产生重复提问节点，可手删） */
+let lastSendCtx = null;
+let autoRetryCount = 0;   // 每条发送链只允许一次自动重试；手动重试不限
+function retrySend() {
+  if (!lastSendCtx || state.streaming) return;
+  const ctx = lastSendCtx;
+  if (ctx.regenNodeId) { send(ctx.regenNodeId); autoRetryCount = 1; return; }
+  els.input.value = ctx.text;
+  autosize();
+  send();
+  autoRetryCount = 1;
+}
+
 async function send(regenNodeId = null) {
   if (state.streaming) {
     stopStreaming();
@@ -1485,6 +1607,12 @@ async function send(regenNodeId = null) {
   }
   if (!text && !files.length) return;
 
+  const useDeep = state.deepLocked || state.deepMode;
+  // 深度会话是线性的：编辑/重生成入口在 UI 层已隐藏,这里再拦一道
+  if (useDeep && (state.editing || regenNodeId)) {
+    toast('深度任务线程不支持编辑/重新生成——直接追问补充即可', true);
+    return;
+  }
   // 编辑旧提问：这条提问会被「新版本」取代显示，旧问答作为另一条分支留在树里
   const editing = regenNodeId ? null : state.editing;
   // 编辑第一句时 parentId 本来就是 null（挂在根上），
@@ -1507,6 +1635,8 @@ async function send(regenNodeId = null) {
 
   let userMsg = null;
   let localUser = { id: null, role: 'user', content: text, files: files.length ? files : undefined };
+  lastSendCtx = { text, regenNodeId: regenNodeId || null };
+  autoRetryCount = 0;
   if (regenNodeId) {
     // 复用原来那条提问，只把它后面的回答收起来（视图层）
     const idx = state.messages.findIndex((m) => m.id === regenNodeId);
@@ -1536,9 +1666,13 @@ async function send(regenNodeId = null) {
   let reasoning = '';
   let usage = null;
 
+  if (useDeep && !state.deepLocked) {
+    state.deepLocked = true;   // 服务端首轮即绑定 hermesId,乐观先锁;失败会被 openSession 纠正
+    syncDeepUI();
+  }
   state.streaming = true;
   updateSendState();
-  els.hintText.textContent = '正在生成…';
+  els.hintText.textContent = useDeep ? '深度任务执行中（可锁屏等待）…' : '正在生成…';
   anchorQuestion(anchorEl);
 
   const ctrl = new AbortController();
@@ -1551,7 +1685,7 @@ async function send(regenNodeId = null) {
   try {
     const res = await fetch('/api/chat', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
       signal: ctrl.signal,
       body: JSON.stringify({
         sessionId: state.sessionId,
@@ -1559,6 +1693,7 @@ async function send(regenNodeId = null) {
         model: state.model,
         useSearch: state.useSearch,
         thinking: state.thinking,
+        ...(useDeep ? { deep: true } : {}),
         ...(editing ? { parentId } : {}),
         ...(regenNodeId ? { regenFrom: regenNodeId } : {}),
         ...(files.length
@@ -1688,8 +1823,22 @@ async function send(regenNodeId = null) {
   } catch (err) {
     if (err.name === 'AbortError') {
       wasAborted = true;
-      handle.notice('已停止生成');
+      if (useDeep) {
+        // 深度任务的停止=观众离席: 服务端继续执行,转轮询追踪
+        handle.notice('已停止观看——任务继续在服务器执行，完成后自动更新');
+        if (state.sessionId) trackDeepRun(state.sessionId);
+      } else {
+        handle.notice('已停止生成');
+      }
     } else {
+      // 网络类错误且一个字都没收到：自动重试一次（移动网络/隧道抖动是常态）
+      const retryable = err.name === 'TypeError' || /network|failed to fetch|load failed/i.test(err.message || '');
+      if (retryable && !content.trim() && autoRetryCount < 1) {
+        autoRetryCount += 1;
+        handle.notice('网络中断，正在自动重试…');
+        // 必须走定时器：finally 先收尾旧流，再启动重试——直接 await 调用会被 finally 踩掉新流状态
+        setTimeout(() => retrySend(), 1500);
+      }
       handle.fail(err.message);
     }
   } finally {
@@ -1697,6 +1846,7 @@ async function send(regenNodeId = null) {
     state.abortCtrl = null;
     handle.finish();
     updateSendState();
+    applyAccurateCV();
 
     // 只有「这条流已经不是当前流」时才丢弃（切了会话/开了新会话会 +1 token）
     const staleSession = ownerToken !== state.streamToken;
@@ -1753,7 +1903,7 @@ async function send(regenNodeId = null) {
       updateAnchorSpacer();
       els.scroll.scrollTop = y;
     }
-    els.input.focus();
+    if (!matchMedia('(pointer: coarse)').matches) els.input.focus();
   }
 }
 
@@ -1853,21 +2003,114 @@ function syncThinkBtn() {
   els.btnThink.title = `深度思考：${state.thinking ? '开启' : '关闭'}`;
 }
 
+/* 深度模式 UI: 开关态 + 互斥控件的显隐。
+   深度=agent 自主执行,思考/联网/附件这些快速模式的旋钮都不适用。 */
+function syncDeepUI() {
+  const on = state.deepLocked || state.deepMode;
+  els.btnDeep?.setAttribute('aria-pressed', String(on));
+  if (els.btnDeep) {
+    els.btnDeep.classList.toggle('locked', state.deepLocked);
+    els.btnDeep.title = state.deepLocked
+      ? '这个会话已经是深度任务线程（线性执行，不可切回快速模式）'
+      : '深度任务：交给 agent 在服务器端自主执行（写代码/跑命令/攒经验），分钟级，可锁屏等待';
+  }
+  for (const elx of [els.btnThink, els.btnSearch, els.btnAttach]) {
+    if (elx) elx.hidden = on;
+  }
+  if (els.input) {
+    els.input.placeholder = on ? '描述一个复杂任务，agent 会自主执行到底…' : '给 DeepSeek 发消息…';
+  }
+}
+
+/* 断连恢复: 轮询 deepRunning,跑完后重载会话拿到落库的完整结果。
+   触发时机: ① 打开一个仍在执行的会话 ② 深度模式下手动停止(=停止观看而非停止任务) */
+function trackDeepRun(sessionId) {
+  untrackDeepRun();
+  const t0 = Date.now();
+  state.deepPoll = setInterval(async () => {
+    // 切走/删了会话就停止追踪
+    if (state.sessionId !== sessionId) {
+      untrackDeepRun();
+      return;
+    }
+    try {
+      const { session } = await api(`/api/sessions/${sessionId}`);
+      if (!session.deepRunning) {
+        untrackDeepRun();
+        els.hintText.textContent = '内容由 AI 生成，请注意核实';
+        // 执行完毕: 重载会话,落库的完整消息（含工具卡）替换本地残影
+        if (state.sessionId === sessionId && !state.streaming) {
+          state.messages = session.messages || [];
+          state.branches = session.branches || {};
+          renderMessages();
+          scrollToBottom(true);
+          loadSessions();
+        }
+        return;
+      }
+      // 进行中: hint 区报告进度
+      const secs = Math.floor((Date.now() - (session.deepRunning.startedAt || t0)) / 1000);
+      const tools = session.deepRunning.tools?.length || 0;
+      const mm = String(Math.floor(secs / 60));
+      const ss = String(secs % 60).padStart(2, '0');
+      els.hintText.textContent = `深度任务执行中 ${mm}:${ss}${tools ? ` · 已用工具×${tools}` : ''}（可锁屏等待）`;
+    } catch {
+      /* 网络抖动时下一轮再试 */
+    }
+  }, 4000);
+}
+
+function untrackDeepRun() {
+  if (state.deepPoll) {
+    clearInterval(state.deepPoll);
+    state.deepPoll = null;
+  }
+}
+
+/* 移动端前台回归对账: Android 锁屏/doze 会挂起 WebView 网络,SSE 常死得无声无息
+   (不触发 error 事件,streaming 卡死在 true)。深度流本来就只是"观察窗"——服务器才是
+   真相、随时可弃——所以回到前台时直接对账: 还在跑就把僵尸流掐了换成轮询追踪
+   (abort 路径自启动 trackDeepRun),已完工就以服务器落库内容重渲染。 */
+document.addEventListener('visibilitychange', async () => {
+  if (document.visibilityState !== 'visible' || !state.deepLocked || !state.sessionId) return;
+  try {
+    const { session } = await api(`/api/sessions/${state.sessionId}`);
+    if (session.deepRunning) {
+      if (!state.deepPoll) {
+        if (state.streaming) stopStreaming(); // 僵尸流→abort 路径自动转追踪;活流也可弃,无损失
+        else trackDeepRun(state.sessionId);
+      }
+      return;
+    }
+    // 服务器已完工: streaming 卡死说明完工事件在锁屏期间错过了,以服务器真相重渲染
+    untrackDeepRun();
+    if (state.streaming) stopStreaming();
+    state.messages = session.messages || [];
+    state.branches = session.branches || {};
+    renderMessages();
+    scrollToBottom(true);
+    els.hintText.textContent = '内容由 AI 生成，请注意核实';
+    loadSessions();
+  } catch { /* 网络还没恢复,下次进前台再对账 */ }
+});
+
 function syncJumpLatest() {
   const far = els.scroll.scrollHeight - els.scroll.scrollTop - els.scroll.clientHeight > 240;
-  els.btnJumpLatest.hidden = !far;
+  els.btnJumpLatest.hidden = !far || !!editSession;
 }
 
 /* ============ 9. 事件绑定 ============ */
 
 function bindEvents() {
   /* 输入框 */
+  syncDeepUI();
   els.input.addEventListener('input', () => {
     autosize();
     updateSendState();
   });
+  const coarse = matchMedia('(pointer: coarse)').matches;
   els.input.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !coarse) {
       e.preventDefault();
       if (!state.streaming) send();
     }
@@ -1910,17 +2153,22 @@ function bindEvents() {
   });
 
   /* 新建对话 */
-  $('#btnNew').addEventListener('click', () => {
+  function newSession() {
     if (state.streaming) stopStreaming();
+    untrackDeepRun();
     state.streamToken += 1;
     state.sessionId = null;
     state.messages = [];
+    state.deepLocked = false;
+    syncDeepUI();
     LS.set('sessionId', null);
     renderWelcome();
     renderSessionList();
     els.app.classList.remove('mobile-open');
-    els.input.focus();
-  });
+    if (!matchMedia('(pointer: coarse)').matches) els.input.focus();
+  }
+  $('#btnNew').addEventListener('click', newSession);
+  $('#btnNewTop')?.addEventListener('click', newSession);
 
   /* 模型切换 */
   els.modelSelect.addEventListener('change', async () => {
@@ -1959,6 +2207,15 @@ function bindEvents() {
       () => {}
     );
   });
+  els.btnDeep?.addEventListener('click', () => {
+    if (state.deepLocked) {
+      toast('这个会话已经是深度任务线程，线性执行到底');
+      return;
+    }
+    state.deepMode = !state.deepMode;
+    syncDeepUI();
+    if (state.deepMode) toast('深度任务模式：agent 在服务器端自主执行，分钟级，可锁屏等待');
+  });
 
   /* 明暗切换 */
   $('#btnTheme').addEventListener('click', () => {
@@ -1994,6 +2251,67 @@ function bindEvents() {
   });
   els.scrim.addEventListener('click', () => els.app.classList.remove('mobile-open'));
 
+  // ===== 移动端交互层（移植自旧安卓前端） =====
+  // 打字锁：键盘可见且焦点在主输入框时锁死滚动——否则下拉会把布局拖偏、输入框脱离键盘上沿。
+  // 判定必须看键盘实际可见(vv 高度差)，WebView 里按返回收键盘后 DOM focus 仍在，单信 focus 不可靠。
+  function updateTypingLock() {
+    const vv = window.visualViewport;
+    const kbOpen = vv ? (window.innerHeight - vv.height) > 100 : false;
+    // 只锁主输入框：编辑态也是 textarea 聚焦，但编辑必须能滚动看上下文
+    document.body.classList.toggle('typing', !!(kbOpen && document.activeElement === els.input));
+  }
+  document.addEventListener('focusin', updateTypingLock);
+  document.addEventListener('focusout', () => setTimeout(updateTypingLock, 0));
+  window.addEventListener('safearea', updateTypingLock);
+  // 旋转/分屏改变宽度后立刻重测 cv 高度（不等下次渲染，估算失真期间滚动会跳）
+  let cvResizeTimer = 0;
+  window.addEventListener('resize', () => {
+    clearTimeout(cvResizeTimer);
+    cvResizeTimer = setTimeout(() => { if (state.messages.length) applyAccurateCV(); }, 220);
+  });
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', () => {
+      updateTypingLock();
+      // 键盘弹收改变可视高度时，把编辑中的气泡重新送回可视区中部
+      const ed = state.editing && document.querySelector('.msg.editing');
+      if (ed) ed.scrollIntoView({ block: 'center' });
+    });
+    window.visualViewport.addEventListener('scroll', updateTypingLock);
+  }
+
+  // 边缘手势：中部右滑拉出侧栏；侧栏开着时任何位置左滑收起。
+  // 起势让开左缘 40px（系统返回手势区）；落在可横向滚动元素上（代码块）不抢。
+  let edgeSwipe = null;
+  document.addEventListener('touchstart', (e) => {
+    edgeSwipe = null;
+    if (e.touches.length !== 1) return;
+    const t = e.touches[0];
+    if (els.app.classList.contains('mobile-open')) {
+      edgeSwipe = { x: t.clientX, id: t.identifier, close: true };
+      return;
+    }
+    if (t.clientX <= 40 || t.clientX > window.innerWidth * 0.7) return;
+    for (let p = e.target; p && p !== document.body; p = p.parentElement) {
+      if (p.scrollWidth > p.clientWidth + 8 && p.scrollLeft > 4) return;
+    }
+    edgeSwipe = { x: t.clientX, id: t.identifier };
+  }, { passive: true });
+  document.addEventListener('touchmove', (e) => {
+    if (!edgeSwipe) return;
+    for (const t of e.changedTouches) {
+      if (t.identifier !== edgeSwipe.id) continue;
+      const dx = t.clientX - edgeSwipe.x;
+      if (edgeSwipe.close) {
+        if (dx < -72) { els.app.classList.remove('mobile-open'); edgeSwipe = null; }
+      } else if (dx > 72) {
+        els.app.classList.add('mobile-open');
+        edgeSwipe = null;
+      }
+    }
+  }, { passive: true });
+  document.addEventListener('touchend', () => { edgeSwipe = null; }, { passive: true });
+  document.addEventListener('touchcancel', () => { edgeSwipe = null; }, { passive: true });
+
   // 视口跨过断点时清理移动端专属状态，避免残留遮罩
   let wasNarrow = window.innerWidth <= 820;
   window.addEventListener('resize', () => {
@@ -2011,6 +2329,15 @@ function bindEvents() {
   $('#btnSaveSettings').addEventListener('click', saveSettings);
   els.btnCloseSources.addEventListener('click', closeSourcesDrawer);
   els.sourcesScrim.addEventListener('click', closeSourcesDrawer);
+  // 安卓壳返回键委派：能关 UI 就关 UI，没事可关才退出 app
+  window.__handleBack = function () {
+    if (!els.settingsModal.hidden) { closeSettings(); return true; }
+    if (els.sourcesDrawer && els.sourcesDrawer.classList.contains('open')) { closeSourcesDrawer(); return true; }
+    if (els.app.classList.contains('mobile-open')) { els.app.classList.remove('mobile-open'); return true; }
+    if (editSession) { cancelEdit(); return true; }
+    return false;
+  };
+
   els.settingsModal.addEventListener('click', (e) => {
     if (e.target === els.settingsModal) closeSettings();
   });
@@ -2148,3 +2475,23 @@ async function copyText(text) {
 
 /* ============ 启动 ============ */
 init();
+
+/* ---------------- 访问令牌输入层 ---------------- */
+(function initAuthGate() {
+  const gate = document.getElementById('authGate');
+  if (!gate) return;
+  const input = document.getElementById('authTokenInput');
+  const btn = document.getElementById('authTokenBtn');
+  const submit = () => {
+    const t = (input.value || '').trim();
+    if (!t) return;
+    localStorage.setItem('ds.token', t);
+    location.reload();
+  };
+  btn.addEventListener('click', submit);
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') submit();
+  });
+  // 已有 token 但 401 时多半是输错了——进层时清空重输
+  if (authToken() && !gate.hidden) input.value = authToken();
+})();

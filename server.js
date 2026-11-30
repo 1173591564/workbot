@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -19,12 +20,39 @@ import {
   toApiMessages,
   userContent,
   flush,
+  importSessions,
+  truncatePathFrom,
 } from './lib/sessions.js';
 import { runChat, UserError, MODELS, supportsServerTools } from './lib/deepseek.js';
+import { chatDeep, hermesConfigured } from './lib/hermes.js';
+
+// 深度任务运行登记表: sessionId -> { startedAt }
+// 关键语义: 深度执行与客户端连接解耦——手机锁屏/断网只是观众离席,
+// server 作为 hermes 的客户端继续把流吃完并落库,用户回来能追上进度。
+const deepRuns = new Map();
 
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || '0.0.0.0';
 const PUBLIC_DIR = path.join(paths.ROOT, 'public');
+
+/* ---------------- 访问令牌 ----------------
+   优先 AUTH_TOKEN 环境变量；否则首次启动自动生成并持久化到 data/auth-token。
+   所有 /api/* 必须带 Authorization: Bearer <token>——静态文件不拦（只是客户端代码）。
+   附带收益：simple-request CSRF 一起死掉（自定义头必然触发 preflight，攻击者没有 token）。 */
+
+function loadOrCreateToken() {
+  const file = path.join(paths.DATA_DIR, 'auth-token');
+  try {
+    const t = fs.readFileSync(file, 'utf8').trim();
+    if (t) return t;
+  } catch {}
+  const t = crypto.randomBytes(24).toString('base64url');
+  fs.mkdirSync(paths.DATA_DIR, { recursive: true });
+  fs.writeFileSync(file, t, { mode: 0o600 });
+  console.log('[auth] 已生成访问令牌 →', file);
+  return t;
+}
+const AUTH_TOKEN = process.env.AUTH_TOKEN || loadOrCreateToken();
 
 /* ---------------- 官方工具调用 → 前端文案 ---------------- */
 
@@ -35,6 +63,33 @@ function shortUrl(u = '') {
   } catch {
     return String(u).slice(0, 40);
   }
+}
+
+/**
+ * 深度模式首轮提示词：若会话里已有快速模式的问答历史，
+ * 压缩成背景块置顶——hermes 线程只看得到深度消息,不带背景它会失忆。
+ */
+function buildDeepPrompt(session, userNode, text, firstDeep) {
+  if (!firstDeep && !session.deepSeedPending) return text;
+  const path = [];
+  let cur = userNode?.parentId ? findNode(session, userNode.parentId) : null;
+  while (cur) {
+    path.unshift(cur);
+    cur = cur.parentId ? findNode(session, cur.parentId) : null;
+  }
+  if (!path.length) return text;
+  const lines = path.slice(-8).map((n) => {
+    const who = n.role === 'user' ? '用户' : '助手';
+    const bodyText = String(n.content || '').replace(/\s+/g, ' ').slice(0, 400);
+    return `${who}: ${bodyText}`;
+  });
+  return [
+    '（背景：以下是这次对话此前在快速模式下的问答摘要，仅供你了解上下文，不需要回应）',
+    ...lines,
+    '（背景结束。以下是用户现在要说的话：）',
+    '',
+    text,
+  ].join('\n');
 }
 
 function describeCall(call = {}) {
@@ -125,7 +180,9 @@ function assetVersion(relPath) {
 function injectVersions(html) {
   return html
     .replace(/(href="\/style\.css)(")/g, '$1?v=' + assetVersion('style.css') + '$2')
-    .replace(/(src="\/app\.js)(")/g, '$1?v=' + assetVersion('app.js') + '$2');
+    .replace(/(src="\/app\.js)(")/g, '$1?v=' + assetVersion('app.js') + '$2')
+    .replace(/(src="\/temml\.js)(")/g, '$1?v=' + assetVersion('temml.js') + '$2')
+    .replace(/(href="\/Temml-Local\.css)(")/g, '$1?v=' + assetVersion('Temml-Local.css') + '$2');
 }
 
 function serveStatic(req, res, urlPath) {
@@ -172,9 +229,12 @@ function serveStatic(req, res, urlPath) {
       return;
     }
 
+    // 带 ?v= 内容版本号的资源：immutable 长缓存——URL 随内容变化，缓存不可能陈旧，
+    // 二次启动零网络直接命中；无版本号的资源维持 no-cache 校验兜底
+    const versioned = /[?&]v=/.test(req.url || '');
     res.writeHead(200, {
       'Content-Type': MIME[ext] || 'application/octet-stream',
-      'Cache-Control': 'no-cache',
+      'Cache-Control': versioned ? 'public, max-age=31536000, immutable' : 'no-cache',
       ETag: etag,
     });
     fs.createReadStream(target).pipe(res);
@@ -189,6 +249,14 @@ const server = http.createServer(async (req, res) => {
   const method = req.method || 'GET';
 
   try {
+    /* ---------- 鉴权：所有 /api/* 一律校验 ---------- */
+    if (pathname.startsWith('/api/')) {
+      const h = req.headers.authorization || '';
+      if (h !== 'Bearer ' + AUTH_TOKEN) {
+        return json(res, 401, { error: '需要访问令牌' });
+      }
+    }
+
     /* ---------- 配置 ---------- */
     if (pathname === '/api/config' && method === 'GET') {
       return json(res, 200, { ...publicConfig(), models: MODELS });
@@ -275,13 +343,19 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, { sessions: listSessions() });
     }
 
+    if (pathname === '/api/import' && method === 'POST') {
+      const body = await readJsonBody(req, 30_000_000);  // 迁移是全量历史，默认 2MB 不够
+      const r = importSessions(body.sessions);
+      return json(res, 200, r);
+    }
+
     if (pathname === '/api/sessions' && method === 'POST') {
       const body = await readJsonBody(req);
       const s = createSession({ model: MODELS.includes(body.model) ? body.model : MODELS[0] });
       return json(res, 200, { session: s });
     }
 
-    const sessionMatch = pathname.match(/^\/api\/sessions\/([\w-]+)$/);
+    const sessionMatch = pathname.match(/^\/api\/sessions\/([\w-]+)(\/rewind)?$/);
     if (sessionMatch) {
       const id = sessionMatch[1];
       const s = getSession(id);
@@ -310,6 +384,18 @@ const server = http.createServer(async (req, res) => {
             createdAt: s.createdAt,
             updatedAt: s.updatedAt,
             leafId: s.leafId || null,
+            hermesId: s.hermesId || null,
+            deepRunning: deepRuns.has(s.id)
+              ? (() => {
+                  const r = deepRuns.get(s.id);
+                  return {
+                    startedAt: r.startedAt,
+                    content: r.content || '',
+                    reasoning: r.reasoning || '',
+                    tools: r.tools || [],
+                  };
+                })()
+              : null,
             messages: path.map((n) => ({
               id: n.id,
               parentId: n.parentId || null,
@@ -320,6 +406,7 @@ const server = http.createServer(async (req, res) => {
               model: n.model,
               files: n.files,
               annotations: n.annotations,
+              deep: n.deep || undefined,
             })),
             branches,
           },
@@ -349,6 +436,22 @@ const server = http.createServer(async (req, res) => {
             leafId: fresh.leafId || null,
           },
         });
+      }
+
+      // 深度会话回退: 截断到 targetUserNode 之前(含该条),hermes 线程换代,
+      // 下次深发时以逐字稿播种新线程——hermes API 无原生截断,这是验证过的最佳逼近
+      if (method === 'POST' && pathname.endsWith('/rewind')) {
+        const body = await readJsonBody(req);
+        if (!s.hermesId) throw new UserError('只有深度会话支持回退', 400);
+        if (deepRuns.has(id)) throw new UserError('任务还在执行中，等它跑完再回退', 409);
+        const targetId = String(body.nodeId || '');
+        const removed = truncatePathFrom(id, targetId);
+        if (!removed.length) throw new UserError('回退锚点无效', 404);
+        // 线程换代: cb-<sid> → cb-<sid>-rN,旧线程封存为只读遗迹
+        const base = s.hermesId.replace(/-r\d+$/, '');
+        const gen = (s.hermesGen || 0) + 1;
+        updateSession(id, { hermesId: `${base}-r${gen}`, hermesGen: gen, forceHermes: true, deepSeedPending: true });
+        return json(res, 200, { ok: true, removed: removed.length, hermesId: `${base}-r${gen}` });
       }
 
       if (method === 'DELETE') {
@@ -383,6 +486,14 @@ const server = http.createServer(async (req, res) => {
           400
         );
       }
+
+      // 深度模式：走 hermes agent 后端（服务端托管会话与执行,锁屏/断网不死）；
+      // 会话为线性——不支持重生成/编辑开叉,前端会禁用对应入口
+      const deep = body.deep === true;
+      if (deep && !hermesConfigured()) throw new UserError('深度模式未配置（服务端缺 HERMES_API_KEY）', 500);
+      if (deep && body.regenFrom) throw new UserError('深度模式暂不支持重新生成——直接追问补充即可', 400);
+      if (deep && sessionId && deepRuns.has(sessionId)) throw new UserError('这个会话的深度任务还在执行中，等它跑完再发', 409);
+      if (deep && Array.isArray(body.files) && body.files.length) throw new UserError('深度模式暂时不支持附件', 400);
 
       // v4-pro 不支持官方联网工具：切到它时前端要提示，避免用户以为还在联网
       const toolsOff = !supportsServerTools(model);
@@ -436,9 +547,15 @@ const server = http.createServer(async (req, res) => {
       });
       res.write(': connected\n\n');
 
+      // 深度模式的关键不变式: 客户端断开≠任务终止。
+      // send 吞掉写错误,emit 流不会因观众离席而中断,引擎继续吃到落库。
       const send = (payload) => {
         if (res.writableEnded) return;
-        res.write(`data: ${JSON.stringify(payload)}\n\n`);
+        try {
+          res.write(`data: ${JSON.stringify(payload)}\n\n`);
+        } catch {
+          /* 客户端已断开 */
+        }
       };
 
       // 客户端断开后往已销毁的 socket 写会抛 ERR_STREAM_DESTROYED，
@@ -461,7 +578,8 @@ const server = http.createServer(async (req, res) => {
       const abort = new AbortController();
       req.on('close', () => {
         clearInterval(heartbeat);
-        if (!res.writableEnded) abort.abort();
+        // 深度模式刻意不 abort: 锁屏/断网后 hermes 继续跑,结果落库等用户回来
+        if (!res.writableEnded && !deep) abort.abort();
       });
 
       send({ type: 'session', sessionId: session.id, model });
@@ -501,7 +619,11 @@ const server = http.createServer(async (req, res) => {
           role: 'user',
           content: text,
           files: filesForStore.length ? filesForStore : undefined,
+          deep: deep || undefined,
         });
+      // 提问一落库就把分支尖指向它: 否则深度任务的分钟级执行窗口里
+      // leafId 还是 null,会话详情走 pathOf 什么都拿不出来——重开 app 看到空对话。
+      if (!regenFrom) setLeaf(session.id, userNode?.id || null);
       if (!regenFrom) send({ type: 'user', id: userNode?.id || null, parentId: userNode?.parentId || null });
       else send({ type: 'user', id: userNode.id, parentId: userNode.parentId || null });
 
@@ -522,18 +644,19 @@ const server = http.createServer(async (req, res) => {
       let generatedTitle = '';
       const isFirstAnswer = !(getSession(session.id)?.nodes || []).some((n) => n.role === 'assistant');
 
-      try {
-        const result = await runChat({
-          messages,
-          model,
-          cfg,                       // 带上本轮覆盖过的配置（useSearch 等）
-          signal: abort.signal,
-          emit: (evt) => {
+      // emit 闭包被两个引擎共享：hermes 与 deepseek 的事件形态在此统一
+      // 深度模式额外把进度镜像进 deepRuns——客户端断开后重开,
+      // 详情接口能拿出「跑到哪了」的部分内容,而不是干等黑盒。
+      if (deep) deepRuns.set(session.id, { startedAt: Date.now() });
+      const mirror = deep ? deepRuns.get(session.id) : null;
+      const emitFn = (evt) => {
             if (evt.type === 'content') {
               content += evt.text;
+              if (mirror) mirror.content = content;
               send({ type: 'content', text: evt.text });
             } else if (evt.type === 'reasoning') {
               reasoning += evt.text;
+              if (mirror) mirror.reasoning = reasoning;
               send({ type: 'reasoning', text: evt.text });
             } else if (evt.type === 'annotations') {
               annotations = evt.list;
@@ -544,19 +667,22 @@ const server = http.createServer(async (req, res) => {
               if (evt.annotations) annotations = evt.annotations;
               if (evt.title) generatedTitle = evt.title;
             } else if (evt.type === 'tool_start') {
-              // 官方的 call_started 只带 action，转成前端认识的结构
-              const t = describeCall(evt.call);
+              // deepseek 官方事件带 evt.call；hermes 事件直接带 key/tool/label
+              const t = evt.call
+                ? describeCall(evt.call)
+                : { tool: evt.tool || 'tool', label: evt.label || evt.tool || 'tool' };
               const item = {
-                key: `${evt.step}:${evt.call?.index ?? 0}`,
+                key: evt.key || `${evt.step}:${evt.call?.index ?? 0}`,
                 tool: t.tool,
                 label: t.label,
                 status: 'running',
                 ts: Date.now(),
               };
               toolLog.push(item);
+              if (mirror) mirror.tools = toolLog.map((x) => ({ tool: x.tool, label: x.label, status: x.status }));
               send({ type: 'tool_start', key: item.key, tool: t.tool, label: t.label });
             } else if (evt.type === 'tool_result') {
-              const key = `${evt.step}:${evt.call?.index ?? 0}`;
+              const key = evt.key || `${evt.step}:${evt.call?.index ?? 0}`;
               const item = toolLog.find((x) => x.key === key) || toolLog[toolLog.length - 1];
               const ok = evt.call?.status !== 'failed';
               const payload = {
@@ -597,8 +723,31 @@ const server = http.createServer(async (req, res) => {
             } else if (evt.type !== 'done') {
               send(evt);
             }
-          },
-        });
+      };
+
+      try {
+        let result;
+        if (deep) {
+          // hermes 线程只看得到深度消息：首轮把此前的快速历史压缩成背景带上
+          const hermesId = session.hermesId || `cb-${session.id}`;
+          const firstDeep = !session.hermesId;
+          if (firstDeep) updateSession(session.id, { hermesId });
+          if (session.deepSeedPending) updateSession(session.id, { deepSeedPending: false });
+          result = await chatDeep({
+            text: buildDeepPrompt(session, userNode, text, firstDeep),
+            hermesSessionId: hermesId,
+            signal: abort.signal,
+            emit: emitFn,
+          });
+        } else {
+          result = await runChat({
+            messages,
+            model,
+            cfg,                     // 带上本轮覆盖过的配置（useSearch 等）
+            signal: abort.signal,
+            emit: emitFn,
+          });
+        }
         trySend({ type: 'done', usage: result.usage, finishReason: result.finishReason });
       } catch (err) {
         streamError = err;
@@ -622,6 +771,7 @@ const server = http.createServer(async (req, res) => {
         const assistantNode = addNode(session.id, {
           parentId: userNode.id,   // 重新生成时 userNode 就是原来那条提问
           role: 'assistant',
+          deep: deep || undefined,
           content,
           reasoning: reasoning || undefined,
           model,
@@ -645,9 +795,11 @@ const server = http.createServer(async (req, res) => {
         }
         trySend({ type: 'end', assistantId: assistantNode?.id || null });
         trySend({ type: 'title', title: getSession(session.id)?.title || '新对话' });
+        if (deep) deepRuns.delete(session.id);
       } else {
         // 中止/失败：提问已经落库了，分支停在这条提问上，重试时可以复用它
         if (userNode) setLeaf(session.id, userNode.id);
+        if (deep) deepRuns.delete(session.id);
         trySend({ type: 'end', assistantId: null });
       }
 

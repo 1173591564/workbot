@@ -15,3 +15,41 @@
 - APK → `android-app/app/build/outputs/apk/debug/app-debug.apk`，拷到 `public/` 即更新下载链接
 - 模拟器: `emulator.exe -avd Pixel_5`，设备 `emulator-5554`；CDP: `adb forward tcp:9222`
 - bash 转义坑：`$`、`\uXXXX`、`\d` 会被 bash→node/powershell 层吃掉——脚本**写文件执行**，不要内联；`String.fromCharCode` 代替字面转义；`/tmp` 在 Windows node 下 = `AppData\Local\Temp`
+
+## hermes 桥接架构（深度模式,2026-11-30 落地）
+
+- `lib/hermes.js`: hermes 客户端。`chatDeep()` 走 `POST /v1/chat/completions` + `X-Hermes-Session-Id` 头；会话映射确定性 `cb-<chatbot会话id>`；工具进度在 SSE chunk 顶层（非 delta）
+- server.js 深度管道关键设计：
+  - **执行与客户端连接解耦**：`req close` 时深度模式不 abort——锁屏后 server 继续吃 hermes 流并落库（命门）
+  - `deepRuns` 注册表镜像部分进度（content/reasoning/tools），详情接口暴露 `deepRunning` 供重开轮询
+  - 提问落库后立即 `setLeaf`——否则 mid-run 重开看到空对话（深度模式逼出的潜伏 bug）
+  - 深度首轮把快速历史压缩成背景带上（hermes 线程只看得到深度消息）
+- 前端：deepLocked（绑定 hermesId 的会话永久线性） vs deepMode（用户开关）；停止=停止观看非停止任务；完成后轮询自动重载
+- 本地开发连真 hermes：`ssh -L 8642:127.0.0.1:8642 -N server-47` + .env 配 HERMES_API_KEY（值在 server-47 `/opt/hermes-data/.env`）
+- 已知 v1 限制：chatbot server 重启 mid-run = 任务孤儿（hermes 侧可能还在跑但无人落库）；hermes API 绑定 127.0.0.1 容器直接不可达——部署需 docker 网络拓扑方案
+- bash 转义坑实锤：heredoc 连单引号包裹都会吃一层反斜杠——补丁脚本一律写文件执行（write 工具），不要内联
+
+## DeepSeek 联网插件（2026-11-30 部署,hermes 的 web 后端）
+
+- 插件位置: server-47 `/opt/hermes-data/plugins/deepseek-web/`（单文件 __init__.py + plugin.yaml）,源码副本在 `shots/deepseek-web-plugin/`
+- config.yaml: `plugins.enabled: [deepseek-web]` + `web.search_backend/extract_backend: deepseek`
+- 机制: web_search → DeepSeek 服务端 deepseek_web_search（内部多轮循环）,从 server_tool_calls 的 search 调用挖 sources（带 snippet）,综述答案塞 data.answer 扩展字段;extract → deepseek_read_url + prompt 让模型原文输出
+- 修改插件后只需 `docker restart hermes`
+- 解剖要点: sources 在 calls[action.type=search].sources;read_link 的 page 对象无正文（模型内部消费）;annotations 是 url_citation 列表
+- 验证日志: `docker exec hermes grep "DeepSeek search" /opt/data/logs/agent.log`
+
+## 深度会话回退(2026-11-30,换线播种设计)
+
+- hermes API **无原生消息截断**: fork=全量复制+终结原会话,无 undo/rewind/truncate 端点(实证)。路由表在 `gateway/platforms/api_server.py` 78-100 行
+- 因此回退=**换线播种**: 本地截断(`truncatePathFrom` in lib/sessions.js) + hermesId 换代(`cb-<sid>` → `cb-<sid>-rN`) + `deepSeedPending` 标记,下次深发时 buildDeepPrompt 自动携带截断后逐字稿播种新线程
+- 端点: `POST /api/sessions/:id/rewind {nodeId}`;前端深度会话用户消息上有「回退」按钮,确认后原文回填输入框
+- 会话深度消息短,逐字稿是高保真播种(非压缩摘要);tool 细节不重放(对前向行为是噪音)
+- updateSession 白名单: `forceHermes` 才允许 hermesId 重绑
+
+## 模拟器调试备忘录(2026-11-30 实证)
+
+- 模拟器连生产: 改 APK 内 `assets/www/migrate.html` 的 10.47.0.1→10.0.2.2 + zipalign+apksigner 重签(debug key,pass:android);宿主 `ssh -L 3000:10.47.0.1:3000 server-47`;MainActivity 已白名单 10.0.2.2
+- 坑: resources.arsc 必须 ZIP_STORED 不压缩且 zipalign 4 字节对齐,否则 -124 安装失败;/tmp 路径在 MSYS/python/java 间不一致——全部用显式 Windows 路径;Git-bash 会吃 /sdcard 路径——`export MSYS_NO_PATHCONV=1`;apksigner/zipalign 在 build-tools/37.0.0(.bat/.exe)
+- CDP: socket 是 webview_devtools_remote_<pid>,pid 变要重 forward;多个 page target 时 cdp-eval.js 拿第一个会拿错
+- 模拟器内存压力大会直接杀 app 进程(测不到挂起恢复,真机才行)
+- WebView chrome-error 死页已修: MainActivity onReceivedError 退避重试 6 次,onPageFinished 清零——正式 APK 已部署生产下载位
