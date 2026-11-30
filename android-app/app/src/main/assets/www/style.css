@@ -1394,7 +1394,7 @@ html[data-theme="dark"] .onboard-btn { color: #1a1710; }
 /* ================= 原地编辑提问 ================= */
 /* 气泡本体变成编辑框：输入区透明贴在气泡里，视觉就是「原来那个框框」 */
 .msg.user.editing .msg-body { align-items: stretch; width: 88%; }
-.msg.user.editing .bubble { padding-bottom: 8px; white-space: normal; }
+.msg.user.editing .bubble { padding-bottom: 8px; white-space: normal; border-color: var(--accent); }
 .edit-input {
   width: 100%;
   border: none;

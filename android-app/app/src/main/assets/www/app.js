@@ -25,7 +25,7 @@
       } catch (e) { return d; }
     },
     set: function (k, v) {
-      try { localStorage.setItem('ds.' + k, JSON.stringify(v)); } catch (e) {}
+      try { localStorage.setItem('ds.' + k, JSON.stringify(v)); return true; } catch (e) { return false; }
     }
   };
 
@@ -273,8 +273,9 @@
     if (s) { s.updatedAt = Date.now(); }
     // 旧版本存的是一条 messages 直线，落盘前统一转成树，下次启动就走新格式
     sessions = sessions.map(ensureTree);
-    LS.set('sessions', sessions);
-    LS.set('currentId', currentId);
+    var ok = LS.set('sessions', sessions);
+    ok = LS.set('currentId', currentId) && ok;
+    return ok;
   }
 
   /** 把 messages 重新算成「当前分支」的视图。切会话、切版本、加减节点后都要调 */
@@ -292,29 +293,29 @@
 
   /** 保守写盘：先尝试完整保存，配额爆了再逐步丢图片 */
   function persistSafe() {
-    try {
-      persist();
-    } catch (e) {
-      sessions = sessions.map(stripHeavySession);
-      try { persist(); } catch (e2) {
-        // 还不行就只留最近 20 个会话的纯文本（图片与附件元数据都丢掉）
-        function dropFiles(list) {
-          return (list || []).map(function (m) {
-            return Object.assign({}, m, {
-              files: (m.files || []).map(function (f) {
-                return { name: f.name, size: f.size, fileId: f.fileId, imageDropped: true };
-              })
-            });
-          });
-        }
-        sessions = sessions.slice(0, 20).map(function (s) {
-          var t = Object.assign({}, s);
-          if (t.nodes) t.nodes = dropFiles(t.nodes);
-          if (t.messages) t.messages = dropFiles(t.messages);
-          return t;
+    if (persist()) return;
+    // 配额满：第一级降级——剥掉图片等重数据
+    sessions = sessions.map(stripHeavySession);
+    if (persist()) return;
+    // 第二级降级：只留最近 20 个会话的纯文本（图片与附件元数据都丢掉）
+    function dropFiles(list) {
+      return (list || []).map(function (m) {
+        return Object.assign({}, m, {
+          files: (m.files || []).map(function (f) {
+            return { name: f.name, size: f.size, fileId: f.fileId, imageDropped: true };
+          })
         });
-        try { persist(); } catch (e3) {}
-      }
+      });
+    }
+    sessions = sessions.slice(0, 20).map(function (s) {
+      var t = Object.assign({}, s);
+      if (t.nodes) t.nodes = dropFiles(t.nodes);
+      if (t.messages) t.messages = dropFiles(t.messages);
+      return t;
+    });
+    if (!persist() && !persistSafe._warned) {
+      persistSafe._warned = true;   // 只报一次，不刷屏
+      toast('存储空间已满，本次内容可能无法保存', true);
     }
   }
 
@@ -425,7 +426,8 @@
   /** 离底部较远时露出「回到底部」按钮 */
   function updateToBottom() {
     if (!E.toBottom) return;
-    var far = E.scroll.scrollHeight - E.scroll.scrollTop - E.scroll.clientHeight > 320;
+    // 编辑提问时强制隐藏——它会压在编辑框上
+    var far = !editSession && E.scroll.scrollHeight - E.scroll.scrollTop - E.scroll.clientHeight > 320;
     E.toBottom.hidden = !far;
     E.toBottom.classList.toggle('show', far);
   }
@@ -1201,16 +1203,27 @@
     ta.value = editSession.text;
     var grow = function () { ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight, 260) + 'px'; };
     ta.addEventListener('input', grow);
+    // 手机软键盘没有 Shift：回车一律换行，发送走气泡里的「发送」钮（外接键盘同理）
     ta.addEventListener('keydown', function (e) {
-      if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); confirmEdit(); }
-      else if (e.key === 'Escape') { e.preventDefault(); cancelEdit(); }
+      if (e.key === 'Escape') { e.preventDefault(); cancelEdit(); }
     });
     bubble.querySelector('.edit-cancel').addEventListener('click', cancelEdit);
     bubble.querySelector('.edit-send').addEventListener('click', confirmEdit);
     grow();
     ta.focus();
     try { ta.setSelectionRange(ta.value.length, ta.value.length); } catch (e) {}
-    if (msgEl.scrollIntoView) msgEl.scrollIntoView({ block: 'nearest' });
+    // 居中滚进可视区：nearest 常常不滚，键盘弹起后气泡会被压到输入框后面（图 2 事故）
+    if (msgEl.scrollIntoView) msgEl.scrollIntoView({ block: 'center' });
+    updateToBottom();
+  }
+
+  // 键盘弹起/收起改变可视高度时，把被编辑的气泡重新送回可视区中部
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', function () {
+      if (editSession && editSession.msgEl && editSession.msgEl.scrollIntoView) {
+        editSession.msgEl.scrollIntoView({ block: 'center' });
+      }
+    });
   }
 
   function cancelEdit() {
@@ -1223,6 +1236,7 @@
     msgEl.classList.remove('editing');
     var dims = E.messages.querySelectorAll('.dim-edit');
     for (var i = 0; i < dims.length; i++) dims[i].classList.remove('dim-edit');
+    updateToBottom();
   }
 
   function confirmEdit() {
@@ -1978,8 +1992,11 @@
   }
 
   /** 发一次请求。prefix 非空时表示「继续写」，把已有内容当助手前缀交给模型。 */
-  function runRequest(isRetry, prefix, attempt) {
+  function runRequest(isRetry, prefix, attempt, frozen) {
     attempt = attempt || 0;
+    // 一进函数就消费 regenParentId——若因无 key 早退，残留值会污染下一次普通发送
+    var regenTarget = regenParentId;
+    regenParentId = null;
     if (streaming) return;
     if (!settings.apiKey) {
       toast('请先在设置里填入 API Key', true);
@@ -1991,11 +2008,16 @@
     //  - 重新生成/继续写：明确指定（那条回答的父节点=对应提问）
     //  - 普通发送：刚写进树里的末尾提问
     var sTree = ensureTree(currentSession());
-    var parentNode = regenParentId
-      ? nodeById(sTree, regenParentId)
-      : (sTree ? sTree.nodes[sTree.nodes.length - 1] : null);
+    var parentNode;
+    if (frozen && 'parentId' in frozen) {
+      // 自动重试：沿用首次计算的父节点——重新生成场景若重新计算会错挂到旧回答下
+      parentNode = frozen.parentId ? nodeById(sTree, frozen.parentId) : null;
+    } else {
+      parentNode = regenTarget
+        ? nodeById(sTree, regenTarget)
+        : (sTree ? sTree.nodes[sTree.nodes.length - 1] : null);
+    }
     var answerParentId = parentNode ? parentNode.id : null;
-    regenParentId = null;
 
     var handle = addAssistantMessage('', '', [], settings.model, true);
     var toolLog = [];
@@ -2101,11 +2123,14 @@
       if (retryable && attempt < 1 && content === '') {
         E.hint.textContent = '连接中断，正在重试…';
         handle.notice('连接中断，正在重试一次…');
-        setTimeout(function () {
+        retryTimer = setTimeout(function () {
+          retryTimer = null;
+          // backoff 期间被停止/切会话/删会话则放弃——stopStream 已复位 streaming
+          if (!streaming) return;
           streaming = false;
           abortCtrl = null;
           handle.node.remove();
-          runRequest(isRetry, prefix, attempt + 1);
+          runRequest(isRetry, prefix, attempt + 1, { parentId: answerParentId });
         }, 900);
         return 'retried';
       }
@@ -2269,7 +2294,11 @@
 
   /** 停止当前流。立刻复位 streaming 状态，不等 abort 回调，
       否则切会话后按钮会卡在"停止"态，导致新会话发不出消息。 */
+  var retryTimer = null;
+
   function stopStream() {
+    // retry backoff 的定时器也必须死——否则停止/切会话/删会话后它仍会偷跑
+    if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
     if (abortCtrl) { try { abortCtrl.abort(); } catch (e) {} }
     abortCtrl = null;
     streaming = false;
@@ -2376,11 +2405,8 @@
   /* ---------------- 事件绑定 ---------------- */
   function bind() {
     E.input.addEventListener('input', function () { autosize(); updateSend(); });
+    // 手机端回车=换行（软键盘无 Shift），发送只能点按钮——否则想换行时总是误发
     E.input.addEventListener('keydown', function (e) {
-      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !e.ctrlKey) {
-        e.preventDefault();
-        if (!streaming) send();
-      }
       // Esc 退出编辑态（外接键盘）
       if (e.key === 'Escape' && editSession) {
         e.preventDefault();
@@ -2400,8 +2426,8 @@
       var vv = window.visualViewport;
       var kbOpen = vv ? (window.innerHeight - vv.height) > 100 : false;
       var a = document.activeElement;
-      var field = a && a.matches && a.matches('input, textarea');
-      document.body.classList.toggle('typing', !!(kbOpen && field));
+      // 只锁主输入框：编辑提问时也是 textarea 聚焦，但编辑必须能滚动看上下文
+      document.body.classList.toggle('typing', !!(kbOpen && a === E.input));
     }
     document.addEventListener('focusin', updateTypingLock);
     document.addEventListener('focusout', function () { setTimeout(updateTypingLock, 0); });

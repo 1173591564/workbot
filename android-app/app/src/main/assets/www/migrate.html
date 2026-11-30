@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>迁移本地记录</title>
+<style>
+  :root { --accent: #9E5330; --text: #2A2620; --dim: #6A6358; --line: #E3DED4; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  body { margin: 0; background: #F7F5F0; color: var(--text); font-family: -apple-system, "Noto Sans CJK SC", "PingFang SC", Roboto, sans-serif; display: none; min-height: 100vh; padding: 18vh 28px 40px; }
+  body.show { display: block; }
+  h1 { font-size: 21px; font-weight: 600; margin: 0 0 10px; }
+  p { color: var(--dim); font-size: 14px; line-height: 1.7; margin: 0 0 18px; }
+  input { width: 100%; border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; font-size: 15px; background: #fff; color: var(--text); outline: none; margin-bottom: 14px; }
+  input:focus { border-color: var(--accent); }
+  button { width: 100%; border: 0; border-radius: 10px; padding: 13px; font-size: 15px; background: var(--accent); color: #fff; }
+  button:disabled { opacity: .5; }
+  .skip { display: block; text-align: center; margin-top: 16px; color: var(--dim); font-size: 13px; text-decoration: none; padding: 8px; }
+  .status { font-size: 13px; margin-top: 12px; min-height: 18px; }
+  .err { color: #AC4033; }
+  .ok { color: #4a7c4e; }
+</style>
+<script>
+// 首行内联判定：没数据或已完成就立刻跳走，用户无感
+(function () {
+  var SERVER = 'http://10.47.0.1:3000/';
+  try {
+    if (localStorage.getItem('ds.migrateDone')) { location.replace(SERVER); return; }
+    var raw = localStorage.getItem('ds.sessions');
+    var list = raw ? JSON.parse(raw) : [];
+    if (!Array.isArray(list) || !list.some(function (s) { return s && s.nodes && s.nodes.length; })) {
+      location.replace(SERVER);
+      return;
+    }
+  } catch (e) { location.replace(SERVER); return; }
+  document.addEventListener('DOMContentLoaded', function () { document.body.classList.add('show'); });
+})();
+</script>
+</head>
+<body>
+  <h1>发现本地对话记录</h1>
+  <p id="desc">旧版本存在手机本地的对话可以并入服务器。输入访问令牌（就是进 app 时填的那个）一次完成迁移。</p>
+  <input id="token" type="password" placeholder="访问令牌" autocomplete="off">
+  <button id="go">开始迁移</button>
+  <div class="status" id="status"></div>
+  <a class="skip" href="http://10.47.0.1:3000/" id="skip">跳过，不迁移</a>
+<script>
+(function () {
+  var SERVER = 'http://10.47.0.1:3000';
+  var raw = localStorage.getItem('ds.sessions');
+  var list = [];
+  try { list = JSON.parse(raw) || []; } catch (e) {}
+  list = list.filter(function (s) { return s && s.nodes && s.nodes.length; });
+  document.getElementById('desc').textContent =
+    '找到 ' + list.length + ' 个会话。输入访问令牌（进 app 时填的那个）一次完成迁移，原数据保留不删。';
+
+  var btn = document.getElementById('go');
+  var st = document.getElementById('status');
+  btn.addEventListener('click', function () {
+    var t = document.getElementById('token').value.trim();
+    if (!t) { st.className = 'status err'; st.textContent = '先填令牌'; return; }
+    btn.disabled = true;
+    st.className = 'status'; st.textContent = '上传中…';
+    fetch(SERVER + '/api/import', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + t },
+      body: JSON.stringify({ sessions: list })
+    }).then(function (r) {
+      if (r.status === 401) throw new Error('令牌不对，检查一下');
+      if (!r.ok) throw new Error('服务器错误 ' + r.status);
+      return r.json();
+    }).then(function (d) {
+      localStorage.setItem('ds.migrateDone', String(Date.now()));
+      st.className = 'status ok';
+      st.textContent = '完成：导入 ' + d.imported + ' 个' + (d.skipped ? '，跳过重复/空 ' + d.skipped + ' 个' : '') + '，正在进入…';
+      setTimeout(function () { location.replace(SERVER + '/'); }, 900);
+    }).catch(function (e) {
+      btn.disabled = false;
+      st.className = 'status err';
+      st.textContent = e.message + + '（WireGuard 隧道开着吗）';
+    });
+  });
+})();
+</script>
+</body>
+</html>

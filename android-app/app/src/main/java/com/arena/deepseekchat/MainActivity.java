@@ -42,7 +42,16 @@ import java.util.Map;
  */
 public class MainActivity extends AppCompatActivity {
 
-    private static final String START_URL = "file:///android_asset/www/index.html";
+    // 服务端承载的统一前端：会话/存储/鉴权全部在 server-47 上，多端天然同步。
+    // 仅 WireGuard 内网可达，手机需开隧道。
+    // 启动先进本地迁移门：file 源是唯一读得到旧版 localStorage 的身份。
+    // 无旧数据/已迁移时页面在渲染前就秒跳服务器 UI，用户无感。
+    private static final String START_URL = "file:///android_asset/www/migrate.html";
+    private static final String SERVER_HOST = "10.47.0.1";
+    private int retryCount = 0;
+
+    private static final int REQ_FILE = 991;
+    private android.webkit.ValueCallback<Uri[]> filePathCallback;
 
     private WebView webView;
     private NativeBridge bridge;
@@ -105,8 +114,8 @@ public class MainActivity extends AppCompatActivity {
                 String host = u.getHost() == null ? "" : u.getHost();
 
                 if (scheme.equals("http") || scheme.equals("https")) {
-                    // 本地资源继续在 WebView 内加载
-                    if (host.equals("localhost") || host.endsWith("android_asset")) return false;
+                    // 服务器自身的页面继续在 WebView 内加载，其余外链交给系统浏览器
+                    if (host.equals(SERVER_HOST) || host.equals("localhost") || host.equals("10.0.2.2")) return false; // 10.0.2.2 = 模拟器回环宿主机，调试通道
                     openExternal(u);
                     return true;
                 }
@@ -151,6 +160,7 @@ public class MainActivity extends AppCompatActivity {
             @Override
             public void onPageFinished(WebView view, String url) {
                 if (errorView != null && url != null && url.startsWith("about:")) return;
+                retryCount = 0;
                 if (errorView != null) errorView.setVisibility(View.GONE);
                 injectSafeArea();
                 hideSplash();
@@ -159,17 +169,44 @@ public class MainActivity extends AppCompatActivity {
             @Override
             public void onReceivedError(WebView view, WebResourceRequest request,
                                         android.webkit.WebResourceError error) {
-                if (request.isForMainFrame() && errorView != null) {
-                    errorView.setText("页面加载失败：" + error.getDescription());
+                if (!request.isForMainFrame()) return;
+                if (errorView != null) {
+                    errorView.setText("页面加载失败：" + error.getDescription() + "，正在重试…");
                     errorView.setVisibility(View.VISIBLE);
                 }
+                // 进程重建/网络切换时 WebView 常在网络栈就绪前抢跑加载——定格 chrome-error 死页。
+                // 主框架失败一律退避重试;pageFinished 清零计数,真正的死链最多重试 6 次后躺平。
+                if (retryCount < 6) {
+                    retryCount++;
+                    view.postDelayed(() -> {
+                        if (!isFinishing() && !isDestroyed()) view.reload();
+                    }, 2000L * retryCount);
+                } else if (errorView != null) {
+                    errorView.setText("页面加载失败：" + error.getDescription() + "。请检查网络后重进");
+                }
             }
+
         });
 
         webView.setWebChromeClient(new WebChromeClient() {
             @Override
             public void onPermissionRequest(android.webkit.PermissionRequest request) {
                 request.deny();
+            }
+
+            /** 标准 <input type=file> 系统文件选择器：WebView 默认不实现，不接就是死按钮 */
+            @Override
+            public boolean onShowFileChooser(WebView view, android.webkit.ValueCallback<Uri[]> cb,
+                                             FileChooserParams params) {
+                if (filePathCallback != null) filePathCallback.onReceiveValue(null);
+                filePathCallback = cb;
+                try {
+                    startActivityForResult(params.createIntent(), REQ_FILE);
+                } catch (Exception e) {
+                    filePathCallback = null;
+                    return false;
+                }
+                return true;
             }
         });
 
@@ -300,16 +337,16 @@ public class MainActivity extends AppCompatActivity {
         ViewCompat.setOnApplyWindowInsetsListener(root, (v, insets) -> {
             Insets bars = insets.getInsets(WindowInsetsCompat.Type.systemBars());
             Insets ime = insets.getInsets(WindowInsetsCompat.Type.ime());
-            // edge-to-edge 下 adjustResize 不生效，键盘避让靠这里把 ime.bottom
-            // 注入 --safe-bottom 让前端抬升输入区
-            int bottom = Math.max(bars.bottom, ime.bottom);
-            v.setPadding(0, 0, 0, 0);
-            // insets 是物理像素，WebView 的 CSS px 是 dp，必须换算后再注入
+            // 设计原则：静态系统栏（刘海/侧翼/导航条）由原生容器 padding 物理隔离——
+            // WebView 布局区从刘海下方开始，重叠在构造上不可能，不靠 CSS 记得任何事。
+            // CSS 变量只负责「剩余量」：键盘顶起输入框是页面内行为，才是真正需要 CSS 的地方。
+            v.setPadding(bars.left, bars.top, bars.right, bars.bottom);
             float d = v.getResources().getDisplayMetrics().density;
-            safeTop = bars.top / d;
-            safeRight = bars.right / d;
-            safeBottom = bottom / d;
-            safeLeft = bars.left / d;
+            // 物理像素 → CSS px；键盘顶起量扣除已被原生 padding 吃掉的导航条高度，防止重复计算
+            safeTop = 0;
+            safeRight = 0;
+            safeLeft = 0;
+            safeBottom = Math.max(0, ime.bottom - bars.bottom) / d;
             hasInsets = true;
             injectSafeArea();
             return insets;
@@ -354,6 +391,14 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_FILE) {
+            if (filePathCallback != null) {
+                Uri[] r = WebChromeClient.FileChooserParams.parseResult(resultCode, data);
+                filePathCallback.onReceiveValue(r);
+                filePathCallback = null;
+            }
+            return;
+        }
         if (bridge != null) bridge.onActivityResult(requestCode, resultCode, data);
     }
 
