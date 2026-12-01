@@ -1489,24 +1489,27 @@ sup.cite:hover { background: color-mix(in srgb, var(--accent) 24%, transparent);
 }
 .auth-card {
   width: min(400px, 92vw);
-  background: var(--bg-2, #fff);
-  border: 1px solid var(--line-soft, #e5e0d8);
+  background: var(--surface);
+  border: 1px solid var(--line-soft);
   border-radius: 16px;
   padding: 28px 24px;
   display: flex; flex-direction: column; gap: 12px;
+  box-shadow: var(--shadow);
 }
+.auth-title { color: var(--text); }
+html[data-theme="dark"] .auth-input { background: var(--surface-2); }
 .auth-title { font-size: 17px; font-weight: 600; }
-.auth-desc { font-size: 13px; color: var(--text-dim, #888); line-height: 1.6; }
+.auth-desc { font-size: 13px; color: var(--text-dim); line-height: 1.6; }
 .auth-input {
   padding: 11px 13px;
-  border: 1px solid var(--line, #ddd);
+  border: 1px solid var(--line);
   border-radius: 10px;
   font-size: 14px;
-  font-family: var(--mono, monospace);
-  background: var(--bg, #fff);
-  color: var(--text, #222);
+  font-family: var(--mono, ui-monospace, monospace);
+  background: var(--bg);
+  color: var(--text);
 }
-.auth-input:focus { outline: none; border-color: var(--accent, #9e5330); }
+.auth-input:focus { outline: none; border-color: var(--accent); }
 .auth-btn { padding: 11px; border-radius: 10px; font-size: 14.5px; }
 
 /* ===== 移动端交互层 ===== */
