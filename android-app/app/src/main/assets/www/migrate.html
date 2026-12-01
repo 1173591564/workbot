@@ -23,7 +23,7 @@
 <script>
 // 首行内联判定：没数据或已完成就立刻跳走，用户无感
 (function () {
-  var SERVER = 'http://10.47.0.1:3000/';
+  var SERVER = 'https://shixizhi.asia/';
   try {
     if (localStorage.getItem('ds.migrateDone')) { location.replace(SERVER); return; }
     var raw = localStorage.getItem('ds.sessions');

@@ -47,7 +47,7 @@ public class MainActivity extends AppCompatActivity {
     // 启动先进本地迁移门：file 源是唯一读得到旧版 localStorage 的身份。
     // 无旧数据/已迁移时页面在渲染前就秒跳服务器 UI，用户无感。
     private static final String START_URL = "file:///android_asset/www/migrate.html";
-    private static final String SERVER_HOST = "10.47.0.1";
+    private static final String SERVER_HOST = "shixizhi.asia";
     private int retryCount = 0;
 
     private static final int REQ_FILE = 991;
@@ -115,7 +115,7 @@ public class MainActivity extends AppCompatActivity {
 
                 if (scheme.equals("http") || scheme.equals("https")) {
                     // 服务器自身的页面继续在 WebView 内加载，其余外链交给系统浏览器
-                    if (host.equals(SERVER_HOST) || host.equals("localhost") || host.equals("10.0.2.2")) return false; // 10.0.2.2 = 模拟器回环宿主机，调试通道
+                    if (host.equals(SERVER_HOST) || host.equals("www.shixizhi.asia") || host.equals("10.47.0.1") || host.equals("localhost") || host.equals("10.0.2.2")) return false; // 10.0.2.2 = 模拟器回环宿主机，调试通道
                     openExternal(u);
                     return true;
                 }
