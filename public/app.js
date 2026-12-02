@@ -488,7 +488,11 @@ async function api(path, opts = {}) {
     throw new Error('需要访问令牌');
   }
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  if (!res.ok) {
+    const err = new Error(data.error || `HTTP ${res.status}`);
+    err.status = res.status;   // 调用方要按状态码分流（404 = 东西没了）
+    throw err;
+  }
   return data;
 }
 
@@ -1101,7 +1105,16 @@ async function pollSurface(surfaceId) {
         : '已完成，工作台没有变化');
     }
     await refreshSessionKeepingScroll();
-  } catch {
+  } catch (err) {
+    if (err?.status === 404) {
+      // 工作台没了（会话被删）：别再轮询一个不存在的东西
+      stopSurfacePoll(surfaceId);
+      state.surfaces.delete(surfaceId);
+      state.surfaceFlashes.delete(surfaceId);
+      state.surfaceViews.get(surfaceId)?.destroy();
+      state.surfaceViews.delete(surfaceId);
+      return;
+    }
     /* 网络抖动时下一轮再试 */
   }
 }

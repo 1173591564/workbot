@@ -103,11 +103,11 @@ test('workbench: open, then two action rounds patch only what the model touched'
   assert.equal(end2.surface.data.resume.p2, '第二段原文');
   assert.equal(hermes.requests[2].session, hermes.requests[0].session);
 
-  // 已有活跃工作台时，聊天轮只讲「打补丁」，不再重复整套组件目录
+  // 已有活跃工作台时，聊天轮先提醒「别重画、别打补丁」；补丁规则只在动作轮给
   const chat = await sseEvents(await bot.chat({ sessionId, message: '第二段也改短一点', deep: true }));
   assert.equal(chat.find((event) => event.type === 'end').surfaceId, undefined);
-  assert.match(hermes.requests[3].text, /只写要改的路径/);
-  assert.doesNotMatch(hermes.requests[3].text, /"type":"Choice"/);
+  assert.match(hermes.requests[3].text, /不要重画它/);
+  assert.doesNotMatch(hermes.requests[3].text, /只写要改的路径/);
 
   // 会话详情带着工作台快照；动作轮在消息树里留下了自己的节点
   const { session, surfaces } = await bot.session(sessionId);
@@ -117,6 +117,33 @@ test('workbench: open, then two action rounds patch only what the model touched'
   assert.deepEqual(session.messages.map((m) => m.role), ['user', 'assistant', 'user', 'assistant', 'user', 'assistant', 'user', 'assistant']);
   assert.match(session.messages[2].content, /^\[工作台动作\] 重写所选（rewrite_selected）/);
   assert.equal(session.messages[3].content, '好的。');
+});
+
+test('workbench: a patch smuggled into a plain chat turn is ignored', { timeout: 20_000 }, async (t) => {
+  const hermes = await startFakeHermes(t, (entry, i, res) => {
+    if (i === 0) return streamText(res, OPEN);
+    if (i === 1) return streamText(res, patch({ '/resume/p1': '对话里偷改' }));
+    return streamText(res, patch({ '/resume/p1': '第一段：按钮改的' }));
+  });
+  const bot = await startChatbot(t, { hermesUrl: hermes.url });
+  const { sessionId, surfaceId } = await openWorkbench(bot);
+
+  // 模型在普通对话里硬塞补丁：忽略、明说、工作台一个字节都不变
+  const chat = await sseEvents(await bot.chat({ sessionId, message: '顺便把第一段改短', deep: true }));
+  assert.equal(chat.find((event) => event.type === 'end').surfaceId, undefined);
+  assert.ok(chat.some((event) => event.type === 'notice' && /补丁已忽略/.test(event.text)));
+  assert.equal(chat.find((event) => event.type === 'end').content, '好的。');
+  const { surface } = await bot.surface(surfaceId);
+  assert.equal(surface.revision, 1);
+  assert.equal(surface.data.resume.p1, '第一段原文');
+  assert.equal(surface.actions.length, 0);
+
+  // 工作台只能被动作轮更新
+  const round = await sseEvents(await bot.action(surfaceId, actionBody()));
+  const end = round.find((event) => event.type === 'action_end');
+  assert.equal(end.state, 'done');
+  assert.equal(end.surface.revision, 2);
+  assert.equal(end.surface.data.resume.p1, '第一段：按钮改的');
 });
 
 test('workbench: stale versions are refused and a replayed eventId is not rerun', { timeout: 20_000 }, async (t) => {

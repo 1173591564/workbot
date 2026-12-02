@@ -48,9 +48,16 @@ const ARTIFACT_HINT = '\n\n[聊天界面能力] 需要用户审阅或补填多�
    WORKBENCH=0 可整体关掉工作台能力，退回一次性 html-form。 */
 const WORKBENCH_ENABLED = process.env.WORKBENCH !== '0';
 
+/* 聊天轮：会话里已经有活跃工作台时，先说「别重画、别打补丁」，再附上开新工作台的协议。
+   补丁规则只在动作轮给——聊天轮里模型看不到工作台当前状态，补丁也无从谈起；
+   而且工作台只能被动作轮更新，否则会绕过版本与冲突规则。 */
+const SURFACE_HINT_HAS = `
+
+[聊天界面能力] 这个会话里已经有一个工作台，用户正在里面操作。普通对话里不要重画它，也不要输出补丁——只有用户点了工作台按钮，你才会收到动作说明和补丁规则。用户这句话如果只是想聊，就正常回答；如果确实需要另一个面板（比如换了一个任务），可以按下面的协议再交付一个。`;
+
 const SURFACE_HINT_OPEN = `
 
-[聊天界面能力] 需要用户判断、筛选、编辑或预览时，可以在最终回复末尾放一个 \`\`\`surface 围栏，交付一个「工作台」：聊天界面会用可信组件把它渲染成可交互面板，用户直接在面板里操作，不用回到输入框。
+[工作台协议] 需要用户判断、筛选、编辑或预览时，可以在最终回复末尾放一个 \`\`\`surface 围栏，交付一个「工作台」：聊天界面会用可信组件把它渲染成可交互面板，用户直接在面板里操作，不用回到输入框。
 
 工作台是严格 JSON（不要注释、不要尾逗号）：
 {"title": "标题", "components": [...], "data": {...}}
@@ -415,7 +422,10 @@ async function runDeepTurn({ session, userNode, prompt, browserPreview = false, 
     }
 
     // 只有围栏、没有正文的回合：给消息树留一句可读的痕迹
-    if (!visible.trim() && parsed !== undefined) visible = surface ? '（已更新工作台）' : '（已生成工作台）';
+    if (!visible.trim() && parsed !== undefined) {
+      visible = surfaceHandled ? (surface ? '（已更新工作台）' : '（已生成工作台）')
+        : (surface ? '（工作台更新失败）' : '（工作台未生成）');
+    }
 
     const assistantNode = addNode(sessionId, {
       parentId: userNode.id,
@@ -434,6 +444,7 @@ async function runDeepTurn({ session, userNode, prompt, browserPreview = false, 
     out.visible = visible;
     out.artifactHtml = artifactHtml;
 
+    let surfaceHandled = false;   // 这一轮真的开出/更新了工作台（围栏里是补丁时不算）
     if (parsed !== undefined) {
       // 工作台是独立文件：先把会话树落盘，避免「有工作台、没有锚点消息」的孤儿
       flush();
@@ -445,16 +456,21 @@ async function runDeepTurn({ session, userNode, prompt, browserPreview = false, 
           try {
             const { changedPaths, warnings } = await surfaces.applyModelPatch(surface.id, parsed);
             out.surfaceResult = { ok: true, changedPaths, warnings };
+            surfaceHandled = true;
           } catch (err) {
             out.surfaceResult = { ok: false, error: err.message };
           }
         }
+      } else if (isPlainObject(parsed) && isPlainObject(parsed.patch)) {
+        // 普通对话里混进来的补丁：工作台只能被动作轮更新，忽略并明说
+        send({ type: 'notice', text: '普通对话里的补丁已忽略：更新工作台请点面板里的按钮' });
       } else {
         // 工作台锚在这条回答上：回退/切分支后它跟着这条消息一起失效
         try {
           const created = await surfaces.create({ sessionId, anchorNodeId: assistantNode.id, surface: parsed });
           out.surfaceId = created.surface.id;
           out.snapshot = surfaces.snapshot(created.surface.id);
+          surfaceHandled = true;
           if (created.warnings.length) send({ type: 'notice', text: `工作台已生成（自动修正 ${created.warnings.length} 处）` });
         } catch (err) {
           send({ type: 'notice', text: `工作台未通过校验，已忽略：${err.message}` });
@@ -520,14 +536,20 @@ async function runSurfaceAction(session, surface, action, drafts, send) {
   const error = turn.streamError
     ? turn.streamError.message || '执行失败'
     : patch && !patch.ok ? patch.error : null;
-  if (error) {
-    await surfaces.markActionFailed(surface.id, action.id, error);
-  } else {
-    await surfaces.markActionDone(surface.id, action.id, {
-      assistantNodeId: turn.assistantNode?.id || null,
-      resultingRevision: patch ? surfaces.get(surface.id).revision : null,
-      patchSummary: patch ? { changedPaths: patch.changedPaths, warnings: patch.warnings } : null,
-    });
+  try {
+    if (error) {
+      await surfaces.markActionFailed(surface.id, action.id, error);
+    } else {
+      await surfaces.markActionDone(surface.id, action.id, {
+        assistantNodeId: turn.assistantNode?.id || null,
+        resultingRevision: patch ? surfaces.get(surface.id).revision : null,
+        patchSummary: patch ? { changedPaths: patch.changedPaths, warnings: patch.warnings } : null,
+      });
+    }
+  } catch (err) {
+    // 执行期间会话被删了：工作台和动作记录都已经不在，收尾直接跳过
+    console.error('[surface] 动作收尾失败：', err.message);
+    return;
   }
   send({
     type: 'action_end',
@@ -549,8 +571,22 @@ async function pumpSurfaceQueue(sessionId) {
   try {
     const session = getSession(sessionId);
     if (!session) return;
-    const { surface, action } = surfaces.action(next.surfaceId, next.actionId);
-    if (surface.status !== 'active' || action.state !== 'queued') {
+    let surface;
+    let action;
+    try {
+      ({ surface, action } = surfaces.action(next.surfaceId, next.actionId));
+    } catch {
+      return;   // 工作台没了（会话被删）：队列已空
+    }
+    if (surface.status !== 'active') {
+      // 排队期间工作台被归档（切分支）：动作不能执行，但要留痕，别让它永远停在「排队中」
+      if (action.state === 'queued') {
+        await surfaces.markActionFailed(surface.id, action.id, '工作台已归档，排队中的动作已取消');
+      }
+      void pumpSurfaceQueue(sessionId);
+      return;
+    }
+    if (action.state !== 'queued') {
       void pumpSurfaceQueue(sessionId);
       return;
     }
@@ -838,6 +874,10 @@ const server = http.createServer(async (req, res) => {
       const r = importSessions(body.sessions);
       // 工作台快照是独立文件：会话导入后按 id 补回（已存在的跳过）
       r.surfaces = await surfaces.importAll(body.surfaces);
+      // 导入文件里若有孤儿工作台（会话没一起导入），当场归档，别等下次重启
+      for (const sf of surfaces.all()) {
+        if (sf.status === 'active' && !getSession(sf.sessionId)) await surfaces.archive(sf.id, 'session-missing');
+      }
       return json(res, 200, r);
     }
 
@@ -1223,9 +1263,9 @@ const server = http.createServer(async (req, res) => {
 
       if (deep) {
         // 深度轮：占锁 → hermes → 落库 → 放锁，全部交给 runDeepTurn（与工作台动作共用）。
-        // 提示词二选一：会话里还没有活跃工作台就允许「开一个」，已经有了就只讲「打补丁」。
+        // 提示词：还没有活跃工作台就直接给协议；已经有了先提醒「别重画、别打补丁」再给协议。
         const active = surfaces.bySession(session.id).find((s) => s.status === 'active');
-        const hint = !WORKBENCH_ENABLED ? ARTIFACT_HINT : active ? SURFACE_HINT_PATCH : SURFACE_HINT_OPEN;
+        const hint = !WORKBENCH_ENABLED ? ARTIFACT_HINT : active ? SURFACE_HINT_HAS + SURFACE_HINT_OPEN : SURFACE_HINT_OPEN;
         try {
           await runDeepTurn({
             session,
