@@ -1204,6 +1204,10 @@ function addUserMessage(text, nodeId, files) {
   const msg = el('div', 'msg user');
   if (state.deepLocked) msg.classList.add('deep-linear');   // 线性线程: 隐藏编辑入口
   if (nodeId) msg.dataset.id = nodeId;
+  // 工作台动作的痕迹不是「用户说的话」：渲染成紧凑的操作条。
+  // 兼容旧格式（带动作名括号和参数 JSON）：只取第一行的按钮文字
+  const actionLabel = text.match(/^\[工作台动作\] (.+?)(?:（[a-z0-9_]+）)?(?:\n[\s\S]*)?$/)?.[1];
+  if (actionLabel) msg.classList.add('surface-action');
   msg.innerHTML = `
     <div class="msg-body">
       <div class="bubble"></div>
@@ -1218,7 +1222,7 @@ function addUserMessage(text, nodeId, files) {
         </button>
       </div>
     </div>`;
-  msg.querySelector('.bubble').textContent = text;
+  msg.querySelector('.bubble').textContent = actionLabel ? `点击了「${actionLabel}」` : text;
   if (files && files.length) {
     const box = msg.querySelector('.msg-files');
     for (const f of files) {

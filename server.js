@@ -269,8 +269,9 @@ function buildActionPrompt(surface, action, drafts = []) {
 
 /** 写进消息树的动作节点：给人看的简版，完整参数在工作台的动作记录里 */
 function describeAction(action, button) {
-  const context = JSON.stringify(action.context, (k, v) => (typeof v === 'string' && v.length > 120 ? `${v.slice(0, 120)}…` : v));
-  return `[工作台动作] ${button?.label || action.name}（${action.name}）\n${context}`;
+  // 聊天树里只留一句人话：参数与草稿摘要已经持久化在工作台的动作记录里，
+  // 这里再塞原始 JSON 对用户只是噪音。前缀是前端识别「操作痕迹」的标记。
+  return `[工作台动作] ${button?.label || action.name}`;
 }
 
 /** 工作台当前有没有正在跑的动作（断线恢复用：进度镜像在 deepRuns 里） */
@@ -451,6 +452,8 @@ async function runDeepTurn({ session, userNode, prompt, browserPreview = false, 
             const { changedPaths, warnings } = await surfaces.applyModelPatch(surface.id, parsed);
             out.surfaceResult = { ok: true, changedPaths, warnings };
             surfaceHandled = true;
+            // 自动修正是协议合规性的最好反馈：落日志，别只留在动作记录里
+            if (warnings.length) console.warn(`[surface] ${surface.id} 补丁自动修正 ${warnings.length} 处：`, warnings.join('；'));
           } catch (err) {
             out.surfaceResult = { ok: false, error: err.message };
           }
@@ -465,7 +468,11 @@ async function runDeepTurn({ session, userNode, prompt, browserPreview = false, 
           out.surfaceId = created.surface.id;
           out.snapshot = surfaces.snapshot(created.surface.id);
           surfaceHandled = true;
-          if (created.warnings.length) send({ type: 'notice', text: `工作台已生成（自动修正 ${created.warnings.length} 处）` });
+          if (created.warnings.length) {
+            // 同补丁路径：修正是协议反馈，用户 notice 之外还要留服务端日志
+            console.warn(`[surface] ${created.surface.id} 创建自动修正 ${created.warnings.length} 处：`, created.warnings.join('；'));
+            send({ type: 'notice', text: `工作台已生成（自动修正 ${created.warnings.length} 处）` });
+          }
         } catch (err) {
           send({ type: 'notice', text: `工作台未通过校验，已忽略：${err.message}` });
         }

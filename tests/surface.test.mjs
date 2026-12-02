@@ -117,7 +117,8 @@ test('workbench: open, then two action rounds patch only what the model touched'
   assert.equal(surfaces[0].surfaceId, surfaceId);
   assert.equal(surfaces[0].revision, 3);
   assert.deepEqual(session.messages.map((m) => m.role), ['user', 'assistant', 'user', 'assistant', 'user', 'assistant', 'user', 'assistant']);
-  assert.match(session.messages[2].content, /^\[工作台动作\] 重写所选（rewrite_selected）/);
+  // 动作痕迹是人话一行：参数在工作台的动作记录里，聊天树里不再塞原始 JSON
+  assert.equal(session.messages[2].content, '[工作台动作] 重写所选');
   assert.equal(session.messages[3].content, '（已更新工作台）');
 });
 

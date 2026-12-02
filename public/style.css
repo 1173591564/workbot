@@ -473,6 +473,22 @@ button { cursor: pointer; background: none; border: 0; padding: 0; }
   border-radius: 16px 16px 4px 16px;
   padding: 10px 15px;
 }
+/* 工作台动作痕迹：紧凑的居中操作条，不占一整坨用户气泡；编辑一次点击没有意义，藏掉 */
+.msg.user.surface-action .msg-body { flex: 1 1 auto; max-width: none; align-items: center; }
+.msg.user.surface-action .bubble {
+  background: none;
+  border: 1px solid var(--line-soft);
+  border-radius: 999px;
+  padding: 4px 14px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-dim);
+  white-space: normal;
+  text-align: center;
+}
+.msg.user.surface-action .act-edit { display: none; }
+.msg.user.surface-action .msg-actions { justify-content: center; }
+
 .msg.user .msg-files { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; margin-top: 6px; }
 
 /* 助手正文 */
