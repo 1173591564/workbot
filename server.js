@@ -421,12 +421,6 @@ async function runDeepTurn({ session, userNode, prompt, browserPreview = false, 
       }
     }
 
-    // 只有围栏、没有正文的回合：给消息树留一句可读的痕迹
-    if (!visible.trim() && parsed !== undefined) {
-      visible = surfaceHandled ? (surface ? '（已更新工作台）' : '（已生成工作台）')
-        : (surface ? '（工作台更新失败）' : '（工作台未生成）');
-    }
-
     const assistantNode = addNode(sessionId, {
       parentId: userNode.id,
       role: 'assistant',
@@ -476,6 +470,19 @@ async function runDeepTurn({ session, userNode, prompt, browserPreview = false, 
           send({ type: 'notice', text: `工作台未通过校验，已忽略：${err.message}` });
         }
       }
+    }
+
+    // 只有围栏、没有正文的回合：给消息树留一句可读的痕迹。
+    // 成败要等工作台处理完才知道，所以痕迹在这里补写——节点已经落库，改完要再落一次。
+    if (!visible.trim() && parsed !== undefined) {
+      const ignoredPatch = !surface && isPlainObject(parsed) && isPlainObject(parsed.patch);
+      visible = surfaceHandled ? (surface ? '（已更新工作台）' : '（已生成工作台）')
+        : surface ? '（工作台更新失败）' : ignoredPatch ? '（补丁已忽略）' : '（工作台未生成）';
+      if (assistantNode) {
+        assistantNode.content = visible;
+        flush();
+      }
+      out.visible = visible;
     }
 
     send({
@@ -1277,6 +1284,10 @@ const server = http.createServer(async (req, res) => {
           });
         } finally {
           clearInterval(heartbeat);
+          // 兜底：runDeepTurn 正常结束时锁已释放；内部异常时不能让它漏锁——
+          // 否则这个会话的深度消息会永远 409（工作台动作路径有自己的释放，不受影响）
+          deepRuns.delete(session.id);
+          void pumpSurfaceQueue(session.id);
         }
         return res.end();
       }

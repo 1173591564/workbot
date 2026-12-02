@@ -24,7 +24,9 @@ const RESUME = {
   data: { resume: { p1: '第一段原文', p2: '第二段原文' } },
 };
 const reply = (payload) => `好的。\n\n\`\`\`surface\n${JSON.stringify(payload)}\n\`\`\`\n`;
-const patch = (data) => reply({ patch: { data } });
+// 真实模型的动作回复多数只有围栏、没有正文——故意不带 prose，
+// 让所有动作测试都走「围栏独占」这条曾经崩过的路径
+const patch = (data) => `\`\`\`surface\n${JSON.stringify({ patch: { data } })}\n\`\`\`\n`;
 const OPEN = reply(RESUME);
 
 const openWorkbench = async (bot) => {
@@ -116,7 +118,30 @@ test('workbench: open, then two action rounds patch only what the model touched'
   assert.equal(surfaces[0].revision, 3);
   assert.deepEqual(session.messages.map((m) => m.role), ['user', 'assistant', 'user', 'assistant', 'user', 'assistant', 'user', 'assistant']);
   assert.match(session.messages[2].content, /^\[工作台动作\] 重写所选（rewrite_selected）/);
-  assert.equal(session.messages[3].content, '好的。');
+  assert.equal(session.messages[3].content, '（已更新工作台）');
+});
+
+test('workbench: a fence-only reply opens the workbench and frees the session lock', { timeout: 20_000 }, async (t) => {
+  // 回归：围栏独占的回复曾崩在占位符的 TDZ 上——工作台没建成，执行锁泄漏，
+  // 这个会话之后的深度消息全部 409
+  const fenceOnlyOpen = `\`\`\`surface\n${JSON.stringify(RESUME)}\n\`\`\`\n`;
+  const hermes = await startFakeHermes(t, (entry, i, res) => streamText(res, i === 0 ? fenceOnlyOpen : '继续说。'));
+  const bot = await startChatbot(t, { hermesUrl: hermes.url });
+
+  const events = await sseEvents(await bot.chat({ message: '帮我改简历', deep: true }));
+  const end = events.find((event) => event.type === 'end');
+  assert.ok(end.surfaceId, '围栏独占的回复也要能开出工作台');
+  assert.equal(end.content, '（已生成工作台）');
+  const sessionId = events.find((event) => event.type === 'session').sessionId;
+
+  // 锁必须已经放掉：同一个会话还能继续发深度消息
+  const followUp = await bot.chat({ sessionId, message: '继续', deep: true });
+  assert.equal(followUp.status, 200);
+  await sseEvents(followUp);
+
+  // 占位痕迹落进了消息树（刷新后还在）
+  const { session } = await bot.session(sessionId);
+  assert.equal(session.messages[1].content, '（已生成工作台）');
 });
 
 test('workbench: a patch smuggled into a plain chat turn is ignored', { timeout: 20_000 }, async (t) => {
@@ -132,7 +157,7 @@ test('workbench: a patch smuggled into a plain chat turn is ignored', { timeout:
   const chat = await sseEvents(await bot.chat({ sessionId, message: '顺便把第一段改短', deep: true }));
   assert.equal(chat.find((event) => event.type === 'end').surfaceId, undefined);
   assert.ok(chat.some((event) => event.type === 'notice' && /补丁已忽略/.test(event.text)));
-  assert.equal(chat.find((event) => event.type === 'end').content, '好的。');
+  assert.equal(chat.find((event) => event.type === 'end').content, '（补丁已忽略）');
   const { surface } = await bot.surface(surfaceId);
   assert.equal(surface.revision, 1);
   assert.equal(surface.data.resume.p1, '第一段原文');
