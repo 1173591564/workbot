@@ -35,6 +35,7 @@ const ICONS = {
   alert: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v5.5M12 16.5v.01"/></svg>',
   info: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v5.5M12 7.5v.01"/></svg>',
   conflict: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4 2.8 20h18.4L12 4Z"/><path d="M12 10v4M12 17v.01"/></svg>',
+  expand: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M9 4H4v5M15 4h5v5M9 20H4v-5M15 20h5v-5"/></svg>',
 };
 const icon = (name, cls = '') => {
   const node = el('span', `s-ico${cls ? ` ${cls}` : ''}`);
@@ -235,7 +236,45 @@ function createInput(c, ctx) {
  */
 const SCRIPT_SHELL = `<!doctype html><html><head><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; img-src data:; font-src data:">
-<style>html,body{margin:0;padding:0;background:transparent;font:inherit}body{font-family:inherit;font-size:14px;color:inherit}</style>
+<style>
+/* 与宿主同源的设计令牌——脚本岛不是白纸，生下来就长在聊天界面的视觉体系里 */
+:root{
+  --surface:#fffdf9; --surface-2:#f2efe8; --line:#dfd9cd; --line-soft:#eae5da;
+  --text:#201e19; --text-dim:#6a6358; --accent:#9e5330; --accent-hover:#86431f;
+  --accent-soft:rgba(158,83,48,.085); --ok:#4a7657; --err:#ac4033; --radius:9px;
+}
+html[data-theme="dark"]{
+  --surface:#1e1c15; --surface-2:#24211a; --line:#322e25; --line-soft:#292519;
+  --text:#ece7dc; --text-dim:#a29a8b; --accent:#cd8055; --accent-hover:#e0946a;
+  --accent-soft:rgba(205,128,85,.11); --ok:#7aa88a; --err:#d4705f;
+  color-scheme:dark;
+}
+:root{color-scheme:light}
+html,body{margin:0;padding:0;background:transparent;font:inherit}
+body{font-family:inherit;font-size:14px;line-height:1.55;color:var(--text)}
+h1,h2,h3,h4{font-size:15px;margin:.6em 0 .35em;font-weight:600}
+h1{font-size:17px} p{margin:.4em 0}
+input[type=text],input[type=number],textarea,select{
+  font:inherit;color:var(--text);background:var(--surface);border:1px solid var(--line);
+  border-radius:6px;padding:6px 9px;outline:none}
+input:focus,textarea:focus,select:focus{border-color:var(--accent)}
+button{
+  font:inherit;color:var(--text);background:var(--surface-2);border:1px solid var(--line);
+  border-radius:7px;padding:6px 13px;cursor:pointer}
+button:hover{border-color:var(--accent);color:var(--accent)}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+button.primary:hover{background:var(--accent-hover);color:#fff}
+button:disabled{opacity:.45;cursor:default}
+input[type=range]{-webkit-appearance:none;appearance:none;height:4px;border-radius:2px;background:var(--line);outline:none}
+input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;appearance:none;width:16px;height:16px;border-radius:50%;background:var(--accent);cursor:pointer;border:none}
+input[type=range]::-moz-range-thumb{width:16px;height:16px;border-radius:50%;background:var(--accent);cursor:pointer;border:none}
+input[type=checkbox],input[type=radio]{accent-color:var(--accent)}
+table{border-collapse:collapse;width:100%}
+th,td{border-bottom:1px solid var(--line-soft);padding:6px 9px;text-align:left}
+th{color:var(--text-dim);font-weight:500;font-size:12.5px}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);padding:12px 14px}
+.dim{color:var(--text-dim)}
+</style>
 </head><body><script>
 (function () {
   var handlers = [];
@@ -263,6 +302,7 @@ const SCRIPT_SHELL = `<!doctype html><html><head><meta charset="utf-8">
       try { new Function(d.code)(); } catch (err) { fail(err); }
     } else if (d.type === 'state') {
       last = d;
+      if (d.theme) document.documentElement.setAttribute('data-theme', d.theme);
       for (var i = 0; i < handlers.length; i++) {
         try { handlers[i](d); } catch (err) { fail(err); }
       }
@@ -272,6 +312,14 @@ const SCRIPT_SHELL = `<!doctype html><html><head><meta charset="utf-8">
   post({ type: 'ready' });
 })();
 </script></body></html>`;
+
+/* 主题切换时给所有活着的岛重推一次状态——壳在派发前会把 data-theme 应用到文档根，
+   岛上的令牌变量随之换色。岛断开连接后自行从登记表里移除（见 sendState）。 */
+let expandedSurfaceId = null;
+const liveIslandSyncs = new Set();
+new MutationObserver(() => {
+  for (const sync of [...liveIslandSyncs]) sync();
+}).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
 
 /**
  * 脚本岛宿主。桥的纪律：
@@ -310,14 +358,17 @@ function createScriptIsland(c, ctx) {
     frame.contentWindow.postMessage({ source: 'wb-host', ...msg }, '*');
   };
   const sendState = () => {
+    if (!frame.isConnected) { liveIslandSyncs.delete(sendState); return; }
     post({
       type: 'state',
       data: ctx.getData(),
       draftPaths: Object.keys(ctx.getDrafts()),
       revision: ctx.getSnapshot().revision,
       readonly: ctx.getSnapshot().status !== 'active' || ctx.isBusy(),
+      theme: document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light',
     });
   };
+  liveIslandSyncs.add(sendState);
 
   const handler = (e) => {
     if (!frame.isConnected) { ctx.unregisterIsland(handler); return; }
@@ -475,7 +526,11 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
   const title = el('span', 'surface-title');
   headMain.append(icon('workbench', 'is-mark'), title);
   const meta = el('span', 'surface-meta');
-  head.append(headMain, meta);
+  const expandBtn = el('button', 'surface-expand');
+  expandBtn.type = 'button';
+  expandBtn.title = '展开为独立面板（Esc 收回）';
+  expandBtn.append(icon('expand'));
+  head.append(headMain, meta, expandBtn);
   const banner = el('p', 'surface-banner');
   const bannerText = el('span');
   banner.append(icon('lock'), bannerText);
@@ -604,6 +659,48 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
 
   update(snapshot, drafts);
 
+  /* 展开为独立工作面板：不搬移 DOM（搬移会让脚本岛 iframe 重载、丢岛内存活状态），
+     纯 CSS fixed 定位放大——聊天在左作控制通道，面板在右作工作台。
+     两个坑都占过：
+       - 消息容器的 content-visibility 会建堆叠上下文，把 fixed/z-index 困在消息里
+         ——展开时临时摘掉、收回时恢复；
+       - 展开状态记在模块级：轮询对账/补丁落地会重建视图，重建后自动恢复展开，
+         否则用户拖滑块拖到一半动作回来面板塌了。 */
+  let expanded = false;
+  let backdrop = null;
+  let cvVictim = null;
+  const setExpanded = (on, teardown = false) => {
+    if (expanded === on) return;
+    expanded = on;
+    if (on) expandedSurfaceId = surfaceId;
+    else if (!teardown && expandedSurfaceId === surfaceId) expandedSurfaceId = null;
+    root.classList.toggle('is-expanded', on);
+    expandBtn.classList.toggle('is-on', on);
+    if (on) {
+      let n = root.parentElement;
+      while (n && n !== document.body) {
+        if (getComputedStyle(n).contentVisibility !== 'visible') {
+          cvVictim = n;
+          n.style.contentVisibility = 'visible';
+          break;
+        }
+        n = n.parentElement;
+      }
+      backdrop = el('div', 'surface-backdrop');
+      backdrop.addEventListener('click', () => setExpanded(false));
+      document.body.append(backdrop);
+    } else {
+      backdrop?.remove();
+      backdrop = null;
+      if (cvVictim) { cvVictim.style.contentVisibility = ''; cvVictim = null; }
+    }
+  };
+  expandBtn.addEventListener('click', () => setExpanded(!expanded));
+  const onKey = (e) => { if (e.key === 'Escape' && expanded) setExpanded(false); };
+  document.addEventListener('keydown', onKey);
+  // 视图重建后恢复展开（在同一个 microtask 之后，等节点先挂进文档）
+  if (expandedSurfaceId === surfaceId) queueMicrotask(() => { if (root.isConnected) setExpanded(true); });
+
   return {
     node: root,
     update,
@@ -618,6 +715,8 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
       renderChrome();
     },
     destroy() {
+      setExpanded(false, true);
+      document.removeEventListener('keydown', onKey);
       syncers = [];
       islands.clear();
       window.removeEventListener('message', onMessage);

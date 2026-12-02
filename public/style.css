@@ -1650,6 +1650,48 @@ html[data-theme="dark"] .surface { box-shadow: 0 1px 0 rgba(255, 255, 255, .03);
   background: var(--surface);
 }
 
+.surface-expand {
+  flex: 0 0 auto;
+  display: inline-grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-faint);
+  cursor: pointer;
+}
+.surface-expand:hover { color: var(--accent); border-color: var(--line); background: var(--surface); }
+.surface-expand.is-on { color: var(--accent); }
+.surface-expand svg { width: 15px; height: 15px; display: block; }
+
+/* 展开为独立工作面板：聊天在左作控制通道，面板在右作工作台。
+   不搬移 DOM（脚本岛 iframe 会重载丢状态），纯定位放大。 */
+.surface-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 88;
+  background: rgba(24, 19, 12, .45);
+}
+.surface.is-expanded {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 89;
+  width: min(860px, 92vw);
+  margin: 0;
+  border-radius: 0;
+  border-right: none;
+  overflow-y: auto;
+  box-shadow: -24px 0 70px -20px rgba(24, 19, 12, .55);
+}
+@media (max-width: 700px) {
+  .surface.is-expanded { width: 100vw; border-left: none; }
+}
+
 .s-ico { flex: 0 0 auto; display: inline-grid; place-items: center; width: 16px; height: 16px; }
 .s-ico svg { width: 16px; height: 16px; display: block; }
 .s-ico.is-mark {

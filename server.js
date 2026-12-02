@@ -89,12 +89,18 @@ components 是扁平数组。每个组件有唯一 id（字母开头，≤48 字
 - 按钮只是「请求你做一件事」，不是对外提交或授权；要不要做、怎么做由你决定。
 - 一次回复只放一个工作台；正文照常写简短说明。
 - 结构由任务决定：改简历就按段落给 TextArea 加「重写所选」；比较岗位就用 Table 加筛选。不要套固定模板。
-- 上限：60 个组件、8 层嵌套、20 个按钮。
+- 上限：60 个组件、8 层嵌套、20 个按钮。`;
+
+const SURFACE_HINT_OPEN_SCRIPTS = `
 
 脚本岛（需要本地即时交互时）
 声明式组件只能收集输入，不会「动」：拖滑块实时重排、点筛选立即过滤、可视化对比这类需要本地逻辑的界面，用脚本岛：
 {"id","type":"Script","title"?,"height"?（像素,默认320）,"code":js字符串,"edits":["/可写路径"],"actions"?{"snake_case名":{"label":"按钮文字"}}}
-- code 在隔离沙箱里运行：没有网络、没有外链、没有存储，碰不到页面其他部分。全部自给自足，样式用内联或者自己插 <style>。
+- code 在隔离沙箱里运行：没有网络、没有外链、没有存储，碰不到页面其他部分。全部自给自足。
+- 视觉纪律：沙箱已内置宿主的设计令牌（CSS 变量）和原生控件样式，界面生来融入聊天界面——
+  · 颜色只用变量：--surface/--surface-2（卡片底色）、--line/--line-soft（边框）、--text/--text-dim（文字）、--accent/--accent-soft（主色，只给主要操作和选中态）、--ok/--err（只表达真实状态）；亮暗主题自动适配，不要自己发明色板，尤其不要深蓝/暗黑底。
+  · 按钮、输入框、滑块、表格已经按宿主样式化好了，直接用原生标签；主按钮加 class="primary"，卡片容器加 class="card"，辅助文字加 class="dim"。
+  · 你的精力花在布局、联动和计算上，不要给原生控件重写皮肤。
 - 通过预置的 wb 对象交互：
   wb.onState(fn) —— 每次状态变化调用 fn({data, draftPaths, revision, readonly})；data 是「服务端+用户草稿」合并后的完整数据。注册时如果已有状态会立刻调用一次。
   wb.setDraft(path, value) —— 写本地草稿（等价于用户在输入框打字，不出设备）。path 必须在 edits 里声明过，否则被丢弃。用户在你的界面里做的每个有意义的选择都要写成草稿，否则刷新、动作执行后状态会丢。
@@ -115,7 +121,7 @@ const SURFACE_HINT_PATCH = `
 - 只改这次动作该改的字段；用户没有提交的草稿不要动。
 - 当前状态里被截断的长文本只显示开头，不要原样回写；需要改写的内容以「参数」和「草稿」里给出的完整值为准。
 - 不需要更新工作台时不要放围栏，直接用正文回答。
-- 同样只输出 JSON，不写 HTML/CSS/JS，不放外部资源。`;
+- 同样只输出严格 JSON，除 Script.code 之外不放脚本、链接或外部资源。`;
 
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || '0.0.0.0';
@@ -1308,7 +1314,10 @@ const server = http.createServer(async (req, res) => {
         // 深度轮：占锁 → hermes → 落库 → 放锁，全部交给 runDeepTurn（与工作台动作共用）。
         // 提示词：还没有活跃工作台就直接给协议；已经有了先提醒「别重画、别打补丁」再给协议。
         const active = surfaces.bySession(session.id).find((s) => s.status === 'active');
-        const hint = !WORKBENCH_ENABLED ? ARTIFACT_HINT : active ? SURFACE_HINT_HAS + SURFACE_HINT_OPEN : SURFACE_HINT_OPEN;
+        // 脚本岛是随请求可关的（输入框旁的「交互应用」开关）：关掉后模型根本学不到
+        // 这个协议——提示词层控制，已存在的岛照常渲染。缺省开。
+        const openHint = body.scripts === false ? SURFACE_HINT_OPEN : SURFACE_HINT_OPEN + SURFACE_HINT_OPEN_SCRIPTS;
+        const hint = !WORKBENCH_ENABLED ? ARTIFACT_HINT : active ? SURFACE_HINT_HAS + openHint : openHint;
         try {
           await runDeepTurn({
             session,

@@ -393,6 +393,7 @@ const state = {
   editing: null,       // { nodeId, parentId } 正在编辑的旧提问
   attachments: [],     // 待发送的附件（已上传到官方 Files API）
   deepMode: false,     // 下一条消息是否走深度（hermes agent 后端）
+  scriptsMode: localStorage.getItem('ds.scripts') !== '0',  // 深度任务是否允许生成交互应用（脚本岛）
   deepLocked: false,   // 当前会话已绑定 hermes——永久线性深度,不可切回
   deepPoll: null,      // 断连恢复轮询的 timer
   browserPreview: null,
@@ -455,6 +456,7 @@ const els = {
   toast: $('#toast'),
   btnThink: $('#btnThink'),
   btnDeep: $('#btnDeep'),
+  btnScripts: $('#btnScripts'),
   btnBrowserPreview: $('#btnBrowserPreview'),
   btnJumpLatest: $('#btnJumpLatest'),
   sourcesScrim: $('#sourcesScrim'),
@@ -2128,7 +2130,7 @@ async function send(regenNodeId = null, artifactResponse = null) {
         model: state.model,
         useSearch: state.useSearch,
         thinking: state.thinking,
-        ...(useDeep ? { deep: true } : {}),
+        ...(useDeep ? { deep: true, scripts: state.scriptsMode } : {}),
         ...(wantsBrowserPreview ? { browserPreview: true } : {}),
         ...(editing ? { parentId } : {}),
         ...(regenNodeId ? { regenFrom: regenNodeId } : {}),
@@ -2483,6 +2485,10 @@ function syncDeepUI() {
     if (elx) elx.hidden = on;
   }
   els.btnBrowserPreview.hidden = !on || !state.config?.browserPreview;
+  if (els.btnScripts) {
+    els.btnScripts.hidden = !on;
+    els.btnScripts.setAttribute('aria-pressed', String(state.scriptsMode));
+  }
   if (els.btnBrowserPreview.hidden) els.btnBrowserPreview.setAttribute('aria-pressed', 'false');
   if (els.input) {
     els.input.placeholder = on ? '描述一个复杂任务，agent 会自主执行到底…' : '给 DeepSeek 发消息…';
@@ -2696,6 +2702,12 @@ function bindEvents() {
   els.btnBrowserPreview.addEventListener('click', () => {
     const pressed = els.btnBrowserPreview.getAttribute('aria-pressed') === 'true';
     els.btnBrowserPreview.setAttribute('aria-pressed', String(!pressed));
+  });
+  els.btnScripts?.addEventListener('click', () => {
+    state.scriptsMode = !state.scriptsMode;
+    localStorage.setItem('ds.scripts', state.scriptsMode ? '1' : '0');
+    els.btnScripts.setAttribute('aria-pressed', String(state.scriptsMode));
+    toast(state.scriptsMode ? '交互应用已开启：可生成本地可操作的界面' : '交互应用已关闭：只用文字和简单面板回答');
   });
 
   /* 明暗切换 */
