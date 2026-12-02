@@ -544,7 +544,11 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
   status.hidden = true;
   const foot = el('p', 'surface-foot');
   foot.append(icon('info'), el('span', '', '由 Hermes 生成 · 按钮只请求 Hermes 执行，不会替你对外提交'));
-  root.append(head, banner, body, status, foot);
+  const compact = el('button', 'surface-compact');
+  compact.type = 'button';
+  const compactText = el('span', 'surface-compact-text');
+  compact.append(compactText, icon('expand', 'is-end'));
+  root.append(head, compact, banner, body, status, foot);
 
   let current = snapshot;
   let currentDrafts = drafts;
@@ -553,6 +557,7 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
   let syncers = [];
   let progress = null;
   let flash = null;
+  let countsSummary = '';
 
   // 脚本岛的消息都进 window：每个视图只挂一个共享监听器，按 iframe 分发给各岛。
   // 岛handler自己校验 e.source；frame 不连了自我注销（见 createScriptIsland）
@@ -590,9 +595,29 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
     const rootDef = byId.get('root');
     body.replaceChildren(rootDef ? build(rootDef) : el('p', 's-text', '（工作台结构无效）'));
     signature = JSON.stringify(current.components);
+    // 紧凑态的内容摘要：给用户「里面有什么」的信息气味
+    let inputs = 0;
+    let buttons = 0;
+    const parts = [];
+    for (const c of current.components) {
+      if (c.type === 'Table') parts.push('表格');
+      else if (c.type === 'Script') parts.push('交互面板');
+      else if (['TextField', 'TextArea', 'Select', 'Choice', 'Checkbox'].includes(c.type)) inputs += 1;
+      else if (c.type === 'Button') buttons += 1;
+    }
+    if (inputs) parts.push(`输入 ×${inputs}`);
+    if (buttons) parts.push(`按钮 ×${buttons}`);
+    countsSummary = parts.length ? parts.join(' · ') : '查看内容';
   }
 
   function renderChrome() {
+    // 内联只是入口卡：正文、交互、冲突选边全部只在展开面板里发生。
+    // 有冲突时入口卡给警告——用户点进面板再做决策。
+    const clashCount = Object.values(currentDrafts).filter((d) => d?.conflict).length;
+    compact.classList.toggle('has-clash', clashCount > 0);
+    compactText.textContent = clashCount
+      ? `${clashCount} 处冲突待选择 · ${countsSummary}`
+      : countsSummary;
     const archived = current.status !== 'active';
     root.classList.toggle('is-archived', archived);
     title.textContent = current.title || '工作台';
@@ -676,6 +701,7 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
     else if (!teardown && expandedSurfaceId === surfaceId) expandedSurfaceId = null;
     root.classList.toggle('is-expanded', on);
     expandBtn.classList.toggle('is-on', on);
+    document.body.classList.toggle('has-expanded-surface', on);
     if (on) {
       let n = root.parentElement;
       while (n && n !== document.body) {
@@ -696,6 +722,10 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
     }
   };
   expandBtn.addEventListener('click', () => setExpanded(!expanded));
+  compact.addEventListener('click', () => setExpanded(true));
+  head.addEventListener('click', (e) => {
+    if (!e.target.closest('.surface-expand')) setExpanded(true);
+  });
   const onKey = (e) => { if (e.key === 'Escape' && expanded) setExpanded(false); };
   document.addEventListener('keydown', onKey);
   // 视图重建后恢复展开（在同一个 microtask 之后，等节点先挂进文档）

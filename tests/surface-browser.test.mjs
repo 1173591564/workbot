@@ -107,6 +107,13 @@ const shot = async (page, name) => {
   await page.waitForTimeout(150);
   await page.screenshot({ path: join(SHOT_DIR, name) });
 };
+const expandSurface = async (page) => {
+  await page.waitForSelector('.surface');
+  // 幂等：补丁落地重建视图时展开态会自动恢复，再点就变成收回了
+  const already = await page.evaluate(() => document.querySelector('.surface')?.classList.contains('is-expanded'));
+  if (!already) await page.click('.surface-expand');
+  await page.waitForSelector('.surface.is-expanded');
+};
 const status = (page, text) => page.waitForFunction(
   (want) => document.querySelector('.surface-status')?.textContent.includes(want),
   text,
@@ -140,7 +147,7 @@ test('workbench in the browser: drafts survive updates, conflicts are shown, dis
   await page.click('#btnDeep');
   await page.fill('#input', '帮我改简历');
   await page.click('#btnSend');
-  await page.waitForSelector('.surface');
+  await expandSurface(page);
   assert.equal(await page.textContent('.surface-title'), '简历编辑');
   assert.equal(await page.inputValue(`${field('/resume/p1')} textarea`), '第一段原文');
   assert.equal(await page.textContent('.surface-meta'), 'v1');
@@ -185,7 +192,7 @@ test('workbench in the browser: drafts survive updates, conflicts are shown, dis
 
   // 刷新回来：冲突条出现，草稿还在，不静默覆盖
   await page.reload();
-  await page.waitForSelector('.surface');
+  await expandSurface(page);
   assert.equal(await page.isVisible(`${field('/resume/p2')} .s-conflict`), true);
   assert.match(await page.textContent(`${field('/resume/p2')} .s-conflict-text`), /另一台设备改的/);
   assert.equal(await page.inputValue(`${field('/resume/p2')} textarea`), '第二段：我的草稿');
@@ -219,7 +226,7 @@ test('workbench in the browser: drafts survive updates, conflicts are shown, dis
   assert.equal(other2.status, 200);
   await other2.text();
   await page.reload();
-  await page.waitForSelector('.surface');
+  await expandSurface(page);
   assert.equal(await page.isVisible(`${field('/resume/p2')} .s-conflict`), true);
   await page.click(`${field('/resume/p2')} .s-conflict button:last-child`);
   assert.equal(await page.isVisible(`${field('/resume/p2')} .s-conflict`), false);
@@ -287,7 +294,7 @@ test('workbench in the browser: a different task renders a different structure',
   await page.click('#btnDeep');
   await page.fill('#input', '帮我比较两个岗位');
   await page.click('#btnSend');
-  await page.waitForSelector('.surface');
+  await expandSurface(page);
   assert.equal(await page.textContent('.surface-title'), '岗位比较');
   // 表格、卡片、下拉、单选、开关、两个按钮——没有一个是简历工作台里的东西
   assert.equal(await page.locator('.surface table tbody tr').count(), 2);
@@ -331,14 +338,16 @@ test('workbench in the browser: a queued action waits for the running turn, and 
     return streamText(res, patch({ '/resume/p1': '第一段：排队后重写' }));
   });
   const bot = await startChatbot(t, { hermesUrl: hermes.url });
-  const { page, errors } = await openPage(t, bot);
+  // 桌面视口：这个测试要在面板开着的同时继续发消息——手机全屏面板下没有输入框可用（真实形态）
+  const { page, errors } = await openPage(t, bot, { mobile: false });
 
   await page.click('#btnDeep');
   await page.fill('#input', '帮我改简历');
   await page.click('#btnSend');
   await page.waitForSelector('.surface');
 
-  // content-visibility 的高度缓存：工作台的高度必须算进它所在的那条消息
+  // content-visibility 的高度缓存：内联入口卡的高度必须算进它所在的那条消息。
+  // 要在展开面板之前量——面板是 fixed 定位，不在消息的布局流里。
   await page.waitForTimeout(600);
   const cv = await page.evaluate(() => {
     const surface = document.querySelector('.surface');
@@ -352,8 +361,10 @@ test('workbench in the browser: a queued action waits for the running turn, and 
   });
   const cached = Number(cv.intrinsic.match(/(\d+)px/)?.[1] || 0);
   assert.ok(cv.inMessage, '工作台挂在生成它的那条回答里');
-  assert.ok(cached > cv.surface, `缓存高度 ${cached} 应包含工作台 ${cv.surface}`);
+  assert.ok(cached > cv.surface, `缓存高度 ${cached} 应包含入口卡 ${cv.surface}`);
   assert.ok(Math.abs(cached - cv.real) <= 2, `缓存高度 ${cached} 应等于实测 ${cv.real}`);
+  assert.ok(cv.surface < 160, `入口卡应紧凑（实测 ${cv.surface}px）`);
+  await expandSurface(page);
 
   // 聊天轮在跑：动作排队（202），不打断聊天，也不重复执行
   await page.fill('#input', '再帮我看看');

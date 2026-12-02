@@ -126,6 +126,10 @@ async function openComparator(t, bot) {
   await page.fill('#input', '帮我比较两个岗位');
   await page.click('#btnDeep');
   await page.click('#btnSend');
+  // 正文内联只是入口卡，交互全在展开面板里——先进面板
+  await page.waitForSelector('.surface-expand');
+  await page.click('.surface-expand');
+  await page.waitForSelector('.surface.is-expanded');
   const frame = page.frameLocator('.s-script-frame');
   await frame.locator('#research').waitFor({ timeout: 15_000 });
   return { page, frame, errors };

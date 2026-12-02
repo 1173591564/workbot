@@ -1669,6 +1669,33 @@ html[data-theme="dark"] .surface { box-shadow: 0 1px 0 rgba(255, 255, 255, .03);
 
 /* 展开为独立工作面板：聊天在左作控制通道，面板在右作工作台。
    不搬移 DOM（脚本岛 iframe 会重载丢状态），纯定位放大。 */
+/* 内联紧凑态：工作台在聊天流里只是锚点卡片，正文与交互全在展开面板。
+   display:none 不卸载 iframe——岛内状态不丢，展开即还原。 */
+.surface:not(.is-expanded) .surface-body,
+.surface:not(.is-expanded) .surface-foot { display: none; }
+.surface-compact {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 10px 16px;
+  border: none;
+  border-top: 1px solid var(--line-soft);
+  background: transparent;
+  color: var(--text-dim);
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+  text-align: left;
+}
+.surface-compact:hover { color: var(--accent); background: var(--accent-soft); }
+.surface-compact-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.surface-compact .s-ico.is-end { flex: 0 0 auto; opacity: .7; }
+.surface.is-expanded .surface-compact { display: none; }
+.surface:not(.is-expanded) .surface-head { cursor: pointer; }
+.surface-compact.has-clash { color: var(--err); }
+
 .surface-backdrop {
   position: fixed;
   inset: 0;
@@ -1681,12 +1708,18 @@ html[data-theme="dark"] .surface { box-shadow: 0 1px 0 rgba(255, 255, 255, .03);
   right: 0;
   bottom: 0;
   z-index: 89;
-  width: min(860px, 92vw);
+  width: clamp(420px, 55vw, 860px);
   margin: 0;
   border-radius: 0;
   border-right: none;
   overflow-y: auto;
   box-shadow: -24px 0 70px -20px rgba(24, 19, 12, .55);
+}
+/* 宽屏是真并排：聊天列让出面板宽度，输入框一直是活的控制通道——
+   背板只会挡点击，这种模式下不画。窄屏（手机）面板全屏，输入框天然让位给工作面。 */
+@media (min-width: 701px) {
+  body.has-expanded-surface .main { margin-right: clamp(420px, 55vw, 860px); }
+  .surface-backdrop { display: none; }
 }
 @media (max-width: 700px) {
   .surface.is-expanded { width: 100vw; border-left: none; }
