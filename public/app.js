@@ -936,7 +936,10 @@ async function runSurfaceAction(surfaceId, button) {
     baseRevision: snapshot.revision,
     action: button.action,
     sourceComponentId: button.id,
-    context: resolveContext(button.context, effectiveData(snapshot, drafts)),
+    // 脚本动作没有声明参数：用户输入走 payload（服务端限体积），不做路径重解析
+    ...(button.script
+      ? (button.payload !== undefined ? { payload: button.payload } : {})
+      : { context: resolveContext(button.context, effectiveData(snapshot, drafts)) }),
     drafts: draftList(drafts),
   };
 

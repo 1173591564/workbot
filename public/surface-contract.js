@@ -28,13 +28,18 @@ export const LIMITS = Object.freeze({
   patchPaths: 40,
   patchComponents: 30,
   drafts: 60,
+  scripts: 4,          // 单个工作台里的脚本岛上限
+  scriptCode: 30_000,  // 脚本源码长度
+  scriptEdits: 12,     // 单个脚本可写的路径数
+  scriptActions: 6,    // 单个脚本可声明的动作数
+  payloadBytes: 4_000, // 脚本动作的 payload 序列化体积
 });
 
 export const COMPONENT_TYPES = Object.freeze([
   'Column', 'Row', 'Card',
   'Heading', 'Text', 'Badge', 'Divider', 'Table',
   'TextField', 'TextArea', 'Select', 'Checkbox', 'Choice',
-  'Button',
+  'Button', 'Script',
 ]);
 const TYPE_SET = new Set(COMPONENT_TYPES);
 const INPUT_TYPES = new Set(['TextField', 'TextArea', 'Select', 'Checkbox', 'Choice']);
@@ -318,6 +323,43 @@ export function normalizeComponent(raw) {
       }
       return c;
     }
+    case 'Script': {
+      // 脚本岛：模型写的 JS 在沙箱 iframe 里跑，经窄桥读写。代码本身就是不可信输入，
+      // 这里的校验只管形状与体积——真正的边界在渲染层的 sandbox + connect-src 'none'。
+      if (typeof raw.code !== 'string' || !raw.code.trim() || raw.code.length > LIMITS.scriptCode) return null;
+      c.code = raw.code;
+      if (raw.title !== undefined) {
+        if (!literalText(raw.title, 200)) return null;
+        c.title = raw.title;
+      }
+      if (raw.height !== undefined) {
+        if (!Number.isFinite(raw.height)) return null;
+        c.height = Math.min(900, Math.max(120, Math.round(raw.height)));
+      }
+      // edits 是这个脚本允许写草稿的路径白名单：和输入组件的 bind 同等地位。
+      // 没声明的路径，脚本写了服务端也不认——防止脚本凭空捏造模型看到的内容
+      if (!Array.isArray(raw.edits) || raw.edits.length > LIMITS.scriptEdits) return null;
+      const edits = [];
+      for (const p of raw.edits) {
+        if (typeof p !== 'string' || !parsePath(p) || edits.includes(p)) return null;
+        // 凭据路径不许进草稿，和输入组件的敏感词规则同源
+        if (SENSITIVE_RE.test(p)) return null;
+        edits.push(p);
+      }
+      c.edits = edits;
+      if (raw.actions !== undefined) {
+        if (!isPlainObject(raw.actions)) return null;
+        const entries = Object.entries(raw.actions);
+        if (entries.length > LIMITS.scriptActions) return null;
+        const acts = {};
+        for (const [name, spec] of entries) {
+          if (!ACTION_RE.test(name) || !isPlainObject(spec) || !literalText(spec.label, 200)) return null;
+          acts[name] = { label: spec.label };
+        }
+        if (entries.length) c.actions = acts;
+      }
+      return c;
+    }
     default:
       return null;
   }
@@ -333,10 +375,13 @@ export function refPaths(c) {
   return out;
 }
 
-/** 输入类组件绑定的路径 —— 也就是「字段」 */
+/** 可编辑路径 —— 输入组件的 bind ∪ 脚本岛声明的 edits，也就是「字段」 */
 export function inputPaths(components) {
   const out = new Set();
-  for (const c of components) if (INPUT_TYPES.has(c.type)) out.add(c.bind);
+  for (const c of components) {
+    if (INPUT_TYPES.has(c.type)) out.add(c.bind);
+    if (c.type === 'Script') for (const p of c.edits) out.add(p);
+  }
   return out;
 }
 
@@ -436,6 +481,9 @@ export function normalizeSurface(input) {
   }
   if (graph.components.filter((c) => c.type === 'Button').length > LIMITS.buttons) {
     return { ok: false, errors: ['按钮太多'], warnings };
+  }
+  if (graph.components.filter((c) => c.type === 'Script').length > LIMITS.scripts) {
+    return { ok: false, errors: ['脚本岛太多'], warnings };
   }
   ensureBindings(graph.components, data, warnings);
   return { ok: true, surface: { title, components: graph.components, data }, errors, warnings };
@@ -604,8 +652,9 @@ export const previewValue = (v) => (typeof v === 'string' ? v : JSON.stringify(v
 
 /**
  * 校验动作请求。
- *   - 动作必须由当前组件里的某个 Button 声明；参数键必须是声明过的。
- *   - 路径参数由服务端按「快照 + 草稿」重新解析；客户端传来的值只用来对账。
+ *   - 动作必须由当前组件里的某个 Button 或 Script 声明；参数键必须是声明过的。
+ *   - Button 的路径参数由服务端按「快照 + 草稿」重新解析；客户端传来的值只用来对账。
+ *   - Script 动作没有声明参数，用户输入走 payload（限体积的自由 JSON）和草稿。
  *   - 草稿按字段 baseRev 判过期；路径参数按 baseRevision 判过期。
  * 返回 { ok, action, stale, errors }。stale 非空表示有字段在客户端上次看到之后被服务端改过。
  */
@@ -617,18 +666,42 @@ export function validateActionRequest(body, surface) {
   if (!Number.isInteger(baseRevision) || baseRevision < 1) return fail('baseRevision 无效');
   if (typeof action !== 'string' || !ACTION_RE.test(action)) return fail('action 无效');
 
+  // 动作有两个来源：Button（声明 context，服务端重解析）和 Script 脚本岛
+  // （声明在 actions 里，没有 context——用户输入走 payload 和草稿，二者都按用户输入对待）
   const buttons = surface.components.filter((c) => c.type === 'Button' && c.action === action);
-  if (!buttons.length) return fail('这个工作台没有声明该动作');
-  const button = sourceComponentId === undefined ? buttons[0] : buttons.find((b) => b.id === sourceComponentId);
-  if (!button) return fail('sourceComponentId 与动作不匹配');
+  const scripts = surface.components.filter((c) => c.type === 'Script' && c.actions && action in c.actions);
+  if (!buttons.length && !scripts.length) return fail('这个工作台没有声明该动作');
+  let button = null;
+  let script = null;
+  if (sourceComponentId !== undefined) {
+    button = buttons.find((b) => b.id === sourceComponentId) || null;
+    script = button ? null : scripts.find((s) => s.id === sourceComponentId) || null;
+    if (!button && !script) return fail('sourceComponentId 与动作不匹配');
+  } else {
+    button = buttons[0] || null;
+    script = button ? null : scripts[0] || null;
+  }
 
-  const declared = button.context || {};
+  const declared = button?.context || {};
   const clientContext = context === undefined ? {} : context;
   if (!isPlainObject(clientContext)) return fail('context 必须是对象');
   for (const k of Object.keys(clientContext)) if (!(k in declared)) return fail(`context 含未声明的参数：${k}`);
 
+  // payload 是脚本动作的自由参数：模型声明不了它的形状（就像聊天里的自由文本），
+  // 所以只能限体积和结构深度；语义对不对由模型自己判断
+  const { payload } = body;
+  let cleanPayload;
+  if (payload !== undefined) {
+    if (!script) return fail('只有脚本动作可以携带 payload');
+    if (!validValue(payload) || JSON.stringify(payload).length > LIMITS.payloadBytes) return fail('payload 无效或超过体积上限');
+    cleanPayload = clone(payload);
+  }
+
+  // 草稿的合法路径：输入组件的 bind ∪ 脚本岛声明的 edits
   const bound = new Map();
   for (const c of surface.components) if (INPUT_TYPES.has(c.type) && !bound.has(c.bind)) bound.set(c.bind, c);
+  const scriptEdits = new Set();
+  for (const c of surface.components) if (c.type === 'Script') for (const p of c.edits) scriptEdits.add(p);
   const stale = [];
   const draftList = [];
   if (drafts !== undefined) {
@@ -638,15 +711,18 @@ export function validateActionRequest(body, surface) {
       if (!isPlainObject(d) || typeof d.path !== 'string' || !parsePath(d.path) || !validValue(d.value) ||
           !Number.isInteger(d.baseRev) || d.baseRev < 0 || seen.has(d.path)) return fail('drafts 条目无效');
       seen.add(d.path);
-      // 只认输入组件绑定的路径：没被绑定的路径没有草稿可言（组件刚被补丁删掉等），忽略即可。
+      // 只认输入组件绑定的路径和脚本声明的 edits：没声明的路径没有草稿可言（组件刚被补丁删掉等），忽略即可。
       // 绝不能拿它去改动作参数——那等于让客户端凭空伪造模型看到的内容。
       const input = bound.get(d.path);
-      if (!input) continue;
-      // 草稿的值必须符合输入组件的类型，不能拿对象/数组去冒充文本框内容
-      const typeOk = input.type === 'Checkbox' ? typeof d.value === 'boolean'
-        : input.type === 'Select' || input.type === 'Choice' ? d.value === null || typeof d.value === 'string'
-          : typeof d.value === 'string';
-      if (!typeOk) return fail('drafts 条目无效');
+      const fromScript = !input && scriptEdits.has(d.path);
+      if (!input && !fromScript) continue;
+      // 输入组件的草稿要过类型检查（不能拿对象冒充文本框内容）；脚本路径的值形状由脚本自己定
+      if (input) {
+        const typeOk = input.type === 'Checkbox' ? typeof d.value === 'boolean'
+          : input.type === 'Select' || input.type === 'Choice' ? d.value === null || typeof d.value === 'string'
+            : typeof d.value === 'string';
+        if (!typeOk) return fail('drafts 条目无效');
+      }
       if ((surface.fieldRev[d.path] || 0) > d.baseRev) stale.push(d.path);
       draftList.push({ path: d.path, value: d.value, baseRev: d.baseRev });
     }
@@ -675,8 +751,9 @@ export function validateActionRequest(body, surface) {
       eventId,
       baseRevision,
       name: action,
-      sourceComponentId: button.id,
+      sourceComponentId: (button || script).id,
       context: resolved,
+      ...(cleanPayload !== undefined ? { payload: cleanPayload } : {}),
       // 草稿原文只在本次执行里用（拼进提示词）；落库时只留摘要
       drafts: draftList.map((d) => ({ path: d.path, value: d.value, baseRev: d.baseRev })),
     },

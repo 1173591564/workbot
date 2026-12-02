@@ -84,12 +84,26 @@ components 是扁平数组。每个组件有唯一 id（字母开头，≤48 字
 {"path":"/a"} 表示「取 data 里 /a 的值」。每个输入组件绑定的路径都要在 data 里预先放好初值。
 
 规则
-- 只输出 JSON：不写 HTML/CSS/JS，不放链接、脚本或外部资源。
+- 工作台是严格 JSON：除 Script.code 之外不放任何脚本、链接或外部资源。
 - 不要收集密码、验证码、令牌、密钥等任何凭据。
 - 按钮只是「请求你做一件事」，不是对外提交或授权；要不要做、怎么做由你决定。
 - 一次回复只放一个工作台；正文照常写简短说明。
-- 结构由任务决定：改简历就按段落给 TextArea 加「重写所选」；比较岗位就用 Table 加筛选按钮。不要套固定模板。
-- 上限：60 个组件、8 层嵌套、20 个按钮。`;
+- 结构由任务决定：改简历就按段落给 TextArea 加「重写所选」；比较岗位就用 Table 加筛选。不要套固定模板。
+- 上限：60 个组件、8 层嵌套、20 个按钮。
+
+脚本岛（需要本地即时交互时）
+声明式组件只能收集输入，不会「动」：拖滑块实时重排、点筛选立即过滤、可视化对比这类需要本地逻辑的界面，用脚本岛：
+{"id","type":"Script","title"?,"height"?（像素,默认320）,"code":js字符串,"edits":["/可写路径"],"actions"?{"snake_case名":{"label":"按钮文字"}}}
+- code 在隔离沙箱里运行：没有网络、没有外链、没有存储，碰不到页面其他部分。全部自给自足，样式用内联或者自己插 <style>。
+- 通过预置的 wb 对象交互：
+  wb.onState(fn) —— 每次状态变化调用 fn({data, draftPaths, revision, readonly})；data 是「服务端+用户草稿」合并后的完整数据。注册时如果已有状态会立刻调用一次。
+  wb.setDraft(path, value) —— 写本地草稿（等价于用户在输入框打字，不出设备）。path 必须在 edits 里声明过，否则被丢弃。用户在你的界面里做的每个有意义的选择都要写成草稿，否则刷新、动作执行后状态会丢。
+  wb.fireAction(name, payload?) —— 请求 Hermes 执行动作。name 必须在 actions 里声明。payload 是自由 JSON（≤4KB），原样转述给 Hermes。
+  wb.resize(height) —— 调整岛的高度（120-900）。
+- 界面自己建在 document.body 里。第一帧先画出骨架，再等 wb.onState。
+- readonly 为 true 时（动作执行中或已归档）把交互控件禁用。
+- 脚本岛的界面元素不需要也不应该重复声明式组件已经做好的事：纯收集输入用声明式，需要计算/联动/可视化才用脚本岛。
+- 上限：4 个脚本岛、code ≤30000 字符、edits ≤12 条、每个岛 actions ≤6 个。`;
 
 const SURFACE_HINT_PATCH = `
 
@@ -237,6 +251,10 @@ function componentOutline(components) {
     if (c.text !== undefined) bits.push(typeof c.text === 'string' ? `text=${JSON.stringify(c.text.slice(0, 40))}` : `text=${c.text.path}`);
     if (c.rows) bits.push(`rows=${c.rows.path}`);
     if (c.action) bits.push(`action=${c.action}`);
+    if (c.type === 'Script') {
+      bits.push(`edits=[${c.edits.join(',')}]`);
+      if (c.actions) bits.push(`actions=[${Object.keys(c.actions).join(',')}]`);
+    }
     if (c.children) bits.push(`children=[${c.children.join(',')}]`);
     return `- ${bits.join(' ')}`;
   }).join('\n');
@@ -248,13 +266,25 @@ const clipText = (v, max) => {
 };
 
 /** 动作轮发给 hermes 的完整提示词：动作 + 参数 + 草稿 + 当前状态 + 组件清单 + 补丁规则 */
+/** 动作来源可能是按钮，也可能是脚本岛——标签的取法不一样 */
+function actionLabel(surface, action) {
+  const c = surface.components.find((x) => x.id === action.sourceComponentId);
+  if (!c) return action.name;
+  if (c.type === 'Button') return c.label;
+  if (c.type === 'Script' && c.actions?.[action.name]) return c.actions[action.name].label;
+  return action.name;
+}
+
 function buildActionPrompt(surface, action, drafts = []) {
-  const button = surface.components.find((c) => c.id === action.sourceComponentId);
   const head = [
     `[工作台动作] 工作台 ${surface.id}（版本 r${surface.revision}，标题「${surface.title || '未命名'}」）`,
-    `动作：${action.name}（按钮「${button?.label || action.name}」）`,
+    `动作：${action.name}（「${actionLabel(surface, action)}」）`,
     `参数：${clipText(action.context, 12_000)}`,
   ];
+  if (action.payload !== undefined) {
+    // 脚本岛的自由输入：形状服务端校验不了，原样转述，语义由模型自己判断
+    head.push(`用户输入（脚本界面收集，自由形状）：${clipText(action.payload, 6_000)}`);
+  }
   if (drafts.length) {
     head.push('用户随动作提交的草稿（用户在工作台里改过、尚未写回的内容）：');
     for (const d of drafts) head.push(`- ${d.path}：${clipText(d.value, 6_000)}`);
@@ -268,10 +298,10 @@ function buildActionPrompt(surface, action, drafts = []) {
 }
 
 /** 写进消息树的动作节点：给人看的简版，完整参数在工作台的动作记录里 */
-function describeAction(action, button) {
+function describeAction(surface, action) {
   // 聊天树里只留一句人话：参数与草稿摘要已经持久化在工作台的动作记录里，
   // 这里再塞原始 JSON 对用户只是噪音。前缀是前端识别「操作痕迹」的标记。
-  return `[工作台动作] ${button?.label || action.name}`;
+  return `[工作台动作] ${actionLabel(surface, action)}`;
 }
 
 /** 工作台当前有没有正在跑的动作（断线恢复用：进度镜像在 deepRuns 里） */
@@ -512,12 +542,11 @@ async function runDeepTurn({ session, userNode, prompt, browserPreview = false, 
 }
 
 /** 执行一个已落库的工作台动作：动作节点 → hermes 回合 → 补丁 → 动作状态 */
-async function runSurfaceAction(session, surface, action, drafts, send) {
-  const button = surface.components.find((c) => c.id === action.sourceComponentId);
+async function runSurfaceAction(session, surface, action, drafts, send, payload) {
   const userNode = addNode(session.id, {
     parentId: session.leafId || null,
     role: 'user',
-    content: describeAction(action, button),
+    content: describeAction(surface, action),
     deep: true,
   });
   if (userNode) setLeaf(session.id, userNode.id);
@@ -531,7 +560,7 @@ async function runSurfaceAction(session, surface, action, drafts, send) {
     turn = await runDeepTurn({
       session,
       userNode,
-      prompt: buildActionPrompt(surface, action, drafts),
+      prompt: buildActionPrompt(surface, payload !== undefined ? { ...action, payload } : action, drafts),
       send,
       surface,
     });
@@ -605,7 +634,7 @@ async function pumpSurfaceQueue(sessionId) {
       return;
     }
     deepRuns.set(sessionId, { startedAt: Date.now(), surfaceId: surface.id, actionId: action.id });
-    await runSurfaceAction(session, surface, action, next.drafts, () => {});
+    await runSurfaceAction(session, surface, action, next.drafts, () => {}, next.payload);
   } catch (err) {
     console.error('[surface] 队列执行失败：', err);
     deepRuns.delete(sessionId);
@@ -1069,7 +1098,7 @@ const server = http.createServer(async (req, res) => {
 
         if (deepRuns.has(session.id) || surfaceQueue.get(session.id)?.length) {
           const queue = surfaceQueue.get(session.id) || [];
-          queue.push({ surfaceId, actionId: action.id, drafts });
+          queue.push({ surfaceId, actionId: action.id, drafts, payload: validated.action.payload });
           surfaceQueue.set(session.id, queue);
           return json(res, 202, {
             action: briefAction(action),
@@ -1082,7 +1111,7 @@ const server = http.createServer(async (req, res) => {
         deepRuns.set(session.id, { startedAt: Date.now(), surfaceId, actionId: action.id });
         const sse = openSse(res);
         try {
-          await runSurfaceAction(session, surface, action, drafts, sse.send);
+          await runSurfaceAction(session, surface, action, drafts, sse.send, validated.action.payload);
         } finally {
           sse.close();
         }

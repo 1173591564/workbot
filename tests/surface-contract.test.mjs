@@ -244,3 +244,94 @@ test('paths follow JSON Pointer rules and cannot reach the prototype chain', () 
   assert.equal(setPath(data, '/missing/x', 1), false, '不创建中间层');
   assert.deepEqual(resolveContext({ a: { path: '/a/b~1c/0/x' }, b: 7, c: { path: '/nope' } }, data), { a: 2, b: 7, c: null });
 });
+
+/* 脚本岛：拖动排序器 + 一个动作。edits/actions 都在组件里声明 */
+const SCRIPTED = {
+  title: '岗位排序器',
+  components: [
+    { id: 'root', type: 'Column', children: ['head', 'cmp'] },
+    { id: 'head', type: 'Heading', text: '拖滑块，排名实时变' },
+    {
+      id: 'cmp',
+      type: 'Script',
+      title: '权重调节',
+      height: 420,
+      code: 'wb.onState(function(s){ /* render */ });',
+      edits: ['/weights/salary', '/weights/commute'],
+      actions: { pick_top: { label: '深入调研第一名' } },
+    },
+  ],
+  data: {
+    jobs: [{ company: 'A 公司', salary: 35 }, { company: 'B 公司', salary: 28 }],
+    weights: { salary: 5, commute: 5 },
+  },
+};
+
+test('normalizeSurface keeps valid script islands and refuses broken ones', () => {
+  const ok = normalizeSurface(JSON.parse(JSON.stringify(SCRIPTED)));
+  assert.equal(ok.ok, true, JSON.stringify(ok.errors));
+  const cmp = ok.surface.components.find((c) => c.type === 'Script');
+  assert.deepEqual(cmp.edits, ['/weights/salary', '/weights/commute']);
+  assert.deepEqual(cmp.actions, { pick_top: { label: '深入调研第一名' } });
+  // 脚本路径和输入组件的 bind 一样是「字段」：草稿不会被三方合并丢掉
+  assert.ok(inputPaths(ok.surface.components).has('/weights/salary'));
+
+  const variants = [
+    ['没有 edits', (s) => { const c = s.components[2]; delete c.edits; }],
+    ['edits 不是合法路径', (s) => { s.components[2].edits = ['weights']; }],
+    ['edits 碰凭据路径', (s) => { s.components[2].edits = ['/weights/salary', '/user/password']; }],
+    ['code 为空', (s) => { s.components[2].code = '  '; }],
+    ['code 超长', (s) => { s.components[2].code = ` ${'x'.repeat(31_000)}`; }],
+    ['actions 形状不对', (s) => { s.components[2].actions = { pick_top: { label: 5 } }; }],
+    ['actions 名字不是 snake_case', (s) => { s.components[2].actions = { PickTop: { label: 'x' } }; }],
+  ];
+  for (const [what, mutate] of variants) {
+    const input = JSON.parse(JSON.stringify(SCRIPTED));
+    mutate(input);
+    const result = normalizeSurface(input);
+    const survived = result.ok && result.surface.components.some((c) => c.type === 'Script');
+    assert.equal(survived, false, `${what} 应该被丢弃或拒绝`);
+  }
+});
+
+test('validateActionRequest accepts script actions with payload and script drafts', () => {
+  const surface = snapshot({
+    revision: 2,
+    components: [
+      { id: 'root', type: 'Column', children: ['cmp'] },
+      {
+        id: 'cmp', type: 'Script', code: 'x',
+        edits: ['/weights/salary'],
+        actions: { pick_top: { label: '深入调研第一名' } },
+      },
+    ],
+    data: { weights: { salary: 5 }, jobs: [] },
+    fieldRev: {},
+  });
+
+  // 合法：payload 自由形状（数组也行），草稿用脚本路径、值形状不受输入组件类型限制
+  const ok = validateActionRequest({
+    eventId: 'evt-script0001', baseRevision: 2, action: 'pick_top', sourceComponentId: 'cmp',
+    payload: { ranked: ['A 公司', 'B 公司'], formula: 'salary*w1' },
+    drafts: [{ path: '/weights/salary', value: 8, baseRev: 0 }],
+  }, surface);
+  assert.equal(ok.ok, true, JSON.stringify(ok.errors));
+  assert.deepEqual(ok.action.payload, { ranked: ['A 公司', 'B 公司'], formula: 'salary*w1' });
+  assert.deepEqual(ok.action.drafts, [{ path: '/weights/salary', value: 8, baseRev: 0 }]);
+
+  // 没声明的动作/payload 给按钮/payload 超长：拒
+  for (const bad of [
+    { eventId: 'evt-script0002', baseRevision: 2, action: 'nuke_all', sourceComponentId: 'cmp' },
+    { eventId: 'evt-script0003', baseRevision: 2, action: 'pick_top', sourceComponentId: 'cmp', payload: 'x'.repeat(5_000) },
+    // 字面量里写 __proto__ 不会产生自有键，真正的原型链键要用 JSON.parse 造
+    { eventId: 'evt-script0004', baseRevision: 2, action: 'pick_top', sourceComponentId: 'cmp', payload: JSON.parse('{"a":{"__proto__":{}}}') },
+  ]) {
+    assert.equal(validateActionRequest(bad, surface).ok, false, JSON.stringify(bad));
+  }
+
+  // payload 属于脚本动作：按钮动作不许带
+  const buttonSurface = snapshot();
+  assert.equal(validateActionRequest({
+    eventId: 'evt-script0005', baseRevision: 1, action: 'draft_letter', sourceComponentId: 'apply', payload: {},
+  }, buttonSurface).ok, false);
+});

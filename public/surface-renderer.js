@@ -9,7 +9,7 @@
  *   - 组件结构没变时只同步值，不重建 DOM——用户正在打字时焦点和光标不受影响。
  *   - 桌面浏览器与安卓 WebView 共用这一份（localStorage 已开启，草稿可用）。
  */
-import { formatValue, getPath, isPathRef, setPath } from './surface-contract.js';
+import { formatValue, getPath, isPathRef, setPath, validValue, LIMITS } from './surface-contract.js';
 
 const el = (tag, cls, text) => {
   const n = document.createElement(tag);
@@ -223,6 +223,143 @@ function createInput(c, ctx) {
 }
 
 /* ------------------------------------------------------------------ */
+/* 脚本岛：模型写的 JS 关在沙箱 iframe 里，经窄桥读写                     */
+/* ------------------------------------------------------------------ */
+
+/*
+ * 壳是常量 HTML，不含任何模型内容——模型代码只以 postMessage 的方式送进去 eval，
+ * 永远不做字符串拼接进 HTML，所以没有 </script> 逃逸这一类问题。
+ * 三道锁：sandbox 不给 allow-same-origin（透明源，碰不到父页面和存储）；
+ * meta CSP default-src 'none'（发不了网络请求）；桥消息白名单（形状不对直接丢）。
+ * 里面不能用反引号和 ${——这段壳本身住在外层模板字符串里。
+ */
+const SCRIPT_SHELL = `<!doctype html><html><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; img-src data:; font-src data:">
+<style>html,body{margin:0;padding:0;background:transparent;font:inherit}body{font-family:inherit;font-size:14px;color:inherit}</style>
+</head><body><script>
+(function () {
+  var handlers = [];
+  var last = null;
+  function post(msg) {
+    msg.source = 'wb-guest';
+    parent.postMessage(msg, '*');
+  }
+  function fail(err) {
+    post({ type: 'error', message: String((err && err.message) || err || '脚本错误') });
+  }
+  window.wb = {
+    onState: function (fn) {
+      handlers.push(fn);
+      if (last) { try { fn(last); } catch (err) { fail(err); } }
+    },
+    setDraft: function (path, value) { post({ type: 'draft', path: path, value: value }); },
+    fireAction: function (name, payload) { post({ type: 'action', name: name, payload: payload }); },
+    resize: function (h) { post({ type: 'resize', height: h }); }
+  };
+  window.addEventListener('message', function (e) {
+    var d = e.data;
+    if (!d || d.source !== 'wb-host') return;
+    if (d.type === 'exec') {
+      try { new Function(d.code)(); } catch (err) { fail(err); }
+    } else if (d.type === 'state') {
+      last = d;
+      for (var i = 0; i < handlers.length; i++) {
+        try { handlers[i](d); } catch (err) { fail(err); }
+      }
+    }
+  });
+  window.addEventListener('error', function (e) { fail(e.message || 'script error'); });
+  post({ type: 'ready' });
+})();
+</script></body></html>`;
+
+/**
+ * 脚本岛宿主。桥的纪律：
+ *   - 只收本 iframe 发的、形状在白名单里的消息；draft 的路径必须在组件声明的 edits 里
+ *   - 动作名必须在组件声明的 actions 里；eventId 由宿主生成，客人说了不算
+ *   - iframe 一旦发生第二次 load（JS 自导航——沙箱挡不住 iframe 导航自己），
+ *     说明内容已不可信：立刻处死换成错误提示，不再转发任何状态
+ */
+function createScriptIsland(c, ctx) {
+  const wrap = el('div', 's-script');
+  const head = el('div', 's-script-head');
+  if (c.title) head.append(el('span', 's-script-title', c.title));
+  const errLine = el('span', 's-script-error');
+  errLine.hidden = true;
+  head.append(errLine);
+  const frame = document.createElement('iframe');
+  frame.className = 's-script-frame';
+  frame.setAttribute('sandbox', 'allow-scripts');
+  frame.setAttribute('srcdoc', SCRIPT_SHELL);
+  frame.style.height = `${c.height || 320}px`;
+  wrap.append(head, frame);
+  if (!c.title) head.hidden = true;
+
+  let dead = false;
+  let execSent = false;
+  const fail = (text) => {
+    dead = true;
+    head.hidden = false;
+    errLine.hidden = false;
+    errLine.textContent = text;
+    frame.style.opacity = '0.45';
+    frame.style.pointerEvents = 'none';
+  };
+  const post = (msg) => {
+    if (dead || !frame.contentWindow) return;
+    frame.contentWindow.postMessage({ source: 'wb-host', ...msg }, '*');
+  };
+  const sendState = () => {
+    post({
+      type: 'state',
+      data: ctx.getData(),
+      draftPaths: Object.keys(ctx.getDrafts()),
+      revision: ctx.getSnapshot().revision,
+      readonly: ctx.getSnapshot().status !== 'active' || ctx.isBusy(),
+    });
+  };
+
+  const handler = (e) => {
+    if (!frame.isConnected) { ctx.unregisterIsland(handler); return; }
+    if (dead || e.source !== frame.contentWindow) return;
+    const d = e.data;
+    if (!d || d.source !== 'wb-guest') return;
+    if (d.type === 'ready') {
+      if (!execSent) {
+        execSent = true;
+        post({ type: 'exec', code: c.code });
+      }
+      sendState();
+    } else if (d.type === 'draft') {
+      // 写草稿和文本框打字同权：路径必须在声明的 edits 里，值形状过契约检查
+      if (typeof d.path !== 'string' || !c.edits.includes(d.path)) return;
+      if (!validValue(d.value) || JSON.stringify(d.value ?? null).length > LIMITS.text) return;
+      ctx.onDraft(d.path, d.value);
+    } else if (d.type === 'action') {
+      if (typeof d.name !== 'string' || !c.actions || !(d.name in c.actions)) return;
+      if (ctx.getSnapshot().status !== 'active') return;
+      ctx.onAction({ action: d.name, id: c.id, script: true, payload: d.payload });
+    } else if (d.type === 'resize') {
+      if (Number.isFinite(d.height)) frame.style.height = `${Math.min(900, Math.max(120, Math.round(d.height)))}px`;
+    } else if (d.type === 'error') {
+      head.hidden = false;
+      errLine.hidden = false;
+      errLine.textContent = `脚本出错：${String(d.message || '').slice(0, 120)}`;
+    }
+  };
+  ctx.registerIsland(handler);
+
+  // 第二次 load = 自导航。第一次是 srcdoc 自己的加载
+  let loads = 0;
+  frame.addEventListener('load', () => {
+    loads += 1;
+    if (loads > 1) fail('脚本试图离开沙箱，已停用');
+  });
+
+  return { node: wrap, sync: sendState };
+}
+
+/* ------------------------------------------------------------------ */
 /* 其余组件                                                             */
 /* ------------------------------------------------------------------ */
 
@@ -294,6 +431,8 @@ function createComponent(c, ctx) {
       node.addEventListener('click', () => ctx.onAction(c));
       return { node, sync: () => { node.disabled = ctx.isBusy() || ctx.getSnapshot().status !== 'active'; } };
     }
+    case 'Script':
+      return createScriptIsland(c, ctx);
     case 'TextField':
     case 'TextArea':
     case 'Select':
@@ -360,6 +499,14 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
   let progress = null;
   let flash = null;
 
+  // 脚本岛的消息都进 window：每个视图只挂一个共享监听器，按 iframe 分发给各岛。
+  // 岛handler自己校验 e.source；frame 不连了自我注销（见 createScriptIsland）
+  const islands = new Set();
+  const onMessage = (e) => {
+    for (const h of [...islands]) h(e);
+  };
+  window.addEventListener('message', onMessage);
+
   const ctx = {
     surfaceId,
     getData: () => data,
@@ -369,6 +516,8 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
     onResolve,
     onAction,
     isBusy: () => busyIn(current) || !!isBusy?.(),
+    registerIsland: (h) => islands.add(h),
+    unregisterIsland: (h) => islands.delete(h),
   };
 
   function rebuild() {
@@ -470,6 +619,8 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
     },
     destroy() {
       syncers = [];
+      islands.clear();
+      window.removeEventListener('message', onMessage);
       root.remove();
     },
   };
