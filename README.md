@@ -116,7 +116,6 @@ public/                 网页前端（index.html / style.css / app.js / temml.j
   surface-contract.js   工作台协议：组件目录、补丁、三方合并、动作校验（前后端共用）
   surface-drafts.js     本地草稿（localStorage）与冲突标记
   surface-renderer.js   可信组件渲染器（桌面与安卓 WebView 共用）
-public/                 网页前端（index.html / style.css / app.js / temml.js）
 android-app/            安卓 WebView 壳（assets/www/ 与网页版同一套 UI）
   app/src/main/assets/www/   前端（md.js 独立渲染器 + temml.js）
   app/src/main/java/.../     MainActivity（安全区/键盘避让/开屏动画/WebView 调试）

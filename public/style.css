@@ -487,7 +487,6 @@ button { cursor: pointer; background: none; border: 0; padding: 0; }
   text-align: center;
 }
 .msg.user.surface-action .act-edit { display: none; }
-.msg.user.surface-action .msg-actions { justify-content: center; }
 
 .msg.user .msg-files { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; margin-top: 6px; }
 

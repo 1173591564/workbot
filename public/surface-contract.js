@@ -1,7 +1,7 @@
 /**
  * 工作台（surface）协议 —— 服务端与浏览器共用的纯函数。
  *
- * 约定（完整说明见 docs/generative-ui.md）：
+ * 约定（设计讨论见 https://github.com/1173591564/workbot/issues/1）：
  *   - 模型在最终回复的 ```surface 围栏里交付 JSON：首轮是完整工作台，动作轮是补丁。
  *   - 组件是扁平数组，靠 id 互相引用；输入类组件用 bind 绑定到 data 的 JSON Pointer 路径。
  *   - 路径就是「稳定字段 ID」：草稿、冲突、过期判断全部按路径做。
