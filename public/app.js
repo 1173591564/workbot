@@ -3,6 +3,9 @@
    零依赖：Markdown 渲染、SSE 解析、会话管理都手写
    ========================================================= */
 
+import { ARTIFACT_FENCE, formatArtifactResponse } from './artifact-contract.js';
+import { createArtifactFrame } from './artifact-form.js';
+
 /* ============ 1. Markdown 渲染 ============ */
 
 const ESCAPE_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' };
@@ -380,6 +383,7 @@ const state = {
   deepMode: false,     // 下一条消息是否走深度（hermes agent 后端）
   deepLocked: false,   // 当前会话已绑定 hermes——永久线性深度,不可切回
   deepPoll: null,      // 断连恢复轮询的 timer
+  browserPreview: null,
 };
 
 const LS = {
@@ -434,6 +438,7 @@ const els = {
   toast: $('#toast'),
   btnThink: $('#btnThink'),
   btnDeep: $('#btnDeep'),
+  btnBrowserPreview: $('#btnBrowserPreview'),
   btnJumpLatest: $('#btnJumpLatest'),
   sourcesScrim: $('#sourcesScrim'),
   sourcesDrawer: $('#sourcesDrawer'),
@@ -582,6 +587,7 @@ function renderSessionList() {
           state.streamToken += 1;
           state.sessionId = null;
           state.messages = [];
+          state.browserPreview = null;
           LS.set('sessionId', null);
           renderWelcome();
         }
@@ -610,6 +616,8 @@ async function openSession(id) {
     state.branches = session.branches || {};
     state.model = session.model || state.model;
     state.deepLocked = !!session.hermesId;
+    state.browserPreview = null;
+    els.btnBrowserPreview.setAttribute('aria-pressed', 'false');
     syncDeepUI();
     els.modelSelect.value = state.model;
     LS.set('sessionId', id);
@@ -694,10 +702,77 @@ function renderMessages() {
       // 历史消息若不冲刷，openSession 的 scrollToBottom 会在空壳状态下量出错误高度
       const a = addAssistantMessage(m.content, m.reasoning, m.tools, m.model, m.id, m.annotations || null);
       a.finish();
+      const preview = state.browserPreview;
+      if (preview && m.id === preview.assistantId) showBrowserPreview(a.node, preview.image);
+      if (m.artifactHtml && m === state.messages.at(-1)) showArtifactForm(a.node, m.id, m.artifactHtml);
     }
   }
   paintBranches();
   applyAccurateCV();
+}
+
+function showArtifactForm(msg, assistantId, html) {
+  const sessionId = state.sessionId;
+  const owner = state.streamToken;
+  const card = el('section', 'artifact-form');
+  const status = el('p', 'artifact-note');
+  status.setAttribute('role', 'status');
+  const review = el('div', 'artifact-review');
+  review.hidden = true;
+  const current = () => card.isConnected && !state.streaming && state.streamToken === owner && state.sessionId === sessionId &&
+    state.messages.at(-1)?.id === assistantId;
+  const frame = createArtifactFrame(html, (fields) => {
+    if (!current()) return;
+    if (!fields) {
+      review.hidden = true;
+      status.textContent = '表单回复为空或太长，请检查后重试。';
+      return;
+    }
+    status.textContent = '';
+    const values = el('dl', 'artifact-values');
+    for (const [name, value] of fields) {
+      values.append(el('dt', '', name), el('dd', '', value || '（空）'));
+    }
+    const confirm = el('button', 'btn-primary', '确认发送给 Hermes');
+    const back = el('button', 'tool-pill', '返回修改');
+    confirm.type = back.type = 'button';
+    back.onclick = () => {
+      review.hidden = true;
+      frame.inert = false;
+      frame.focus();
+    };
+    confirm.onclick = (event) => {
+      if (!event.isTrusted || !current()) return;
+      confirm.disabled = true;
+      send(null, { assistantId, fields });
+    };
+    const actions = el('div', 'artifact-actions');
+    actions.append(back, confirm);
+    review.replaceChildren(el('strong', '', '请核对将发往当前对话的内容'), values, actions);
+    frame.inert = true;
+    review.hidden = false;
+    review.scrollIntoView({ block: 'nearest' });
+    confirm.focus({ preventScroll: true });
+  });
+  card.append(el('strong', '', '交互表单'),
+    el('p', 'artifact-note', '由 Hermes 生成。不要在这里填写密码、验证码或令牌；确认后，回复会进入聊天历史。'));
+  if (frame) card.append(frame, status, review);
+  else card.append(el('p', 'artifact-note', '表单没有可用字段，请在聊天中回复。'));
+  msg.querySelector('.prose').after(card);
+}
+
+function showBrowserPreview(msg, image) {
+  const card = el('figure', 'browser-preview');
+  if (image) {
+    const img = el('img');
+    img.alt = 'Hermes 浏览器的页面截图';
+    img.src = image;
+    card.append(img);
+  }
+  card.append(el('figcaption', '', image
+    ? '浏览器截图 · 只读，不是直播'
+    : '未收到浏览器截图。请确认任务打开了网页。'));
+  msg.querySelector('.prose').after(card);
 }
 
 /* 精确高度版 content-visibility：估计值取实测高度，
@@ -1592,12 +1667,12 @@ function retrySend() {
   autoRetryCount = 1;
 }
 
-async function send(regenNodeId = null) {
+async function send(regenNodeId = null, artifactResponse = null) {
   if (state.streaming) {
     stopStreaming();
     return;
   }
-  const text = regenNodeId
+  const text = artifactResponse ? formatArtifactResponse(artifactResponse.fields) : regenNodeId
     ? (state.messages.find((m) => m.id === regenNodeId)?.content || '')
     : els.input.value.trim();
   const files = regenNodeId ? [] : state.attachments.filter((f) => f.fileId && !f.error);
@@ -1608,6 +1683,8 @@ async function send(regenNodeId = null) {
   if (!text && !files.length) return;
 
   const useDeep = state.deepLocked || state.deepMode;
+  const wantsBrowserPreview = !artifactResponse && useDeep && state.config?.browserPreview
+    && els.btnBrowserPreview.getAttribute('aria-pressed') === 'true';
   // 深度会话是线性的：编辑/重生成入口在 UI 层已隐藏,这里再拦一道
   if (useDeep && (state.editing || regenNodeId)) {
     toast('深度任务线程不支持编辑/重新生成——直接追问补充即可', true);
@@ -1627,7 +1704,8 @@ async function send(regenNodeId = null) {
     renderMessages();
   }
 
-  els.input.value = '';
+  if (!artifactResponse) els.input.value = '';
+  els.btnBrowserPreview.setAttribute('aria-pressed', 'false');
   state.attachments = [];
   renderAttachments();
   autosize();
@@ -1635,7 +1713,7 @@ async function send(regenNodeId = null) {
 
   let userMsg = null;
   let localUser = { id: null, role: 'user', content: text, files: files.length ? files : undefined };
-  lastSendCtx = { text, regenNodeId: regenNodeId || null };
+  lastSendCtx = artifactResponse ? null : { text, regenNodeId: regenNodeId || null };
   autoRetryCount = 0;
   if (regenNodeId) {
     // 复用原来那条提问，只把它后面的回答收起来（视图层）
@@ -1672,7 +1750,8 @@ async function send(regenNodeId = null) {
   }
   state.streaming = true;
   updateSendState();
-  els.hintText.textContent = useDeep ? '深度任务执行中（可锁屏等待）…' : '正在生成…';
+  els.hintText.textContent = wantsBrowserPreview ? '等待任务结束并返回浏览器截图…'
+    : useDeep ? '深度任务执行中（可锁屏等待）…' : '正在生成…';
   anchorQuestion(anchorEl);
 
   const ctrl = new AbortController();
@@ -1681,6 +1760,8 @@ async function send(regenNodeId = null) {
   // 不能用 sessionId 判断：新会话第一句时它还是 null，服务端随后才回填。
   const ownerToken = ++state.streamToken;
   let endAssistantId = null;
+  let browserPreviewImage; // undefined: no result; null: no screenshot was available
+  let artifactHtml;
 
   try {
     const res = await fetch('/api/chat', {
@@ -1689,11 +1770,12 @@ async function send(regenNodeId = null) {
       signal: ctrl.signal,
       body: JSON.stringify({
         sessionId: state.sessionId,
-        message: text,
+        ...(artifactResponse ? { artifactResponse } : { message: text }),
         model: state.model,
         useSearch: state.useSearch,
         thinking: state.thinking,
         ...(useDeep ? { deep: true } : {}),
+        ...(wantsBrowserPreview ? { browserPreview: true } : {}),
         ...(editing ? { parentId } : {}),
         ...(regenNodeId ? { regenFrom: regenNodeId } : {}),
         ...(files.length
@@ -1765,7 +1847,8 @@ async function send(regenNodeId = null) {
           }
           content += evt.text;
           els.hintText.textContent = '正在生成…';
-          handle.setContent(content);
+          const fence = useDeep ? ARTIFACT_FENCE.exec(content) : null;
+          handle.setContent(fence ? content.slice(0, fence.index) : content);
           break;
         case 'tool_start': {
           roundBreak = true;
@@ -1802,6 +1885,9 @@ async function send(regenNodeId = null) {
         case 'notice':
           toast(evt.text);
           break;
+        case 'browser_preview':
+          browserPreviewImage = evt.image;
+          break;
         case 'error':
           handle.fail(evt.message);
           els.hintText.textContent = '生成中断';
@@ -1815,6 +1901,11 @@ async function send(regenNodeId = null) {
           break;
         case 'end':
           if (evt.assistantId) endAssistantId = evt.assistantId;
+          if (evt.artifactHtml) {
+            artifactHtml = evt.artifactHtml;
+            content = evt.content;
+          }
+          handle.setContent(content);
           break;
         default:
           break;
@@ -1833,12 +1924,13 @@ async function send(regenNodeId = null) {
     } else {
       // 网络类错误且一个字都没收到：自动重试一次（移动网络/隧道抖动是常态）
       const retryable = err.name === 'TypeError' || /network|failed to fetch|load failed/i.test(err.message || '');
-      if (retryable && !content.trim() && autoRetryCount < 1) {
+      if (retryable && !artifactResponse && !wantsBrowserPreview && !content.trim() && autoRetryCount < 1) {
         autoRetryCount += 1;
         handle.notice('网络中断，正在自动重试…');
         // 必须走定时器：finally 先收尾旧流，再启动重试——直接 await 调用会被 finally 踩掉新流状态
         setTimeout(() => retrySend(), 1500);
       }
+      if (artifactResponse && !localUser.id) toast(`表单回复未确认送达：${err.message}`, true);
       handle.fail(err.message);
     }
   } finally {
@@ -1851,7 +1943,7 @@ async function send(regenNodeId = null) {
     // 只有「这条流已经不是当前流」时才丢弃（切了会话/开了新会话会 +1 token）
     const staleSession = ownerToken !== state.streamToken;
 
-    if (content.trim()) {
+    if (!staleSession && content.trim()) {
       const id = endAssistantId || null;
       state.messages.push({
         id,
@@ -1862,8 +1954,10 @@ async function send(regenNodeId = null) {
         tools: toolsSeen.length ? toolsSeen : undefined,
         model: state.model,
         annotations: citeList || undefined,
+        artifactHtml,
       });
       if (id) handle.node.dataset.id = id;
+      if (artifactHtml && id) showArtifactForm(handle.node, id, artifactHtml);
     }
     if (usage) {
       const bits = [`输入 ${fmtNum(usage.prompt_tokens)}`, `输出 ${fmtNum(usage.completion_tokens)}`];
@@ -1896,12 +1990,19 @@ async function send(regenNodeId = null) {
     //    否则会拉到「有提问、没 leafId」的中间态，把界面刷成空对话；
     // ② 拉回来的消息数比本地少也不重画，宁可留着本地的完整内容。
     if (!staleSession && content.trim() && state.sessionId) {
+      if (wantsBrowserPreview && browserPreviewImage !== undefined && endAssistantId) {
+        // Keep one preview in this tab, not in chat history.
+        state.browserPreview = { assistantId: endAssistantId, image: browserPreviewImage };
+        showBrowserPreview(handle.node, browserPreviewImage);
+      }
       if (wasAborted) await new Promise((r) => setTimeout(r, 700));
       const y = els.scroll.scrollTop;
       const before = state.messages.length;
       await refreshSession({ minCount: before });
       updateAnchorSpacer();
       els.scroll.scrollTop = y;
+    } else if (!staleSession && artifactResponse && !localUser.id) {
+      await refreshSession();
     }
     if (!matchMedia('(pointer: coarse)').matches) els.input.focus();
   }
@@ -1909,9 +2010,12 @@ async function send(regenNodeId = null) {
 
 /** 重新拉当前会话，保持滚动位置 */
 async function refreshSession({ minCount = 0 } = {}) {
-  if (!state.sessionId) return;
+  const sessionId = state.sessionId;
+  const owner = state.streamToken;
+  if (!sessionId) return;
   try {
-    const { session } = await api(`/api/sessions/${state.sessionId}`);
+    const { session } = await api(`/api/sessions/${sessionId}`);
+    if (state.sessionId !== sessionId || state.streamToken !== owner) return;
     const msgs = session.messages || [];
     // 服务端还没写完时拉到的可能比本地少，这种情况直接放弃这次重画
     if (msgs.length < minCount) return;
@@ -2017,6 +2121,8 @@ function syncDeepUI() {
   for (const elx of [els.btnThink, els.btnSearch, els.btnAttach]) {
     if (elx) elx.hidden = on;
   }
+  els.btnBrowserPreview.hidden = !on || !state.config?.browserPreview;
+  if (els.btnBrowserPreview.hidden) els.btnBrowserPreview.setAttribute('aria-pressed', 'false');
   if (els.input) {
     els.input.placeholder = on ? '描述一个复杂任务，agent 会自主执行到底…' : '给 DeepSeek 发消息…';
   }
@@ -2160,6 +2266,8 @@ function bindEvents() {
     state.sessionId = null;
     state.messages = [];
     state.deepLocked = false;
+    state.browserPreview = null;
+    els.btnBrowserPreview.setAttribute('aria-pressed', 'false');
     syncDeepUI();
     LS.set('sessionId', null);
     renderWelcome();
@@ -2215,6 +2323,10 @@ function bindEvents() {
     state.deepMode = !state.deepMode;
     syncDeepUI();
     if (state.deepMode) toast('深度任务模式：agent 在服务器端自主执行，分钟级，可锁屏等待');
+  });
+  els.btnBrowserPreview.addEventListener('click', () => {
+    const pressed = els.btnBrowserPreview.getAttribute('aria-pressed') === 'true';
+    els.btnBrowserPreview.setAttribute('aria-pressed', String(!pressed));
   });
 
   /* 明暗切换 */

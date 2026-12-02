@@ -24,12 +24,16 @@ import {
   truncatePathFrom,
 } from './lib/sessions.js';
 import { runChat, UserError, MODELS, supportsServerTools } from './lib/deepseek.js';
-import { chatDeep, hermesConfigured } from './lib/hermes.js';
+import { browserPreviewEnabled, chatDeep, hermesConfigured } from './lib/hermes.js';
+import { formatArtifactResponse, splitArtifact, validArtifactFields } from './public/artifact-contract.js';
 
 // 深度任务运行登记表: sessionId -> { startedAt }
 // 关键语义: 深度执行与客户端连接解耦——手机锁屏/断网只是观众离席,
 // server 作为 hermes 的客户端继续把流吃完并落库,用户回来能追上进度。
 const deepRuns = new Map();
+const ARTIFACT_HINT = '\n\n[聊天界面能力] 需要用户审阅或补填多个非敏感字段时，可在最终回复末尾放一个 ```html-form 围栏，'
+  + '内含 HTML 片段（不写 JS、CSS、链接或提交按钮）。用 label 包裹有英文 name 的 input（text、number、date、range、checkbox、radio）、textarea 或 select，可以用 fieldset / details 分组。'
+  + '聊天页会显示表单，用户确认后下一轮收到 [表单回复] 和 JSON 键值对数组。不要要求密码、验证码或令牌，也不要把表单回传视作对外提交的授权。';
 
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || '0.0.0.0';
@@ -259,13 +263,13 @@ const server = http.createServer(async (req, res) => {
 
     /* ---------- 配置 ---------- */
     if (pathname === '/api/config' && method === 'GET') {
-      return json(res, 200, { ...publicConfig(), models: MODELS });
+      return json(res, 200, { ...publicConfig(), models: MODELS, browserPreview: browserPreviewEnabled() });
     }
 
     if (pathname === '/api/config' && method === 'POST') {
       const patch = await readJsonBody(req);
       const next = setConfig(patch);
-      return json(res, 200, { ...next, models: MODELS });
+      return json(res, 200, { ...next, models: MODELS, browserPreview: browserPreviewEnabled() });
     }
 
     if (pathname === '/api/test-key' && method === 'POST') {
@@ -406,6 +410,7 @@ const server = http.createServer(async (req, res) => {
               model: n.model,
               files: n.files,
               annotations: n.annotations,
+              artifactHtml: n.artifactHtml,
               deep: n.deep || undefined,
             })),
             branches,
@@ -472,10 +477,22 @@ const server = http.createServer(async (req, res) => {
       if (body.message !== undefined && body.message !== null && typeof body.message !== 'string') {
         throw new UserError('message 必须是字符串', 400);
       }
-      const text = (body.message || '').trim();
       const sessionId = String(body.sessionId || '');
-
       const hasFiles = Array.isArray(body.files) && body.files.length > 0;
+      const artifactResponse = body.artifactResponse;
+      let text = (body.message || '').trim();
+      if (artifactResponse !== undefined) {
+        if (body.deep !== true || text || hasFiles || body.regenFrom || 'parentId' in body ||
+            typeof artifactResponse?.assistantId !== 'string' || !validArtifactFields(artifactResponse.fields)) {
+          throw new UserError('表单回复格式无效', 400);
+        }
+        const session = getSession(sessionId);
+        if (!session?.hermesId || session.leafId !== artifactResponse.assistantId ||
+            !findNode(session, session.leafId)?.artifactHtml) {
+          throw new UserError('这张表单已不是当前回合的表单，请刷新会话', 409);
+        }
+        text = formatArtifactResponse(artifactResponse.fields);
+      }
       if (!text && !body.regenFrom && !hasFiles) throw new UserError('消息不能为空', 400);
       if (text.length > 32000) throw new UserError('单条消息太长了（上限 32000 字符）', 400);
 
@@ -490,6 +507,10 @@ const server = http.createServer(async (req, res) => {
       // 深度模式：走 hermes agent 后端（服务端托管会话与执行,锁屏/断网不死）；
       // 会话为线性——不支持重生成/编辑开叉,前端会禁用对应入口
       const deep = body.deep === true;
+      const browserPreview = body.browserPreview === true;
+      if (browserPreview && (!deep || !browserPreviewEnabled())) {
+        throw new UserError('浏览器截图预览仅在启用的深度任务中可用', 400);
+      }
       if (deep && !hermesConfigured()) throw new UserError('深度模式未配置（服务端缺 HERMES_API_KEY）', 500);
       if (deep && body.regenFrom) throw new UserError('深度模式暂不支持重新生成——直接追问补充即可', 400);
       if (deep && sessionId && deepRuns.has(sessionId)) throw new UserError('这个会话的深度任务还在执行中，等它跑完再发', 409);
@@ -541,7 +562,7 @@ const server = http.createServer(async (req, res) => {
       /* SSE 头：注意必须立刻 flush，且关闭代理缓冲 */
       res.writeHead(200, {
         'Content-Type': 'text/event-stream; charset=utf-8',
-        'Cache-Control': 'no-cache, no-transform',
+        'Cache-Control': browserPreview ? 'no-store, no-transform' : 'no-cache, no-transform',
         Connection: 'keep-alive',
         'X-Accel-Buffering': 'no',
       });
@@ -734,8 +755,9 @@ const server = http.createServer(async (req, res) => {
           if (firstDeep) updateSession(session.id, { hermesId });
           if (session.deepSeedPending) updateSession(session.id, { deepSeedPending: false });
           result = await chatDeep({
-            text: buildDeepPrompt(session, userNode, text, firstDeep),
+            text: buildDeepPrompt(session, userNode, text, firstDeep) + ARTIFACT_HINT,
             hermesSessionId: hermesId,
+            browserPreview,
             signal: abort.signal,
             emit: emitFn,
           });
@@ -768,11 +790,13 @@ const server = http.createServer(async (req, res) => {
       // 否则刷新后这段回答凭空消失（aborted 只表示没说完）。
       const abortedWithText = !!streamError?.aborted && content.trim().length > 0;
       if ((!streamError || abortedWithText) && content.trim() && userNode) {
+        const artifact = deep && !streamError ? splitArtifact(content) : null;
         const assistantNode = addNode(session.id, {
           parentId: userNode.id,   // 重新生成时 userNode 就是原来那条提问
           role: 'assistant',
           deep: deep || undefined,
-          content,
+          content: artifact?.content ?? content,
+          artifactHtml: artifact?.html,
           reasoning: reasoning || undefined,
           model,
           annotations: annotations || undefined,
@@ -793,7 +817,11 @@ const server = http.createServer(async (req, res) => {
         if (generatedTitle && isFirstAnswer) {
           updateSession(session.id, { title: generatedTitle });
         }
-        trySend({ type: 'end', assistantId: assistantNode?.id || null });
+        trySend({
+          type: 'end',
+          assistantId: assistantNode?.id || null,
+          ...(artifact && { content: artifact.content, artifactHtml: artifact.html }),
+        });
         trySend({ type: 'title', title: getSession(session.id)?.title || '新对话' });
         if (deep) deepRuns.delete(session.id);
       } else {
@@ -859,7 +887,7 @@ process.on('SIGTERM', () => shutdown('SIGTERM'));
 server.listen(PORT, HOST, () => {
   const cfg = getConfig();
   console.log(`\n  🐋 DeepSeek 聊天机器人已启动`);
-  console.log(`  ➜  http://localhost:${PORT}`);
+  console.log(`  ➜  http://localhost:${server.address().port}`);
   console.log(`  ➜  API Key: ${cfg.apiKey ? '已配置' : '未配置（打开页面后点右上角「设置」填写）'}`);
   console.log(`  ➜  联网搜索: ${cfg.webSearch ? '开启' : '关闭'}\n`);
 });
