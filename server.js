@@ -252,7 +252,8 @@ function buildActionPrompt(surface, action, drafts = []) {
     head.push('用户随动作提交的草稿（用户在工作台里改过、尚未写回的内容）：');
     for (const d of drafts) head.push(`- ${d.path}：${clipText(d.value, 6_000)}`);
   }
-  head.push('', '请执行这个动作，并按下面的规则用补丁把结果写回工作台。');
+  head.push('', '请执行这个动作，并按下面的规则用补丁把结果写回工作台。',
+    '如果这个动作的语义是把草稿写回（例如「保存」），就把上面草稿里的路径原样放进 patch.data。');
   const outline = `组件：\n${componentOutline(surface.components)}`;
   const withState = `${head.join('\n')}\n当前状态（JSON，长文本只显示开头）：\n${stateView(surface.data)}\n${outline}${SURFACE_HINT_PATCH}`;
   if (withState.length <= 60_000) return withState;
@@ -412,6 +413,9 @@ async function runDeepTurn({ session, userNode, prompt, browserPreview = false, 
         }
       }
     }
+
+    // 只有围栏、没有正文的回合：给消息树留一句可读的痕迹
+    if (!visible.trim() && parsed !== undefined) visible = surface ? '（已更新工作台）' : '（已生成工作台）';
 
     const assistantNode = addNode(sessionId, {
       parentId: userNode.id,
@@ -622,10 +626,36 @@ function assetVersion(relPath) {
   }
 }
 
+/**
+ * ES 模块图共用的版本号：public/ 下任何一个 .js 变了，入口 /app.js 和它所有相对 import 的
+ * URL 都跟着变。只给 app.js 自己的 mtime 不够——surface-renderer.js 改了而 app.js 没改时，
+ * 手机 WebView 会拿着缓存里的入口去 import 旧版模块。
+ */
+function moduleVersion() {
+  try {
+    let max = 0;
+    for (const f of fs.readdirSync(PUBLIC_DIR)) {
+      if (!f.endsWith('.js')) continue;
+      const st = fs.statSync(path.join(PUBLIC_DIR, f));
+      if (st.mtimeMs > max) max = st.mtimeMs;
+    }
+    return Math.floor(max).toString(36);
+  } catch (e) {
+    return '0';
+  }
+}
+
+/** 把 `from './x.js'` / `import('./x.js')` 改写成带 `?v=…` 的形式 */
+function injectModuleVersions(js) {
+  const v = moduleVersion();
+  return js.replace(/(\bfrom\s*['"]|\bimport\s*\(\s*['"])(\.\/[\w.-]+\.js)(['"])/g,
+    (m, head, spec, tail) => `${head}${spec}?v=${v}${tail}`);
+}
+
 function injectVersions(html) {
   return html
     .replace(/(href="\/style\.css)(")/g, '$1?v=' + assetVersion('style.css') + '$2')
-    .replace(/(src="\/app\.js)(")/g, '$1?v=' + assetVersion('app.js') + '$2')
+    .replace(/(src="\/app\.js)(")/g, '$1?v=' + moduleVersion() + '$2')
     .replace(/(src="\/temml\.js)(")/g, '$1?v=' + assetVersion('temml.js') + '$2')
     .replace(/(href="\/Temml-Local\.css)(")/g, '$1?v=' + assetVersion('Temml-Local.css') + '$2');
 }
@@ -677,6 +707,21 @@ function serveStatic(req, res, urlPath) {
     // 带 ?v= 内容版本号的资源：immutable 长缓存——URL 随内容变化，缓存不可能陈旧，
     // 二次启动零网络直接命中；无版本号的资源维持 no-cache 校验兜底
     const versioned = /[?&]v=/.test(req.url || '');
+    // 模块脚本：相对 import 也要带版本号，否则改了子模块手机 WebView 还在跑旧的
+    if (ext === '.js') {
+      fs.readFile(target, 'utf8', (e2, js) => {
+        if (e2) { res.writeHead(500).end('Internal Error'); return; }
+        const body = Buffer.from(injectModuleVersions(js), 'utf8');
+        res.writeHead(200, {
+          'Content-Type': MIME[ext] || 'application/octet-stream',
+          'Cache-Control': versioned ? 'public, max-age=31536000, immutable' : 'no-cache',
+          ETag: etag,
+          'Content-Length': body.length,
+        });
+        res.end(body);
+      });
+      return;
+    }
     res.writeHead(200, {
       'Content-Type': MIME[ext] || 'application/octet-stream',
       'Cache-Control': versioned ? 'public, max-age=31536000, immutable' : 'no-cache',

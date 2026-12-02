@@ -1,0 +1,443 @@
+/**
+ * 工作台渲染器 —— 把服务端快照画成可信组件。
+ *
+ * 约束（v1）：
+ *   - 只渲染 surface-contract.js 里列出的组件，全部用 createElement + textContent，
+ *     模型给的内容永远不进 innerHTML；没有模型生成的脚本、样式或外链。
+ *   - 输入框显示「快照 + 本地草稿」：服务端没碰过的草稿原样保留，
+ *     服务端改过且值不同的字段挂冲突条，由用户选边，绝不静默覆盖。
+ *   - 组件结构没变时只同步值，不重建 DOM——用户正在打字时焦点和光标不受影响。
+ *   - 桌面浏览器与安卓 WebView 共用这一份（localStorage 已开启，草稿可用）。
+ */
+import { formatValue, getPath, isPathRef, setPath } from './surface-contract.js';
+
+const el = (tag, cls, text) => {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text !== undefined) n.textContent = text;
+  return n;
+};
+const clip = (s, max) => (s.length > max ? `${s.slice(0, max)}…` : s);
+const textOf = (spec, data) => (typeof spec === 'string' ? spec : formatValue(getPath(data, spec.path)));
+
+let controlSeq = 0;
+const nextControlId = (surfaceId) => `sf-${surfaceId.slice(3)}-${++controlSeq}`;
+
+const optionValue = (o) => (typeof o === 'string' ? o : String(o?.value ?? ''));
+const optionLabel = (o) => (typeof o === 'string' ? o : String(o?.label ?? o?.value ?? ''));
+
+/* ------------------------------------------------------------------ */
+/* 输入组件                                                             */
+/* ------------------------------------------------------------------ */
+
+function createInput(c, ctx) {
+  const wrap = el('div', `s-field s-${c.type.toLowerCase()}`);
+  const flag = el('span', 's-draft-flag', '未提交');
+  flag.hidden = true;
+  const hint = c.hint ? el('p', 's-hint', c.hint) : null;
+  const conflict = el('div', 's-conflict');
+  conflict.hidden = true;
+  const conflictText = el('p', 's-conflict-text');
+  const useServer = el('button', 's-btn v-secondary', '用 Hermes 的');
+  const keepMine = el('button', 's-btn v-secondary', '保留我的');
+  useServer.type = keepMine.type = 'button';
+  useServer.addEventListener('click', () => ctx.onResolve(c.bind, 'server'));
+  keepMine.addEventListener('click', () => ctx.onResolve(c.bind, 'mine'));
+  const conflictActions = el('div', 's-conflict-actions');
+  conflictActions.append(useServer, keepMine);
+  conflict.append(conflictText, conflictActions);
+
+  let control;
+  let read;
+  let write;
+  let focused;
+  let disable = () => {};
+  let renderOptions = () => {};
+
+  // 输入框里的文字和「服务端值的文本形式」一样时不算改动（服务端可能是数字/布尔）
+  const emitText = (raw) => {
+    const server = getPath(ctx.getSnapshot().data, c.bind);
+    const same = typeof server === 'string' ? raw === server
+      : (server === null || server === undefined ? raw === '' : formatValue(server) === raw);
+    ctx.onDraft(c.bind, same ? server : raw);
+  };
+
+  if (c.type === 'Checkbox') {
+    const label = el('label', 's-check');
+    control = el('input', 's-checkbox');
+    control.type = 'checkbox';
+    control.id = nextControlId(ctx.surfaceId);
+    const text = el('span', 's-check-text', c.label);
+    label.append(control, text, flag);
+    wrap.append(label);
+    read = () => control.checked;
+    write = (v) => { control.checked = v === true; };
+    focused = () => document.activeElement === control;
+    disable = (v) => { control.disabled = v; };
+    control.addEventListener('change', () => ctx.onDraft(c.bind, control.checked));
+  } else {
+    const head = el('div', 's-label-row');
+    const label = el('label', 's-label', c.label);
+    head.append(label, flag);
+    wrap.append(head);
+
+    if (c.type === 'Choice') {
+      const group = el('div', 's-choice-opts');
+      group.setAttribute('role', 'radiogroup');
+      group.setAttribute('aria-label', c.label);
+      const name = nextControlId(ctx.surfaceId);
+      let radios = [];
+      let optionSig = null;
+      renderOptions = (data) => {
+        const source = isPathRef(c.options) ? getPath(data, c.options.path) : c.options;
+        const list = Array.isArray(source) ? source.slice(0, 50) : [];
+        const sig = JSON.stringify(list);
+        if (sig === optionSig) return;
+        optionSig = sig;
+        radios = list.map((o) => {
+          const opt = el('label', 's-choice-opt');
+          const radio = el('input');
+          radio.type = 'radio';
+          radio.name = name;
+          radio.value = optionValue(o);
+          radio.addEventListener('change', () => {
+            if (radio.checked) emitText(radio.value);
+          });
+          opt.append(radio, el('span', '', optionLabel(o)));
+          return radio;
+        });
+        group.replaceChildren(...radios.map((r) => r.parentElement));
+      };
+      control = group;
+      disable = (v) => { for (const r of radios) r.disabled = v; };
+      read = () => radios.find((r) => r.checked)?.value ?? '';
+      write = (v) => {
+        for (const r of radios) r.checked = v !== null && v !== undefined && r.value === String(v);
+      };
+      focused = () => group.contains(document.activeElement);
+      wrap.append(group);
+    } else {
+      if (c.type === 'TextArea') {
+        control = el('textarea', 's-textarea');
+        control.rows = 3;
+      } else if (c.type === 'Select') {
+        control = el('select', 's-select');
+      } else {
+        control = el('input', 's-input');
+        control.type = 'text';
+      }
+      control.id = nextControlId(ctx.surfaceId);
+      label.htmlFor = control.id;
+      if (c.placeholder) control.placeholder = c.placeholder;
+      if (c.type !== 'Select') control.maxLength = 20000;
+      if (c.type === 'Select') {
+        let optionSig = null;
+        renderOptions = (data) => {
+          const source = isPathRef(c.options) ? getPath(data, c.options.path) : c.options;
+          const list = Array.isArray(source) ? source.slice(0, 50) : [];
+          const sig = JSON.stringify(list);
+          if (sig === optionSig) return;
+          optionSig = sig;
+          const blank = el('option', '', '（请选择）');
+          blank.value = '';
+          control.replaceChildren(blank, ...list.map((o) => {
+            const opt = el('option', '', optionLabel(o));
+            opt.value = optionValue(o);
+            return opt;
+          }));
+        };
+        read = () => control.value;
+        write = (v) => { control.value = v === null || v === undefined ? '' : String(v); };
+        control.addEventListener('change', () => emitText(control.value));
+      } else {
+        const autosize = () => {
+          if (c.type !== 'TextArea') return;
+          control.style.height = 'auto';
+          control.style.height = `${Math.min(control.scrollHeight, 420)}px`;
+        };
+        read = () => control.value;
+        write = (v) => {
+          control.value = typeof v === 'string' ? v : formatValue(v);
+          autosize();
+        };
+        control.addEventListener('input', () => {
+          autosize();
+          emitText(control.value);
+        });
+      }
+      focused = () => document.activeElement === control;
+      disable = (v) => { control.disabled = v; };
+      wrap.append(control);
+    }
+  }
+
+  if (hint) wrap.append(hint);
+  wrap.append(conflict);
+  wrap.dataset.path = c.bind;   // 调试/测试用：字段路径就挂在字段容器上
+
+  const sync = () => {
+    const snapshot = ctx.getSnapshot();
+    const draft = ctx.getDrafts()[c.bind];
+    renderOptions(ctx.getData());
+    // 归档（回退/切分支/会话没了）之后只读：不能再改，也就不可能再产生新的草稿
+    const archived = snapshot.status !== 'active';
+    disable(archived);
+    useServer.disabled = keepMine.disabled = archived;
+    // 用户正在打字（有草稿）时不要动输入框；没草稿就跟随服务端
+    if (!draft || !focused()) write(draft ? draft.value : getPath(snapshot.data, c.bind));
+    wrap.classList.toggle('has-draft', !!draft);
+    flag.hidden = !draft;
+    const clash = draft?.conflict;
+    conflict.hidden = !clash;
+    wrap.classList.toggle('has-conflict', !!clash);
+    if (clash) {
+      conflictText.textContent = `Hermes 已把这个字段改成了（v${clash.rev}）：${clip(formatValue(clash.value), 160) || '（空）'}。你的草稿还在上面。`;
+    }
+  };
+
+  return { node: wrap, sync };
+}
+
+/* ------------------------------------------------------------------ */
+/* 其余组件                                                             */
+/* ------------------------------------------------------------------ */
+
+function createComponent(c, ctx) {
+  switch (c.type) {
+    case 'Column':
+      return { node: el('div', 's-col') };
+    case 'Row':
+      return { node: el('div', 's-row') };
+    case 'Card': {
+      const node = el('section', 's-card');
+      if (c.title) node.append(el('h4', 's-card-title', c.title));
+      const body = el('div', 's-card-body');
+      node.append(body);
+      return { node, container: body };
+    }
+    case 'Heading': {
+      const node = el('h4', 's-heading');
+      return { node, sync: () => { node.textContent = textOf(c.text, ctx.getData()); } };
+    }
+    case 'Text': {
+      const node = el('p', 's-text');
+      return { node, sync: () => { node.textContent = textOf(c.text, ctx.getData()); } };
+    }
+    case 'Badge': {
+      const node = el('span', `s-badge${c.tone ? ` tone-${c.tone}` : ''}`);
+      return { node, sync: () => { node.textContent = textOf(c.text, ctx.getData()); } };
+    }
+    case 'Divider':
+      return { node: el('hr', 's-divider') };
+    case 'Table': {
+      const wrap = el('div', 's-table-wrap');
+      const table = el('table', 's-table');
+      const head = el('tr');
+      for (const col of c.columns) head.append(el('th', '', col.label));
+      const thead = el('thead');
+      thead.append(head);
+      const tbody = el('tbody');
+      table.append(thead, tbody);
+      wrap.append(table);
+      return {
+        node: wrap,
+        sync: () => {
+          const rows = getPath(ctx.getData(), c.rows.path);
+          const list = Array.isArray(rows) ? rows.slice(0, 200) : [];
+          const trs = list.map((row) => {
+            const tr = el('tr');
+            for (const col of c.columns) {
+              const cell = row && typeof row === 'object' ? row[col.key] : undefined;
+              tr.append(el('td', '', formatValue(cell)));
+            }
+            return tr;
+          });
+          if (!trs.length) {
+            const tr = el('tr');
+            const td = el('td', 's-empty', '（空）');
+            td.colSpan = c.columns.length;
+            tr.append(td);
+            trs.push(tr);
+          }
+          tbody.replaceChildren(...trs);
+        },
+      };
+    }
+    case 'Button': {
+      const node = el('button', `s-btn${c.variant ? ` v-${c.variant}` : ''}`, c.label);
+      node.type = 'button';
+      node.dataset.action = c.action;
+      node.addEventListener('click', () => ctx.onAction(c));
+      return { node, sync: () => { node.disabled = ctx.isBusy() || ctx.getSnapshot().status !== 'active'; } };
+    }
+    case 'TextField':
+    case 'TextArea':
+    case 'Select':
+    case 'Checkbox':
+    case 'Choice':
+      return createInput(c, ctx);
+    default:
+      return { node: el('span') };
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* 视图                                                                 */
+/* ------------------------------------------------------------------ */
+
+const withDrafts = (snapshot, drafts) => {
+  const data = JSON.parse(JSON.stringify(snapshot.data));
+  for (const [path, draft] of Object.entries(drafts)) setPath(data, path, draft.value);
+  return data;
+};
+
+const busyIn = (snapshot) => snapshot.actions.some((a) => a.state === 'queued' || a.state === 'running');
+
+/**
+ * @param {object} o
+ * @param {object} o.snapshot   服务端快照
+ * @param {object} o.drafts     { path: { value, baseRev, conflict? } }
+ * @param {(path, value) => void} o.onDraft
+ * @param {(path, choice) => void} o.onResolve
+ * @param {(button) => void} o.onAction
+ * @param {() => boolean} [o.isBusy]  动作是否正在流式执行（快照之外的状态）
+ * @returns {{ node, update, setDrafts, setProgress, setFlash, destroy }}
+ */
+export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onAction, isBusy }) {
+  const surfaceId = snapshot.surfaceId;
+  const root = el('section', 'surface');
+  root.dataset.surfaceId = surfaceId;
+  const head = el('header', 'surface-head');
+  const title = el('span', 'surface-title');
+  const meta = el('span', 'surface-meta');
+  head.append(title, meta);
+  const banner = el('p', 'surface-banner');
+  banner.hidden = true;
+  const body = el('div', 'surface-body');
+  const status = el('p', 'surface-status');
+  status.setAttribute('role', 'status');
+  status.hidden = true;
+  const foot = el('p', 'surface-foot', '由 Hermes 生成 · 按钮只会请求 Hermes 执行，不会替你对外提交');
+  root.append(head, banner, body, status, foot);
+
+  let current = snapshot;
+  let currentDrafts = drafts;
+  let data = withDrafts(snapshot, drafts);
+  let signature = null;
+  let syncers = [];
+  let progress = null;
+  let flash = null;
+
+  const ctx = {
+    surfaceId,
+    getData: () => data,
+    getDrafts: () => currentDrafts,
+    getSnapshot: () => current,
+    onDraft,
+    onResolve,
+    onAction,
+    isBusy: () => busyIn(current) || !!isBusy?.(),
+  };
+
+  function rebuild() {
+    const byId = new Map(current.components.map((c) => [c.id, c]));
+    syncers = [];
+    const build = (c) => {
+      const part = createComponent(c, ctx);
+      if (part.sync) syncers.push(part.sync);
+      if (c.children) {
+        const kids = c.children.map((id) => byId.get(id)).filter(Boolean).map(build);
+        (part.container || part.node).append(...kids);
+      }
+      return part.node;
+    };
+    const rootDef = byId.get('root');
+    body.replaceChildren(rootDef ? build(rootDef) : el('p', 's-text', '（工作台结构无效）'));
+    signature = JSON.stringify(current.components);
+  }
+
+  function renderChrome() {
+    const archived = current.status !== 'active';
+    root.classList.toggle('is-archived', archived);
+    title.textContent = current.title || '工作台';
+    const draftCount = Object.keys(currentDrafts).length;
+    meta.textContent = `v${current.revision}${draftCount ? ` · ${draftCount} 处未提交` : ''}`;
+    banner.hidden = !archived;
+    if (archived) {
+      banner.textContent = current.archivedReason === 'session-missing'
+        ? '这个工作台所属的会话已不存在，仅供查看。'
+        : '这个工作台已随回退或分支切换归档，仅供查看，不能再执行动作。';
+    }
+
+    const last = current.actions[current.actions.length - 1];
+    let kind = '';
+    let text = '';
+    if (!archived && progress) {
+      kind = 'run';
+      text = `Hermes 正在处理 · ${progress}`;
+    } else if (!archived && last?.state === 'running') {
+      kind = 'run';
+      text = 'Hermes 正在处理…';
+    } else if (!archived && last?.state === 'queued') {
+      kind = 'run';
+      text = '已排队，等当前任务结束后自动执行…';
+    } else if (last?.state === 'failed') {
+      kind = 'err';
+      text = `上次动作失败：${last.error || '未知错误'}`;
+    } else if (last?.state === 'unverified') {
+      kind = 'warn';
+      text = last.error || '待核实';
+    } else if (flash) {
+      kind = flash.err ? 'err' : 'ok';
+      text = flash.text;
+    }
+    status.hidden = !text;
+    status.className = `surface-status${kind ? ` is-${kind}` : ''}`;
+    status.textContent = text;
+  }
+
+  const syncAll = () => {
+    for (const sync of syncers) sync();
+    renderChrome();
+  };
+
+  /** 新快照（动作结果、轮询对账、刷新） */
+  function update(next, nextDrafts) {
+    current = next;
+    currentDrafts = nextDrafts;
+    data = withDrafts(next, nextDrafts);
+    if (JSON.stringify(next.components) !== signature) rebuild();
+    syncAll();
+  }
+
+  /** 只有草稿变了（用户打字）：只动这一个路径，不重算整份数据 */
+  function setDrafts(nextDrafts, path) {
+    currentDrafts = nextDrafts;
+    if (path) {
+      const value = nextDrafts[path] ? nextDrafts[path].value : getPath(current.data, path);
+      if (value !== undefined) setPath(data, path, value);
+    }
+    syncAll();
+  }
+
+  update(snapshot, drafts);
+
+  return {
+    node: root,
+    update,
+    setDrafts,
+    setProgress(text) {
+      progress = text || null;
+      if (progress) flash = null;
+      renderChrome();
+    },
+    setFlash(text, err = false) {
+      flash = text ? { text, err } : null;
+      renderChrome();
+    },
+    destroy() {
+      syncers = [];
+      root.remove();
+    },
+  };
+}

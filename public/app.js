@@ -5,6 +5,18 @@
 
 import { ARTIFACT_FENCE, formatArtifactResponse } from './artifact-contract.js';
 import { createArtifactFrame } from './artifact-form.js';
+import { SURFACE_FENCE, resolveContext } from './surface-contract.js';
+import {
+  draftList,
+  draftStorageFull,
+  effectiveData,
+  getDrafts,
+  mergeSnapshot,
+  resolveConflict,
+  setDraft,
+  sweepDrafts,
+} from './surface-drafts.js';
+import { createSurfaceView } from './surface-renderer.js';
 
 /* ============ 1. Markdown 渲染 ============ */
 
@@ -384,6 +396,11 @@ const state = {
   deepLocked: false,   // 当前会话已绑定 hermes——永久线性深度,不可切回
   deepPoll: null,      // 断连恢复轮询的 timer
   browserPreview: null,
+  surfaces: new Map(),      // surfaceId → 服务端快照（权威状态）
+  surfaceViews: new Map(),  // surfaceId → 当前挂载的视图
+  surfacePolls: new Map(),  // surfaceId → 动作轮询 timer
+  surfaceRuns: new Set(),   // 正在流式执行动作的 surfaceId
+  surfaceFlashes: new Map(), // surfaceId → { text, err }：动作结果提示，要活过重画
 };
 
 const LS = {
@@ -507,6 +524,7 @@ async function init() {
     LS.set('collapsedMigrated', true);
   }
   els.app.classList.toggle('collapsed', LS.get('collapsed', false));
+  sweepDrafts();   // 清掉太久没碰过的工作台草稿
   state.model = LS.get('model', 'deepseek-flash');
   // 老版本存下来的已停用模型名，直接兜底到新模型
   if (!['deepseek-flash', 'deepseek-v4-pro'].includes(state.model)) state.model = 'deepseek-flash';
@@ -587,6 +605,9 @@ function renderSessionList() {
           state.streamToken += 1;
           state.sessionId = null;
           state.messages = [];
+          state.surfaces = new Map();
+          state.surfaceFlashes.clear();
+          stopAllSurfacePolls();
           state.browserPreview = null;
           LS.set('sessionId', null);
           renderWelcome();
@@ -609,11 +630,13 @@ async function openSession(id) {
   if (state.streaming) stopStreaming();
   state.streamToken += 1;   // 让旧会话里在途的流作废
   try {
-    const { session } = await api(`/api/sessions/${id}`);
+    const { session, surfaces } = await api(`/api/sessions/${id}`);
     untrackDeepRun();
+    stopAllSurfacePolls();
     state.sessionId = session.id;
     state.messages = session.messages || [];
     state.branches = session.branches || {};
+    syncSessionSurfaces(surfaces);
     state.model = session.model || state.model;
     state.deepLocked = !!session.hermesId;
     state.browserPreview = null;
@@ -631,6 +654,10 @@ async function openSession(id) {
       const secs = Math.floor((Date.now() - session.deepRunning.startedAt) / 1000);
       els.hintText.textContent = `深度任务执行中（已运行 ${Math.floor(secs / 60)} 分 ${secs % 60} 秒）…`;
       trackDeepRun(session.id);
+    }
+    // 工作台动作同理: 还有排队/执行中的动作就接着轮询
+    for (const snapshot of state.surfaces.values()) {
+      if (surfaceBusy(snapshot)) startSurfacePoll(snapshot.surfaceId);
     }
   } catch (err) {
     toast(`打开会话失败：${err.message}`, true);
@@ -690,6 +717,9 @@ function renderWelcome() {
 
 function renderMessages() {
   editSession = null;   // 任何重画都会销毁编辑 UI，状态同步置空（切会话/新会话天然取消编辑）
+  // 工作台视图跟着 DOM 一起销毁；草稿在草稿库里，重画后原样灌回
+  for (const view of state.surfaceViews.values()) view.destroy();
+  state.surfaceViews.clear();
   els.messages.innerHTML = '';
   if (!state.messages.length) {
     renderWelcome();
@@ -705,6 +735,9 @@ function renderMessages() {
       const preview = state.browserPreview;
       if (preview && m.id === preview.assistantId) showBrowserPreview(a.node, preview.image);
       if (m.artifactHtml && m === state.messages.at(-1)) showArtifactForm(a.node, m.id, m.artifactHtml);
+      // 工作台挂在「生成它的那条回答」下面
+      const snapshot = surfaceFor(m.id);
+      if (snapshot) mountSurface(a.node, snapshot);
     }
   }
   paintBranches();
@@ -773,6 +806,304 @@ function showBrowserPreview(msg, image) {
     ? '浏览器截图 · 只读，不是直播'
     : '未收到浏览器截图。请确认任务打开了网页。'));
   msg.querySelector('.prose').after(card);
+}
+
+/* ============ 6.5 工作台（Hermes 双向 Generative UI） ============
+   服务端持有权威快照（版本号 + 字段版本），这里只做三件事：
+   渲染快照、保管本地草稿、把用户点按钮的动作发出去。
+   草稿与快照的合并规则在 surface-drafts.js / surface-contract.js。 */
+
+const surfaceFor = (nodeId) => [...state.surfaces.values()].find((s) => s.anchorNodeId === nodeId);
+const surfaceBusy = (snapshot) => snapshot.actions.some((a) => a.state === 'queued' || a.state === 'running');
+
+/** 会话详情里的工作台快照 → 本地状态；草稿按三方规则合进去（冲突不覆盖，只标记） */
+function syncSessionSurfaces(list) {
+  const next = new Map();
+  for (const snapshot of list || []) {
+    const prev = state.surfaces.get(snapshot.surfaceId);
+    if (prev && prev.revision > snapshot.revision) {
+      next.set(snapshot.surfaceId, prev);
+      continue;
+    }
+    next.set(snapshot.surfaceId, snapshot);
+    mergeSnapshot(snapshot.surfaceId, snapshot);
+  }
+  state.surfaces = next;
+}
+
+/** 任何途径拿到的新快照（动作结果、轮询对账、流式结束）都走这里：版本不回退 */
+function applySnapshot(snapshot) {
+  if (!snapshot?.surfaceId) return;
+  if (snapshot.sessionId && state.sessionId && snapshot.sessionId !== state.sessionId) return;
+  const prev = state.surfaces.get(snapshot.surfaceId);
+  if (prev && prev.revision > snapshot.revision) return;
+  state.surfaces.set(snapshot.surfaceId, snapshot);
+  const { conflicts } = mergeSnapshot(snapshot.surfaceId, snapshot);
+  const view = state.surfaceViews.get(snapshot.surfaceId);
+  if (view) view.update(snapshot, getDrafts(snapshot.surfaceId));
+  if (conflicts.length) toast(`有 ${conflicts.length} 个字段被 Hermes 更新过，请确认冲突`, true);
+  scheduleHeightRefresh();
+}
+
+function mountSurface(msgNode, snapshot) {
+  const surfaceId = snapshot.surfaceId;
+  const current = () => state.surfaces.get(surfaceId) || snapshot;
+  const view = createSurfaceView({
+    snapshot,
+    drafts: getDrafts(surfaceId),
+    isBusy: () => state.surfaceRuns.has(surfaceId),
+    onDraft: (path, value) => {
+      view.setDrafts(setDraft(surfaceId, current(), path, value), path);
+      if (draftStorageFull()) toastOnce('draft-full', '本地存储已满，工作台草稿在刷新后会丢失', true);
+      scheduleHeightRefresh();
+    },
+    onResolve: (path, choice) => {
+      view.setDrafts(resolveConflict(surfaceId, current(), path, choice));
+      scheduleHeightRefresh();
+    },
+    onAction: (button) => runSurfaceAction(surfaceId, button),
+  });
+  msgNode.querySelector('.prose').after(view.node);
+  state.surfaceViews.set(surfaceId, view);
+  // 上一条动作的结果提示：重画后接着显示，直到下一次动作
+  const flash = state.surfaceFlashes.get(surfaceId);
+  if (flash) view.setFlash(flash.text, flash.err);
+  return view;
+}
+
+/** 动作结果提示写进模块状态：renderMessages() 会销毁视图，提示不能跟着 DOM 一起没 */
+function setSurfaceFlash(surfaceId, text, err = false) {
+  state.surfaceFlashes.set(surfaceId, { text, err });
+  state.surfaceViews.get(surfaceId)?.setFlash(text, err);
+}
+
+/** 工作台高度会变（多行文本、冲突条、状态行）：通知 content-visibility 的高度缓存重测 */
+let heightTimer = 0;
+function scheduleHeightRefresh() {
+  clearTimeout(heightTimer);
+  heightTimer = setTimeout(() => {
+    if (state.messages.length) applyAccurateCV();
+  }, 250);
+}
+
+const toasted = new Set();
+function toastOnce(key, msg, isErr = false) {
+  if (toasted.has(key)) return;
+  toasted.add(key);
+  toast(msg, isErr);
+}
+
+// 服务端每 15s 发一次 `: ping` 心跳（server.js openSse）。超过这个时间一个字节都没来，
+// 就当连接已经悄悄断了（切网络/进电梯），别让界面一直转圈——转成轮询对账。
+// 测试里用 globalThis.__SURFACE_STALL_MS 调短。
+const SURFACE_STALL_MS = Number(globalThis.__SURFACE_STALL_MS) || 45_000;
+
+/** eventId：一次点击一个，服务端按它去重（同一 eventId 只受理一次） */
+function newEventId() {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return `evt-${[...bytes].map((b) => b.toString(16).padStart(2, '0')).join('')}`;
+}
+
+async function refreshSessionKeepingScroll() {
+  if (!state.sessionId || state.streaming) return;
+  const y = els.scroll.scrollTop;
+  await refreshSession();
+  els.scroll.scrollTop = y;
+}
+
+/**
+ * 用户点了工作台按钮。动作只是「请求 Hermes 做一件事」：
+ *   - 锁空闲：服务端流式返回进度与结果；
+ *   - 锁被占（聊天轮/别的动作在跑）：202 排队，轮询等结果；
+ *   - 过期/归档：409，带回最新快照和冲突字段，用户确认后再点。
+ * 断网不重发——eventId 幂等由服务端兜底，客户端只轮询对账。
+ */
+async function runSurfaceAction(surfaceId, button) {
+  const snapshot = state.surfaces.get(surfaceId);
+  // 视图每次现取：动作执行期间消息区可能重画（聊天轮结束、轮询对账），旧视图已经 detached
+  const live = () => state.surfaceViews.get(surfaceId);
+  if (!snapshot || snapshot.status !== 'active') return;
+  if (state.surfaceRuns.has(surfaceId) || surfaceBusy(snapshot)) return;
+
+  const drafts = getDrafts(surfaceId);
+  const body = {
+    eventId: newEventId(),
+    baseRevision: snapshot.revision,
+    action: button.action,
+    sourceComponentId: button.id,
+    context: resolveContext(button.context, effectiveData(snapshot, drafts)),
+    drafts: draftList(drafts),
+  };
+
+  state.surfaceFlashes.delete(surfaceId);
+  state.surfaceRuns.add(surfaceId);
+  live()?.setProgress('等待 Hermes 响应…');
+  const ctrl = new AbortController();
+  let completed = false;
+  try {
+    const res = await fetch(`/api/surfaces/${surfaceId}/actions`, {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      signal: ctrl.signal,
+      body: JSON.stringify(body),
+    });
+    if (res.status === 401) {
+      showAuthGate();
+      return;
+    }
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      if (err.snapshot) applySnapshot(err.snapshot);
+      toast(err.error || `HTTP ${res.status}`, true);
+      return;
+    }
+    if (res.status === 202) {
+      const queued = await res.json();
+      applySnapshot(queued.surface);
+      startSurfacePoll(surfaceId);
+      return;
+    }
+    await readSurfaceStream(res, surfaceId, ctrl);
+    completed = true;
+  } catch {
+    // 断网/掉线/静默超时：动作可能已经被受理并执行了。绝不重发，只轮询对账。
+    toast('连接中断，动作可能已提交；正在核实结果…', true);
+    startSurfacePoll(surfaceId);
+  } finally {
+    state.surfaceRuns.delete(surfaceId);
+    live()?.setProgress(null);
+    // 动作轮在消息树里留下了自己的节点：拉一次会话把「动作 + 回答」接上
+    if (completed) await refreshSessionKeepingScroll();
+  }
+}
+
+async function readSurfaceStream(res, surfaceId, ctrl) {
+  if (!res.body) throw new Error('浏览器不支持流式读取');
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = '';
+  let lastAt = Date.now();
+  const watchdog = setInterval(() => {
+    if (Date.now() - lastAt > SURFACE_STALL_MS) ctrl.abort();
+  }, Math.min(5000, SURFACE_STALL_MS));
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      lastAt = Date.now();   // 心跳注释行也算：只要有字节在流动，连接就是活的
+      buf += decoder.decode(value, { stream: true });
+      let sep;
+      while ((sep = buf.indexOf('\n\n')) >= 0) {
+        const raw = buf.slice(0, sep);
+        buf = buf.slice(sep + 2);
+        for (const line of raw.split('\n')) {
+          if (!line.startsWith('data:')) continue;
+          const payload = line.slice(5).trim();
+          if (!payload) continue;
+          let evt;
+          try {
+            evt = JSON.parse(payload);
+          } catch {
+            continue;
+          }
+          handleSurfaceEvent(evt, surfaceId);
+        }
+      }
+    }
+  } finally {
+    clearInterval(watchdog);
+  }
+}
+
+function handleSurfaceEvent(evt, surfaceId) {
+  const view = state.surfaceViews.get(surfaceId);
+  switch (evt.type) {
+    case 'action':
+      view?.setProgress('已受理，执行中…');
+      break;
+    case 'reasoning':
+      view?.setProgress('正在思考…');
+      break;
+    case 'content':
+      view?.setProgress('正在生成结果…');
+      break;
+    case 'tool_start':
+      view?.setProgress(evt.label || '正在调用工具…');
+      break;
+    case 'tool_result':
+      view?.setProgress(evt.ok ? '工具完成，继续…' : '工具失败，继续…');
+      break;
+    case 'error':
+      view?.setProgress(`出错：${evt.message || '未知错误'}`);
+      break;
+    case 'notice':
+      toast(evt.text);
+      break;
+    case 'action_end': {
+      applySnapshot(evt.surface);
+      if (evt.state === 'failed') {
+        const why = evt.error || '未知错误';
+        setSurfaceFlash(surfaceId, `动作失败：${why}`, true);
+        toast(`动作失败：${why}`, true);
+      } else {
+        setSurfaceFlash(surfaceId, evt.changedPaths?.length
+          ? `已更新到 v${evt.surface.revision}（${evt.changedPaths.length} 个字段）`
+          : '已完成，工作台没有变化');
+      }
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+/* 断线/排队恢复：动作的权威状态在服务端，客户端只轮询对账 */
+function startSurfacePoll(surfaceId) {
+  if (state.surfacePolls.has(surfaceId)) return;
+  state.surfacePolls.set(surfaceId, setInterval(() => pollSurface(surfaceId), 4000));
+}
+
+function stopSurfacePoll(surfaceId) {
+  const timer = state.surfacePolls.get(surfaceId);
+  if (timer) clearInterval(timer);
+  state.surfacePolls.delete(surfaceId);
+}
+
+function stopAllSurfacePolls() {
+  for (const surfaceId of [...state.surfacePolls.keys()]) stopSurfacePoll(surfaceId);
+}
+
+async function pollSurface(surfaceId) {
+  if (state.surfaceRuns.has(surfaceId)) return;   // 流还活着，轮询只是兜底
+  try {
+    const { surface, running } = await api(`/api/surfaces/${surfaceId}`);
+    const local = state.surfaces.get(surfaceId);
+    const wasBusy = local ? surfaceBusy(local) : false;
+    // 断线期间服务端可能已经受理并跑完了动作：本地不知道的动作/版本也算「有变化」
+    const unseen = !local || local.actions.length !== surface.actions.length || local.revision !== surface.revision;
+    applySnapshot(surface);
+    const view = state.surfaceViews.get(surfaceId);
+    if (surfaceBusy(surface)) {
+      view?.setProgress(running?.tools?.length ? `已用工具 ×${running.tools.length}` : 'Hermes 正在处理…');
+      if (!state.surfacePolls.has(surfaceId)) startSurfacePoll(surfaceId);
+      return;
+    }
+    stopSurfacePoll(surfaceId);
+    view?.setProgress(null);
+    if (!wasBusy && !unseen) return;
+    const last = surface.actions.at(-1);
+    if (last?.state === 'failed' || last?.state === 'unverified') {
+      setSurfaceFlash(surfaceId, last.error || '待核实', true);
+    } else {
+      setSurfaceFlash(surfaceId, last?.resultingRevision
+        ? `已更新到 v${surface.revision}`
+        : '已完成，工作台没有变化');
+    }
+    await refreshSessionKeepingScroll();
+  } catch {
+    /* 网络抖动时下一轮再试 */
+  }
 }
 
 /* 精确高度版 content-visibility：估计值取实测高度，
@@ -904,9 +1235,11 @@ function addUserMessage(text, nodeId, files) {
         autosize();
         updateSendState();
         // 重载会话视图
-        const { session } = await api(`/api/sessions/${state.sessionId}`);
+        const { session, surfaces } = await api(`/api/sessions/${state.sessionId}`);
         state.messages = session.messages || [];
         state.branches = session.branches || {};
+        syncSessionSurfaces(surfaces);
+        stopAllSurfacePolls();
         renderMessages();
         scrollToBottom(true);
         toast('已回退，重新编辑或直接发送');
@@ -1762,6 +2095,7 @@ async function send(regenNodeId = null, artifactResponse = null) {
   let endAssistantId = null;
   let browserPreviewImage; // undefined: no result; null: no screenshot was available
   let artifactHtml;
+  let surfaceSnapshot = null;
 
   try {
     const res = await fetch('/api/chat', {
@@ -1847,7 +2181,8 @@ async function send(regenNodeId = null, artifactResponse = null) {
           }
           content += evt.text;
           els.hintText.textContent = '正在生成…';
-          const fence = useDeep ? ARTIFACT_FENCE.exec(content) : null;
+          // 深度轮的围栏（表单/工作台）先不显示：流结束后由 end 事件带回去掉围栏的正文
+          const fence = useDeep ? ARTIFACT_FENCE.exec(content) || SURFACE_FENCE.exec(content) : null;
           handle.setContent(fence ? content.slice(0, fence.index) : content);
           break;
         case 'tool_start': {
@@ -1901,10 +2236,9 @@ async function send(regenNodeId = null, artifactResponse = null) {
           break;
         case 'end':
           if (evt.assistantId) endAssistantId = evt.assistantId;
-          if (evt.artifactHtml) {
-            artifactHtml = evt.artifactHtml;
-            content = evt.content;
-          }
+          if (typeof evt.content === 'string') content = evt.content;
+          if (evt.artifactHtml) artifactHtml = evt.artifactHtml;
+          if (evt.surface) surfaceSnapshot = evt.surface;
           handle.setContent(content);
           break;
         default:
@@ -1958,6 +2292,12 @@ async function send(regenNodeId = null, artifactResponse = null) {
       });
       if (id) handle.node.dataset.id = id;
       if (artifactHtml && id) showArtifactForm(handle.node, id, artifactHtml);
+      if (surfaceSnapshot && id) {
+        // 这一轮开出了工作台：挂到刚流完的这条回答下面
+        applySnapshot(surfaceSnapshot);
+        const snapshot = state.surfaces.get(surfaceSnapshot.surfaceId);
+        if (snapshot) mountSurface(handle.node, snapshot);
+      }
     }
     if (usage) {
       const bits = [`输入 ${fmtNum(usage.prompt_tokens)}`, `输出 ${fmtNum(usage.completion_tokens)}`];
@@ -2014,13 +2354,14 @@ async function refreshSession({ minCount = 0 } = {}) {
   const owner = state.streamToken;
   if (!sessionId) return;
   try {
-    const { session } = await api(`/api/sessions/${sessionId}`);
+    const { session, surfaces } = await api(`/api/sessions/${sessionId}`);
     if (state.sessionId !== sessionId || state.streamToken !== owner) return;
     const msgs = session.messages || [];
     // 服务端还没写完时拉到的可能比本地少，这种情况直接放弃这次重画
     if (msgs.length < minCount) return;
     state.messages = msgs;
     state.branches = session.branches || {};
+    syncSessionSurfaces(surfaces);
     renderMessages();
   } catch {
     /* 静默：拉不到就维持现状 */
@@ -2140,7 +2481,7 @@ function trackDeepRun(sessionId) {
       return;
     }
     try {
-      const { session } = await api(`/api/sessions/${sessionId}`);
+      const { session, surfaces } = await api(`/api/sessions/${sessionId}`);
       if (!session.deepRunning) {
         untrackDeepRun();
         els.hintText.textContent = '内容由 AI 生成，请注意核实';
@@ -2148,6 +2489,7 @@ function trackDeepRun(sessionId) {
         if (state.sessionId === sessionId && !state.streaming) {
           state.messages = session.messages || [];
           state.branches = session.branches || {};
+          syncSessionSurfaces(surfaces);
           renderMessages();
           scrollToBottom(true);
           loadSessions();
@@ -2178,9 +2520,12 @@ function untrackDeepRun() {
    真相、随时可弃——所以回到前台时直接对账: 还在跑就把僵尸流掐了换成轮询追踪
    (abort 路径自启动 trackDeepRun),已完工就以服务器落库内容重渲染。 */
 document.addEventListener('visibilitychange', async () => {
-  if (document.visibilityState !== 'visible' || !state.deepLocked || !state.sessionId) return;
+  if (document.visibilityState !== 'visible' || !state.sessionId) return;
+  // 工作台动作：回到前台立刻对账一次（排队/执行中的动作不靠后台 timer）
+  for (const surfaceId of [...state.surfacePolls.keys()]) pollSurface(surfaceId);
+  if (!state.deepLocked) return;
   try {
-    const { session } = await api(`/api/sessions/${state.sessionId}`);
+    const { session, surfaces } = await api(`/api/sessions/${state.sessionId}`);
     if (session.deepRunning) {
       if (!state.deepPoll) {
         if (state.streaming) stopStreaming(); // 僵尸流→abort 路径自动转追踪;活流也可弃,无损失
@@ -2193,6 +2538,7 @@ document.addEventListener('visibilitychange', async () => {
     if (state.streaming) stopStreaming();
     state.messages = session.messages || [];
     state.branches = session.branches || {};
+    syncSessionSurfaces(surfaces);
     renderMessages();
     scrollToBottom(true);
     els.hintText.textContent = '内容由 AI 生成，请注意核实';
@@ -2262,9 +2608,12 @@ function bindEvents() {
   function newSession() {
     if (state.streaming) stopStreaming();
     untrackDeepRun();
+    stopAllSurfacePolls();
     state.streamToken += 1;
     state.sessionId = null;
     state.messages = [];
+    state.surfaces = new Map();
+    state.surfaceFlashes.clear();
     state.deepLocked = false;
     state.browserPreview = null;
     els.btnBrowserPreview.setAttribute('aria-pressed', 'false');
