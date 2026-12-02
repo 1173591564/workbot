@@ -26,12 +26,30 @@ const nextControlId = (surfaceId) => `sf-${surfaceId.slice(3)}-${++controlSeq}`;
 const optionValue = (o) => (typeof o === 'string' ? o : String(o?.value ?? ''));
 const optionLabel = (o) => (typeof o === 'string' ? o : String(o?.label ?? o?.value ?? ''));
 
+/* 图标是常量 SVG（不含任何模型内容），所以可以用 innerHTML；模型给的字符串一律走 textContent */
+const ICONS = {
+  workbench: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M3 9.5h18M9.5 9.5V20"/></svg>',
+  lock: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>',
+  spinner: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 3a9 9 0 1 0 9 9"/></svg>',
+  check: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg>',
+  alert: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v5.5M12 16.5v.01"/></svg>',
+  info: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v5.5M12 7.5v.01"/></svg>',
+  conflict: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4 2.8 20h18.4L12 4Z"/><path d="M12 10v4M12 17v.01"/></svg>',
+};
+const icon = (name, cls = '') => {
+  const node = el('span', `s-ico${cls ? ` ${cls}` : ''}`);
+  node.innerHTML = ICONS[name] || '';
+  node.setAttribute('aria-hidden', 'true');
+  return node;
+};
+
 /* ------------------------------------------------------------------ */
 /* 输入组件                                                             */
 /* ------------------------------------------------------------------ */
 
 function createInput(c, ctx) {
-  const wrap = el('div', `s-field s-${c.type.toLowerCase()}`);
+  // 容器只拿 s-kind-* ：控件自己用 s-select / s-textarea 这类类名，重名会让容器也套上控件的样式
+  const wrap = el('div', `s-field s-kind-${c.type.toLowerCase()}`);
   const flag = el('span', 's-draft-flag', '未提交');
   flag.hidden = true;
   const hint = c.hint ? el('p', 's-hint', c.hint) : null;
@@ -45,7 +63,7 @@ function createInput(c, ctx) {
   keepMine.addEventListener('click', () => ctx.onResolve(c.bind, 'mine'));
   const conflictActions = el('div', 's-conflict-actions');
   conflictActions.append(useServer, keepMine);
-  conflict.append(conflictText, conflictActions);
+  conflict.append(icon('conflict'), conflictText, conflictActions);
 
   let control;
   let read;
@@ -53,6 +71,7 @@ function createInput(c, ctx) {
   let focused;
   let disable = () => {};
   let renderOptions = () => {};
+  let paintChoice = () => {};
 
   // 输入框里的文字和「服务端值的文本形式」一样时不算改动（服务端可能是数字/布尔）
   const emitText = (raw) => {
@@ -88,6 +107,8 @@ function createInput(c, ctx) {
       const name = nextControlId(ctx.surfaceId);
       let radios = [];
       let optionSig = null;
+      // 选中态画在 label 上（.is-on），不依赖 :has()——旧版安卓 WebView 不认
+      paintChoice = () => { for (const r of radios) r.parentElement.classList.toggle('is-on', r.checked); };
       renderOptions = (data) => {
         const source = isPathRef(c.options) ? getPath(data, c.options.path) : c.options;
         const list = Array.isArray(source) ? source.slice(0, 50) : [];
@@ -101,18 +122,21 @@ function createInput(c, ctx) {
           radio.name = name;
           radio.value = optionValue(o);
           radio.addEventListener('change', () => {
+            paintChoice();
             if (radio.checked) emitText(radio.value);
           });
           opt.append(radio, el('span', '', optionLabel(o)));
           return radio;
         });
         group.replaceChildren(...radios.map((r) => r.parentElement));
+        paintChoice();
       };
       control = group;
       disable = (v) => { for (const r of radios) r.disabled = v; };
       read = () => radios.find((r) => r.checked)?.value ?? '';
       write = (v) => {
         for (const r of radios) r.checked = v !== null && v !== undefined && r.value === String(v);
+        paintChoice();
       };
       focused = () => group.contains(document.activeElement);
       wrap.append(group);
@@ -233,7 +257,6 @@ function createComponent(c, ctx) {
       const wrap = el('div', 's-table-wrap');
       const table = el('table', 's-table');
       const head = el('tr');
-      for (const col of c.columns) head.append(el('th', '', col.label));
       const thead = el('thead');
       thead.append(head);
       const tbody = el('tbody');
@@ -244,12 +267,13 @@ function createComponent(c, ctx) {
         sync: () => {
           const rows = getPath(ctx.getData(), c.rows.path);
           const list = Array.isArray(rows) ? rows.slice(0, 200) : [];
+          const cellOf = (row, col) => (row && typeof row === 'object' ? row[col.key] : undefined);
+          // 整列都是数字就右对齐（金额、数量这类一眼能比大小）
+          const numeric = c.columns.map((col) => list.length > 0 && list.every((row) => typeof cellOf(row, col) === 'number'));
+          head.replaceChildren(...c.columns.map((col, i) => el('th', numeric[i] ? 'is-num' : '', col.label)));
           const trs = list.map((row) => {
             const tr = el('tr');
-            for (const col of c.columns) {
-              const cell = row && typeof row === 'object' ? row[col.key] : undefined;
-              tr.append(el('td', '', formatValue(cell)));
-            }
+            c.columns.forEach((col, i) => tr.append(el('td', numeric[i] ? 'is-num' : '', formatValue(cellOf(row, col)))));
             return tr;
           });
           if (!trs.length) {
@@ -308,16 +332,24 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
   const root = el('section', 'surface');
   root.dataset.surfaceId = surfaceId;
   const head = el('header', 'surface-head');
+  const headMain = el('div', 'surface-head-main');
   const title = el('span', 'surface-title');
+  headMain.append(icon('workbench', 'is-mark'), title);
   const meta = el('span', 'surface-meta');
-  head.append(title, meta);
+  head.append(headMain, meta);
   const banner = el('p', 'surface-banner');
+  const bannerText = el('span');
+  banner.append(icon('lock'), bannerText);
   banner.hidden = true;
   const body = el('div', 'surface-body');
   const status = el('p', 'surface-status');
+  const statusIcon = icon('spinner');
+  const statusText = el('span', 'surface-status-text');
+  status.append(statusIcon, statusText);
   status.setAttribute('role', 'status');
   status.hidden = true;
-  const foot = el('p', 'surface-foot', '由 Hermes 生成 · 按钮只会请求 Hermes 执行，不会替你对外提交');
+  const foot = el('p', 'surface-foot');
+  foot.append(icon('info'), el('span', '', '由 Hermes 生成 · 按钮只请求 Hermes 执行，不会替你对外提交'));
   root.append(head, banner, body, status, foot);
 
   let current = snapshot;
@@ -364,7 +396,7 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
     meta.textContent = `v${current.revision}${draftCount ? ` · ${draftCount} 处未提交` : ''}`;
     banner.hidden = !archived;
     if (archived) {
-      banner.textContent = current.archivedReason === 'session-missing'
+      bannerText.textContent = current.archivedReason === 'session-missing'
         ? '这个工作台所属的会话已不存在，仅供查看。'
         : '这个工作台已随回退或分支切换归档，仅供查看，不能再执行动作。';
     }
@@ -393,7 +425,8 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
     }
     status.hidden = !text;
     status.className = `surface-status${kind ? ` is-${kind}` : ''}`;
-    status.textContent = text;
+    statusIcon.innerHTML = ICONS[kind === 'run' ? 'spinner' : kind === 'ok' ? 'check' : 'alert'] || '';
+    statusText.textContent = text;
   }
 
   const syncAll = () => {

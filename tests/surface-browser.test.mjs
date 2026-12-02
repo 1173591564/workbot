@@ -189,6 +189,7 @@ test('workbench in the browser: drafts survive updates, conflicts are shown, dis
   assert.equal(await page.isVisible(`${field('/resume/p2')} .s-conflict`), true);
   assert.match(await page.textContent(`${field('/resume/p2')} .s-conflict-text`), /另一台设备改的/);
   assert.equal(await page.inputValue(`${field('/resume/p2')} textarea`), '第二段：我的草稿');
+  await shot(page, 'surface-conflict-mobile.png');
 
   // 冲突没解决就点按钮：服务端拒绝（409），动作不执行
   await page.click('button[data-action="rewrite_selected"]');
