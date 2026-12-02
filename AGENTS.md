@@ -53,3 +53,18 @@
 - CDP: socket 是 webview_devtools_remote_<pid>,pid 变要重 forward;多个 page target 时 cdp-eval.js 拿第一个会拿错
 - 模拟器内存压力大会直接杀 app 进程(测不到挂起恢复,真机才行)
 - WebView chrome-error 死页已修: MainActivity onReceivedError 退避重试 6 次,onPageFinished 清零——正式 APK 已部署生产下载位
+
+## browser 工具集(2026-12-01 启用,实证通过)
+
+- 技术底座: node 系 `agent-browser` npm CLI + Chromium(镜像内置 `/opt/hermes/tools/chromium-1248`,405MB);backend 默认 browser-use(browser_exec 单工具形态)
+- 安装: `docker exec hermes sh -c "cd /opt/data && npm install agent-browser --registry=https://registry.npmmirror.com"` + 手动 `node node_modules/agent-browser/scripts/postinstall.js`(npm allowScripts 会拦 postinstall);**装 /opt/data = 宿主 /opt/hermes-data 持久,容器重建不丢**;发现路径 `$HERMES_HOME/node_modules/.bin`
+- 内存画像: 基线 318MB,浏览器任务峰值 607MB(+290 瞬时),并发多深度任务时注意
+- 已推送远程: 配置在 config.yaml `disabled_toolsets` 移除 browser
+
+## 域名+HTTPS 接入(2026-12-01,shixizhi.asia)
+
+- 架构: 公网 → nginx(宿主,443 TLS 终结) → chatbot 容器(10.47.0.1:3000);80 端口 301 跳 HTTPS 但保留 acme-challenge 路径
+- 证书: acme.sh(/root/.acme.sh)+ Let's Encrypt ECC,webroot 在 /var/www/acme,自动续期已装(cron+ARI),续期后自动 reload nginx
+- nginx 配置: /etc/nginx/conf.d/chatbot.conf;SSE 必须 proxy_buffering off(已配);宿主原有 agent-learning.conf 是 default_server 静态站,别动
+- chatbot 容器**不需要**改绑 0.0.0.0——nginx 在宿主直接代理 10.47.0.1:3000 即可,WireGuard 通道并存不受影响
+- 服务器是阿里云轻量应用服务器(SWAS,实例名 Docker-qrp)不是 ECS,防火墙在轻量控制台管
