@@ -26,7 +26,7 @@ test('a completed deep form can be submitted only against its current assistant 
   t.after(() => { upstream.close(); upstream.closeAllConnections(); });
 
   const home = await mkdtemp(join(tmpdir(), 'chatbot-form-test-'));
-  for (const file of ['server.js', 'lib', 'public/artifact-contract.js']) {
+  for (const file of ['server.js', 'lib', 'public/artifact-contract.js', 'public/surface-contract.js']) {
     await cp(join(import.meta.dirname, '..', file), join(home, file), { recursive: true });
   }
   const child = spawn(process.execPath, ['server.js'], {

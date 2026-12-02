@@ -25,15 +25,76 @@ import {
 } from './lib/sessions.js';
 import { runChat, UserError, MODELS, supportsServerTools } from './lib/deepseek.js';
 import { browserPreviewEnabled, chatDeep, hermesConfigured } from './lib/hermes.js';
+import { SurfaceStore, SurfaceError, briefAction } from './lib/surfaces.js';
 import { formatArtifactResponse, splitArtifact, validArtifactFields } from './public/artifact-contract.js';
+import { splitSurface, validateActionRequest } from './public/surface-contract.js';
 
-// 深度任务运行登记表: sessionId -> { startedAt }
+// 深度任务运行登记表: sessionId -> { startedAt, surfaceId?, actionId? }
 // 关键语义: 深度执行与客户端连接解耦——手机锁屏/断网只是观众离席,
 // server 作为 hermes 的客户端继续把流吃完并落库,用户回来能追上进度。
+// 聊天轮与工作台动作轮共用这把锁: 同一会话同一时刻只有一个 hermes 回合。
 const deepRuns = new Map();
+// 工作台动作排队表: sessionId -> [{ surfaceId, actionId, drafts }]（锁被占用时先落库再排队）
+const surfaceQueue = new Map();
+
 const ARTIFACT_HINT = '\n\n[聊天界面能力] 需要用户审阅或补填多个非敏感字段时，可在最终回复末尾放一个 ```html-form 围栏，'
   + '内含 HTML 片段（不写 JS、CSS、链接或提交按钮）。用 label 包裹有英文 name 的 input（text、number、date、range、checkbox、radio）、textarea 或 select，可以用 fieldset / details 分组。'
   + '聊天页会显示表单，用户确认后下一轮收到 [表单回复] 和 JSON 键值对数组。不要要求密码、验证码或令牌，也不要把表单回传视作对外提交的授权。';
+
+/* ---------------- 工作台（surface）提示词 ----------------
+   两套提示词按「这个会话有没有活跃工作台」二选一：
+   - 没有：告诉 hermes 可以开一个工作台（完整协议 + 组件目录）；
+   - 有：只告诉它怎么打补丁——避免它每轮都重画一张新的。
+   WORKBENCH=0 可整体关掉工作台能力，退回一次性 html-form。 */
+const WORKBENCH_ENABLED = process.env.WORKBENCH !== '0';
+
+const SURFACE_HINT_OPEN = `
+
+[聊天界面能力] 需要用户判断、筛选、编辑或预览时，可以在最终回复末尾放一个 \`\`\`surface 围栏，交付一个「工作台」：聊天界面会用可信组件把它渲染成可交互面板，用户直接在面板里操作，不用回到输入框。
+
+工作台是严格 JSON（不要注释、不要尾逗号）：
+{"title": "标题", "components": [...], "data": {...}}
+
+components 是扁平数组。每个组件有唯一 id（字母开头，≤48 字符），必须有一个 id 为 "root" 的 Column，父子关系用 children 引用 id。只能使用这些组件：
+布局
+- {"id","type":"Column"|"Row","children":[id...]}
+- {"id","type":"Card","title"?,"children":[id...]}
+展示
+- {"id","type":"Heading","text":字符串|{"path":"/a"}}
+- {"id","type":"Text","text":字符串|{"path":"/a"}}
+- {"id","type":"Badge","text":字符串|{"path":"/a"},"tone"?:"info"|"ok"|"warn"}
+- {"id","type":"Divider"}
+- {"id","type":"Table","columns":[{"key":"列键","label":"列名"}],"rows":{"path":"/rows"}}（rows 是对象数组）
+输入（bind 指向 data 的 JSON Pointer 路径，路径就是字段 ID）
+- {"id","type":"TextField","label":"标签","bind":"/a","placeholder"?,"hint"?}
+- {"id","type":"TextArea","label":"标签","bind":"/a","placeholder"?,"hint"?}（多行文本）
+- {"id","type":"Select","label":"标签","bind":"/a","options":[{"value":"值","label":"文字"}]}（下拉）
+- {"id","type":"Choice","label":"标签","bind":"/a","options":[...]}（单选，横向排列）
+- {"id","type":"Checkbox","label":"标签","bind":"/a"}（布尔）
+动作
+- {"id","type":"Button","label":"按钮文字","action":"snake_case 动作名","context"?:{"键":字面量|{"path":"/a"}},"variant"?:"primary"|"secondary"|"danger"}
+
+{"path":"/a"} 表示「取 data 里 /a 的值」。每个输入组件绑定的路径都要在 data 里预先放好初值。
+
+规则
+- 只输出 JSON：不写 HTML/CSS/JS，不放链接、脚本或外部资源。
+- 不要收集密码、验证码、令牌、密钥等任何凭据。
+- 按钮只是「请求你做一件事」，不是对外提交或授权；要不要做、怎么做由你决定。
+- 一次回复只放一个工作台；正文照常写简短说明。
+- 结构由任务决定：改简历就按段落给 TextArea 加「重写所选」；比较岗位就用 Table 加筛选按钮。不要套固定模板。
+- 上限：60 个组件、8 层嵌套、20 个按钮。`;
+
+const SURFACE_HINT_PATCH = `
+
+[聊天界面能力] 这个会话已有一个工作台（见上面的 id 与版本）。用户在工作台里点了按钮，你收到的是动作说明和当前状态。要更新工作台时，在最终回复末尾放一个 \`\`\`surface 围栏，内容是补丁 JSON：
+{"patch": {"data": {"/路径": 新值, ...}, "components": [完整组件...], "remove": ["组件id", ...]}}
+- data：只写要改的路径，路径必须已经存在；没提到的字段保持不变。
+- components：同 id 的组件整体替换，新 id 是追加（仍要挂进某个 children）。
+- remove：要删掉的组件 id（root 不能删）。
+- 只改这次动作该改的字段；用户没有提交的草稿不要动。
+- 当前状态里被截断的长文本只显示开头，不要原样回写；需要改写的内容以「参数」和「草稿」里给出的完整值为准。
+- 不需要更新工作台时不要放围栏，直接用正文回答。
+- 同样只输出 JSON，不写 HTML/CSS/JS，不放外部资源。`;
 
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || '0.0.0.0';
@@ -57,6 +118,21 @@ function loadOrCreateToken() {
   return t;
 }
 const AUTH_TOKEN = process.env.AUTH_TOKEN || loadOrCreateToken();
+
+/* ---------------- 工作台存储 ----------------
+   独立于 data/sessions.json：快照体积大，而且有自己的版本号与动作状态机。
+   启动时把上次没跑完的动作标记为「待核实」——结果未知，绝不自动重跑。 */
+const surfaces = new SurfaceStore(paths.DATA_DIR);
+const recoveredActions = await surfaces.init();
+if (recoveredActions.length) {
+  console.log(`[surfaces] ${recoveredActions.length} 个动作在服务重启后标记为「待核实」（不会自动重跑）`);
+}
+// 会话没了（数据被清掉一部分）的工作台没有宿主：归档，别让动作打到一个空会话上
+for (const orphan of surfaces.all()) {
+  if (orphan.status === 'active' && !getSession(orphan.sessionId)) {
+    await surfaces.archive(orphan.id, 'session-missing');
+  }
+}
 
 /* ---------------- 官方工具调用 → 前端文案 ---------------- */
 
@@ -116,6 +192,371 @@ function describeCall(call = {}) {
     return { tool: 'fetch_url', label: `页内查找「${a.pattern || ''}」` };
   }
   return { tool: 'search_web', label: '联网' };
+}
+
+/* ---------------- 工作台动作：提示词与执行 ---------------- */
+
+const isPlainObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+const parseJson = (text) => {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+};
+
+/** 给模型看的当前状态：长字符串只留开头，避免每轮动作都把整份数据塞进提示词 */
+function stateView(data, limit = 800) {
+  const shrink = (v) => {
+    if (typeof v === 'string') return v.length > limit ? `${v.slice(0, limit)}…（共 ${v.length} 字）` : v;
+    if (Array.isArray(v)) return v.map(shrink);
+    if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, shrink(x)]));
+    return v;
+  };
+  let view = shrink(data);
+  if (JSON.stringify(view).length > 16_000) {
+    limit = 120;
+    view = shrink(data);
+  }
+  return JSON.stringify(view);
+}
+
+/** 组件清单：模型靠它知道有哪些路径可以打补丁 */
+function componentOutline(components) {
+  return components.map((c) => {
+    const bits = [c.id, c.type];
+    if (c.label) bits.push(`「${c.label}」`);
+    if (c.bind) bits.push(`bind=${c.bind}`);
+    if (c.text !== undefined) bits.push(typeof c.text === 'string' ? `text=${JSON.stringify(c.text.slice(0, 40))}` : `text=${c.text.path}`);
+    if (c.rows) bits.push(`rows=${c.rows.path}`);
+    if (c.action) bits.push(`action=${c.action}`);
+    if (c.children) bits.push(`children=[${c.children.join(',')}]`);
+    return `- ${bits.join(' ')}`;
+  }).join('\n');
+}
+
+const clipText = (v, max) => {
+  const s = typeof v === 'string' ? v : JSON.stringify(v);
+  return s.length > max ? `${s.slice(0, max)}…（共 ${s.length} 字）` : s;
+};
+
+/** 动作轮发给 hermes 的完整提示词：动作 + 参数 + 草稿 + 当前状态 + 组件清单 + 补丁规则 */
+function buildActionPrompt(surface, action, drafts = []) {
+  const button = surface.components.find((c) => c.id === action.sourceComponentId);
+  const head = [
+    `[工作台动作] 工作台 ${surface.id}（版本 r${surface.revision}，标题「${surface.title || '未命名'}」）`,
+    `动作：${action.name}（按钮「${button?.label || action.name}」）`,
+    `参数：${clipText(action.context, 12_000)}`,
+  ];
+  if (drafts.length) {
+    head.push('用户随动作提交的草稿（用户在工作台里改过、尚未写回的内容）：');
+    for (const d of drafts) head.push(`- ${d.path}：${clipText(d.value, 6_000)}`);
+  }
+  head.push('', '请执行这个动作，并按下面的规则用补丁把结果写回工作台。');
+  const outline = `组件：\n${componentOutline(surface.components)}`;
+  const withState = `${head.join('\n')}\n当前状态（JSON，长文本只显示开头）：\n${stateView(surface.data)}\n${outline}${SURFACE_HINT_PATCH}`;
+  if (withState.length <= 60_000) return withState;
+  return `${head.join('\n')}\n（当前状态过长已省略，字段以参数、草稿和组件清单为准）\n${outline}${SURFACE_HINT_PATCH}`;
+}
+
+/** 写进消息树的动作节点：给人看的简版，完整参数在工作台的动作记录里 */
+function describeAction(action, button) {
+  const context = JSON.stringify(action.context, (k, v) => (typeof v === 'string' && v.length > 120 ? `${v.slice(0, 120)}…` : v));
+  return `[工作台动作] ${button?.label || action.name}（${action.name}）\n${context}`;
+}
+
+/** 工作台当前有没有正在跑的动作（断线恢复用：进度镜像在 deepRuns 里） */
+function surfaceRunning(surfaceId) {
+  const surface = surfaces.get(surfaceId);
+  const run = deepRuns.get(surface.sessionId);
+  if (!run || run.surfaceId !== surfaceId) return null;
+  return {
+    actionId: run.actionId,
+    startedAt: run.startedAt,
+    content: run.content || '',
+    reasoning: run.reasoning || '',
+    tools: run.tools || [],
+  };
+}
+
+function openSse(res) {
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache, no-transform',
+    Connection: 'keep-alive',
+    'X-Accel-Buffering': 'no',
+  });
+  res.write(': connected\n\n');
+  const heartbeat = setInterval(() => {
+    if (!res.writableEnded) res.write(': ping\n\n');
+  }, 15000);
+  const send = (payload) => {
+    if (res.writableEnded) return;
+    try {
+      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    } catch {
+      /* 客户端已断开：执行不受影响 */
+    }
+  };
+  return { send, close: () => clearInterval(heartbeat) };
+}
+
+/**
+ * 跑一轮 hermes 深度对话并落库。聊天轮与工作台动作轮共用。
+ *   - 锁：deepRuns（调用方先占位，这里兜底）；结束时释放并踢一次动作队列
+ *   - 客户端断开只影响 send，执行与落库照常
+ *   - surface 给定时是动作轮：只接受补丁；否则是聊天轮：可以新开一个工作台
+ */
+async function runDeepTurn({ session, userNode, prompt, browserPreview = false, send = () => {}, signal, surface = null }) {
+  const sessionId = session.id;
+  if (!deepRuns.has(sessionId)) deepRuns.set(sessionId, { startedAt: Date.now() });
+  const run = deepRuns.get(sessionId);
+  if (surface) run.surfaceId = surface.id;
+
+  // 回退后的第一轮要把逐字稿播种进新线程——必须在清掉 deepSeedPending 之前判断
+  const firstDeep = !session.hermesId;
+  const seeded = buildDeepPrompt(session, userNode, prompt, firstDeep || !!session.deepSeedPending);
+  if (firstDeep) updateSession(sessionId, { hermesId: `cb-${sessionId}` });
+  if (session.deepSeedPending) updateSession(sessionId, { deepSeedPending: false });
+
+  let content = '';
+  let reasoning = '';
+  let streamError = null;
+  let result = null;
+  const toolLog = [];   // 前端工具卡的持久化摘要
+
+  const emitFn = (evt) => {
+    if (evt.type === 'content') {
+      content += evt.text;
+      run.content = content;
+      send({ type: 'content', text: evt.text });
+    } else if (evt.type === 'reasoning') {
+      reasoning += evt.text;
+      run.reasoning = reasoning;
+      send({ type: 'reasoning', text: evt.text });
+    } else if (evt.type === 'tool_start') {
+      const item = {
+        key: evt.key || evt.tool,
+        tool: evt.tool || 'tool',
+        label: evt.label || evt.tool || 'tool',
+        status: 'running',
+        ts: Date.now(),
+      };
+      toolLog.push(item);
+      run.tools = toolLog.map((x) => ({ tool: x.tool, label: x.label, status: x.status }));
+      send({ type: 'tool_start', key: item.key, tool: item.tool, label: item.label });
+    } else if (evt.type === 'tool_result') {
+      const item = toolLog.find((x) => x.key === evt.key) || toolLog[toolLog.length - 1];
+      const ok = evt.ok !== false;
+      if (item) {
+        item.status = ok ? 'ok' : 'fail';
+        item.ms = Date.now() - item.ts;
+        run.tools = toolLog.map((x) => ({ tool: x.tool, label: x.label, status: x.status }));
+      }
+      send({ type: 'tool_result', key: evt.key, ok, ms: item ? item.ms : 0 });
+    } else if (evt.type !== 'done') {
+      send(evt);
+    }
+  };
+
+  try {
+    result = await chatDeep({
+      text: seeded,
+      hermesSessionId: session.hermesId,
+      browserPreview,
+      signal,
+      emit: emitFn,
+    });
+    send({ type: 'done', usage: result.usage, finishReason: result.finishReason });
+  } catch (err) {
+    streamError = err;
+    send({ type: 'error', message: err.message || '未知错误', aborted: !!err.aborted });
+  }
+
+  const out = {
+    content,
+    reasoning,
+    toolLog,
+    streamError,
+    assistantNode: null,
+    visible: '',
+    artifactHtml: undefined,
+    surfaceId: undefined,
+    snapshot: undefined,
+    surfaceResult: null,   // 动作轮：{ ok, changedPaths, warnings } 或 { ok:false, error }
+  };
+
+  // 助手回答挂到刚才那条提问下面，并把「当前分支」移到新回答。
+  // setLeaf 必须在 send 之前完成——客户端中途断开时 send 会抛，
+  // 一旦跳过 setLeaf，会话就会停在「有节点但 leafId 为空」的坏状态。
+  // 中止时 content 里已经有部分文字，也要落库（aborted 只表示没说完）。
+  const abortedWithText = !!streamError?.aborted && content.trim().length > 0;
+  if ((!streamError || abortedWithText) && content.trim() && userNode) {
+    const artifact = !streamError ? splitArtifact(content) : null;
+    let visible = artifact?.content ?? content;
+    let artifactHtml = artifact?.html;
+    const split = !streamError ? splitSurface(visible) : null;
+    const parsed = split && !split.error ? parseJson(split.json) : undefined;
+    if (split) {
+      visible = split.content;
+      if (parsed === undefined) {
+        const why = split.error || '工作台 JSON 解析失败';
+        if (surface) out.surfaceResult = { ok: false, error: why };
+        else send({ type: 'notice', text: `${why}，已忽略` });
+      } else {
+        // 工作台优先：同一轮里若还带了 html-form 围栏，丢掉
+        const leftover = splitArtifact(visible);
+        if (leftover) {
+          visible = leftover.content;
+          artifactHtml = undefined;
+        }
+      }
+    }
+
+    const assistantNode = addNode(sessionId, {
+      parentId: userNode.id,
+      role: 'assistant',
+      deep: true,
+      content: visible,
+      artifactHtml,
+      reasoning: reasoning || undefined,
+      model: session.model,
+      tools: toolLog.length
+        ? toolLog.map((t) => ({ tool: t.tool, label: t.label, status: t.status, ms: t.ms }))
+        : undefined,
+    });
+    setLeaf(sessionId, assistantNode?.id || userNode.id);
+    out.assistantNode = assistantNode;
+    out.visible = visible;
+    out.artifactHtml = artifactHtml;
+
+    if (parsed !== undefined) {
+      // 工作台是独立文件：先把会话树落盘，避免「有工作台、没有锚点消息」的孤儿
+      flush();
+      if (surface) {
+        // 动作轮只接受补丁：整份重画会绕过版本与冲突规则
+        if (!isPlainObject(parsed) || !isPlainObject(parsed.patch)) {
+          out.surfaceResult = { ok: false, error: '动作轮只接受补丁（{"patch": {...}}）' };
+        } else {
+          try {
+            const { changedPaths, warnings } = await surfaces.applyModelPatch(surface.id, parsed);
+            out.surfaceResult = { ok: true, changedPaths, warnings };
+          } catch (err) {
+            out.surfaceResult = { ok: false, error: err.message };
+          }
+        }
+      } else {
+        // 工作台锚在这条回答上：回退/切分支后它跟着这条消息一起失效
+        try {
+          const created = await surfaces.create({ sessionId, anchorNodeId: assistantNode.id, surface: parsed });
+          out.surfaceId = created.surface.id;
+          out.snapshot = surfaces.snapshot(created.surface.id);
+          if (created.warnings.length) send({ type: 'notice', text: `工作台已生成（自动修正 ${created.warnings.length} 处）` });
+        } catch (err) {
+          send({ type: 'notice', text: `工作台未通过校验，已忽略：${err.message}` });
+        }
+      }
+    }
+
+    send({
+      type: 'end',
+      assistantId: assistantNode?.id || null,
+      content: visible,
+      ...(artifactHtml ? { artifactHtml } : {}),
+      ...(out.surfaceId ? { surfaceId: out.surfaceId, surface: out.snapshot } : {}),
+    });
+    send({ type: 'title', title: getSession(sessionId)?.title || '新对话' });
+  } else {
+    // 中止/失败：提问已经落库了，分支停在这条提问上，重试时可以复用它
+    if (userNode) setLeaf(sessionId, userNode.id);
+    send({ type: 'end', assistantId: null });
+  }
+
+  deepRuns.delete(sessionId);
+  void pumpSurfaceQueue(sessionId);
+  return out;
+}
+
+/** 执行一个已落库的工作台动作：动作节点 → hermes 回合 → 补丁 → 动作状态 */
+async function runSurfaceAction(session, surface, action, drafts, send) {
+  const button = surface.components.find((c) => c.id === action.sourceComponentId);
+  const userNode = addNode(session.id, {
+    parentId: session.leafId || null,
+    role: 'user',
+    content: describeAction(action, button),
+    deep: true,
+  });
+  if (userNode) setLeaf(session.id, userNode.id);
+  // 动作记录马上要落盘：先把会话树（含这条动作节点）写盘，重启后两边的痕迹对得上
+  flush();
+  await surfaces.markActionRunning(surface.id, action.id, userNode?.id || null);
+  send({ type: 'action', actionId: action.id, state: 'running', userNodeId: userNode?.id || null });
+
+  let turn;
+  try {
+    turn = await runDeepTurn({
+      session,
+      userNode,
+      prompt: buildActionPrompt(surface, action, drafts),
+      send,
+      surface,
+    });
+  } catch (err) {
+    // runDeepTurn 已经兜住 hermes 的错误；走到这里说明服务端自身出错
+    console.error('[surface] 动作执行异常：', err);
+    deepRuns.delete(session.id);
+    const message = err.message || '服务端错误';
+    await surfaces.markActionFailed(surface.id, action.id, message);
+    send({ type: 'action_end', actionId: action.id, state: 'failed', error: message, surface: surfaces.snapshot(surface.id) });
+    void pumpSurfaceQueue(session.id);
+    return;
+  }
+
+  const patch = turn.surfaceResult;
+  const error = turn.streamError
+    ? turn.streamError.message || '执行失败'
+    : patch && !patch.ok ? patch.error : null;
+  if (error) {
+    await surfaces.markActionFailed(surface.id, action.id, error);
+  } else {
+    await surfaces.markActionDone(surface.id, action.id, {
+      assistantNodeId: turn.assistantNode?.id || null,
+      resultingRevision: patch ? surfaces.get(surface.id).revision : null,
+      patchSummary: patch ? { changedPaths: patch.changedPaths, warnings: patch.warnings } : null,
+    });
+  }
+  send({
+    type: 'action_end',
+    actionId: action.id,
+    state: error ? 'failed' : 'done',
+    error,
+    assistantId: turn.assistantNode?.id || null,
+    changedPaths: patch?.changedPaths || [],
+    surface: surfaces.snapshot(surface.id),
+  });
+}
+
+/** 锁空出来之后接着跑排队的动作（没人盯着也跑：客户端靠轮询对账） */
+async function pumpSurfaceQueue(sessionId) {
+  const queue = surfaceQueue.get(sessionId);
+  if (!queue?.length || deepRuns.has(sessionId)) return;
+  const next = queue.shift();
+  if (!queue.length) surfaceQueue.delete(sessionId);
+  try {
+    const session = getSession(sessionId);
+    if (!session) return;
+    const { surface, action } = surfaces.action(next.surfaceId, next.actionId);
+    if (surface.status !== 'active' || action.state !== 'queued') {
+      void pumpSurfaceQueue(sessionId);
+      return;
+    }
+    deepRuns.set(sessionId, { startedAt: Date.now(), surfaceId: surface.id, actionId: action.id });
+    await runSurfaceAction(session, surface, action, next.drafts, () => {});
+  } catch (err) {
+    console.error('[surface] 队列执行失败：', err);
+    deepRuns.delete(sessionId);
+    void pumpSurfaceQueue(sessionId);
+  }
 }
 
 /* ---------------- 工具函数 ---------------- */
@@ -350,6 +791,8 @@ const server = http.createServer(async (req, res) => {
     if (pathname === '/api/import' && method === 'POST') {
       const body = await readJsonBody(req, 30_000_000);  // 迁移是全量历史，默认 2MB 不够
       const r = importSessions(body.sessions);
+      // 工作台快照是独立文件：会话导入后按 id 补回（已存在的跳过）
+      r.surfaces = await surfaces.importAll(body.surfaces);
       return json(res, 200, r);
     }
 
@@ -380,7 +823,12 @@ const server = http.createServer(async (req, res) => {
             };
           }
         }
+        // 工作台跟着锚点消息走：只给当前分支上的，前端按 anchorNodeId 挂载
+        const onPath = new Set(path.map((n) => n.id));
         return json(res, 200, {
+          surfaces: surfaces.bySession(s.id)
+            .filter((sf) => onPath.has(sf.anchorNodeId))
+            .map((sf) => surfaces.snapshot(sf.id)),
           session: {
             id: s.id,
             title: s.title,
@@ -432,7 +880,10 @@ const server = http.createServer(async (req, res) => {
           updateSession(id, body);
         }
         const fresh = getSession(id);
+        // 切分支后，锚点不在当前分支上的工作台归档：旧工作台不能再执行动作
+        const archivedSurfaces = await surfaces.archiveDetached(id, new Set(pathOf(fresh).map((n) => n.id)));
         return json(res, 200, {
+          archivedSurfaces,
           session: {
             id: fresh.id,
             title: fresh.title,
@@ -456,13 +907,90 @@ const server = http.createServer(async (req, res) => {
         const base = s.hermesId.replace(/-r\d+$/, '');
         const gen = (s.hermesGen || 0) + 1;
         updateSession(id, { hermesId: `${base}-r${gen}`, hermesGen: gen, forceHermes: true, deepSeedPending: true });
-        return json(res, 200, { ok: true, removed: removed.length, hermesId: `${base}-r${gen}` });
+        // 被回退掉的消息上的工作台随之归档（含还在排队的动作）
+        const archivedSurfaces = await surfaces.archiveDetached(id, new Set(pathOf(getSession(id)).map((n) => n.id)));
+        return json(res, 200, { ok: true, removed: removed.length, hermesId: `${base}-r${gen}`, archivedSurfaces });
       }
 
       if (method === 'DELETE') {
         deleteSession(id);
+        await surfaces.removeSession(id);
+        surfaceQueue.delete(id);
         return json(res, 200, { ok: true });
       }
+    }
+
+    /* ---------- 工作台：快照查询与动作 ---------- */
+    const surfaceMatch = pathname.match(/^\/api\/surfaces\/(sf-[0-9a-f]{16})(\/actions)?$/);
+    if (surfaceMatch) {
+      const surfaceId = surfaceMatch[1];
+
+      if (method === 'GET' && !surfaceMatch[2]) {
+        return json(res, 200, { surface: surfaces.snapshot(surfaceId), running: surfaceRunning(surfaceId) });
+      }
+
+      if (method === 'POST' && surfaceMatch[2]) {
+        const body = await readJsonBody(req);
+        const surface = surfaces.get(surfaceId);
+        const session = getSession(surface.sessionId);
+        if (!session) throw new SurfaceError(409, '工作台所属的会话已删除');
+
+        // 幂等：同一个 eventId 只受理一次，重放直接回放已受理的那一条
+        const claimed = typeof body?.eventId === 'string' ? surfaces.findAction(body.eventId) : null;
+        if (claimed) {
+          if (claimed.surface.id !== surfaceId) throw new SurfaceError(409, 'eventId 已被另一个工作台使用');
+          return json(res, 200, {
+            duplicate: true,
+            action: briefAction(claimed.action),
+            surface: surfaces.snapshot(surfaceId),
+            running: surfaceRunning(surfaceId),
+          });
+        }
+
+        // 归档判断放在校验之前：回退/切分支后的旧工作台一律不能再执行动作
+        const onPath = new Set(pathOf(session).map((n) => n.id));
+        if (surface.status !== 'active' || !onPath.has(surface.anchorNodeId)) {
+          if (surface.status === 'active') await surfaces.archiveDetached(session.id, onPath);
+          throw new SurfaceError(409, '工作台已归档，不能再执行动作', { snapshot: surfaces.snapshot(surfaceId) });
+        }
+
+        const validated = validateActionRequest(body, surface);
+        if (!validated.ok) throw new UserError(validated.errors[0], 400);
+        // 过期版本不执行：用户没见过的服务端改动，不能被一次动作悄悄带走
+        if (validated.stale.length) {
+          throw new SurfaceError(409, '工作台已更新，请先确认冲突再试', {
+            stale: validated.stale,
+            snapshot: surfaces.snapshot(surfaceId),
+          });
+        }
+
+        // 先落库再执行：之后即使服务重启，这个动作也留有「待核实」的痕迹
+        const { action } = await surfaces.acceptAction(surfaceId, validated.action);
+        const drafts = validated.action.drafts;
+
+        if (deepRuns.has(session.id) || surfaceQueue.get(session.id)?.length) {
+          const queue = surfaceQueue.get(session.id) || [];
+          queue.push({ surfaceId, actionId: action.id, drafts });
+          surfaceQueue.set(session.id, queue);
+          return json(res, 202, {
+            action: briefAction(action),
+            surface: surfaces.snapshot(surfaceId),
+            running: surfaceRunning(surfaceId),
+          });
+        }
+
+        // 锁空闲：立刻执行并把进度流给客户端（与 /api/chat 同一套 SSE 语义）
+        deepRuns.set(session.id, { startedAt: Date.now(), surfaceId, actionId: action.id });
+        const sse = openSse(res);
+        try {
+          await runSurfaceAction(session, surface, action, drafts, sse.send);
+        } finally {
+          sse.close();
+        }
+        return res.end();
+      }
+
+      throw new UserError('方法不允许', 405);
     }
 
     /* ---------- 核心：流式聊天 ---------- */
@@ -648,6 +1176,26 @@ const server = http.createServer(async (req, res) => {
       if (!regenFrom) send({ type: 'user', id: userNode?.id || null, parentId: userNode?.parentId || null });
       else send({ type: 'user', id: userNode.id, parentId: userNode.parentId || null });
 
+      if (deep) {
+        // 深度轮：占锁 → hermes → 落库 → 放锁，全部交给 runDeepTurn（与工作台动作共用）。
+        // 提示词二选一：会话里还没有活跃工作台就允许「开一个」，已经有了就只讲「打补丁」。
+        const active = surfaces.bySession(session.id).find((s) => s.status === 'active');
+        const hint = !WORKBENCH_ENABLED ? ARTIFACT_HINT : active ? SURFACE_HINT_PATCH : SURFACE_HINT_OPEN;
+        try {
+          await runDeepTurn({
+            session,
+            userNode,
+            prompt: text + hint,
+            browserPreview,
+            send: trySend,
+            signal: abort.signal,
+          });
+        } finally {
+          clearInterval(heartbeat);
+        }
+        return res.end();
+      }
+
       const messages = toApiMessages(session, cfg.systemPrompt, userNode.parentId || null);
       // 本轮提问带上图片 base64（只在这一次请求里），历史轮次靠 file_id
       messages.push({
@@ -665,19 +1213,13 @@ const server = http.createServer(async (req, res) => {
       let generatedTitle = '';
       const isFirstAnswer = !(getSession(session.id)?.nodes || []).some((n) => n.role === 'assistant');
 
-      // emit 闭包被两个引擎共享：hermes 与 deepseek 的事件形态在此统一
-      // 深度模式额外把进度镜像进 deepRuns——客户端断开后重开,
-      // 详情接口能拿出「跑到哪了」的部分内容,而不是干等黑盒。
-      if (deep) deepRuns.set(session.id, { startedAt: Date.now() });
-      const mirror = deep ? deepRuns.get(session.id) : null;
+      // emit 闭包把 deepseek 官方事件翻译成前端统一的事件形态
       const emitFn = (evt) => {
             if (evt.type === 'content') {
               content += evt.text;
-              if (mirror) mirror.content = content;
               send({ type: 'content', text: evt.text });
             } else if (evt.type === 'reasoning') {
               reasoning += evt.text;
-              if (mirror) mirror.reasoning = reasoning;
               send({ type: 'reasoning', text: evt.text });
             } else if (evt.type === 'annotations') {
               annotations = evt.list;
@@ -747,29 +1289,13 @@ const server = http.createServer(async (req, res) => {
       };
 
       try {
-        let result;
-        if (deep) {
-          // hermes 线程只看得到深度消息：首轮把此前的快速历史压缩成背景带上
-          const hermesId = session.hermesId || `cb-${session.id}`;
-          const firstDeep = !session.hermesId;
-          if (firstDeep) updateSession(session.id, { hermesId });
-          if (session.deepSeedPending) updateSession(session.id, { deepSeedPending: false });
-          result = await chatDeep({
-            text: buildDeepPrompt(session, userNode, text, firstDeep) + ARTIFACT_HINT,
-            hermesSessionId: hermesId,
-            browserPreview,
-            signal: abort.signal,
-            emit: emitFn,
-          });
-        } else {
-          result = await runChat({
-            messages,
-            model,
-            cfg,                     // 带上本轮覆盖过的配置（useSearch 等）
-            signal: abort.signal,
-            emit: emitFn,
-          });
-        }
+        const result = await runChat({
+          messages,
+          model,
+          cfg,                     // 带上本轮覆盖过的配置（useSearch 等）
+          signal: abort.signal,
+          emit: emitFn,
+        });
         trySend({ type: 'done', usage: result.usage, finishReason: result.finishReason });
       } catch (err) {
         streamError = err;
@@ -790,13 +1316,10 @@ const server = http.createServer(async (req, res) => {
       // 否则刷新后这段回答凭空消失（aborted 只表示没说完）。
       const abortedWithText = !!streamError?.aborted && content.trim().length > 0;
       if ((!streamError || abortedWithText) && content.trim() && userNode) {
-        const artifact = deep && !streamError ? splitArtifact(content) : null;
         const assistantNode = addNode(session.id, {
           parentId: userNode.id,   // 重新生成时 userNode 就是原来那条提问
           role: 'assistant',
-          deep: deep || undefined,
-          content: artifact?.content ?? content,
-          artifactHtml: artifact?.html,
+          content,
           reasoning: reasoning || undefined,
           model,
           annotations: annotations || undefined,
@@ -817,17 +1340,11 @@ const server = http.createServer(async (req, res) => {
         if (generatedTitle && isFirstAnswer) {
           updateSession(session.id, { title: generatedTitle });
         }
-        trySend({
-          type: 'end',
-          assistantId: assistantNode?.id || null,
-          ...(artifact && { content: artifact.content, artifactHtml: artifact.html }),
-        });
+        trySend({ type: 'end', assistantId: assistantNode?.id || null });
         trySend({ type: 'title', title: getSession(session.id)?.title || '新对话' });
-        if (deep) deepRuns.delete(session.id);
       } else {
         // 中止/失败：提问已经落库了，分支停在这条提问上，重试时可以复用它
         if (userNode) setLeaf(session.id, userNode.id);
-        if (deep) deepRuns.delete(session.id);
         trySend({ type: 'end', assistantId: null });
       }
 
@@ -862,9 +1379,14 @@ const server = http.createServer(async (req, res) => {
       }
       return;
     }
-    const status = err.isUserError ? err.status || 400 : 500;
-    if (!err.isUserError) console.error('[server]', err);
-    json(res, status, { error: err.message || '服务器内部错误' });
+    const known = err.isUserError || err instanceof SurfaceError;
+    const status = known ? err.status || 400 : 500;
+    if (!known) console.error('[server]', err);
+    const body = { error: err.message || '服务器内部错误' };
+    // 工作台冲突/归档时把最新快照一并带回，前端不用再发一次请求
+    if (err.stale) body.stale = err.stale;
+    if (err.snapshot) body.snapshot = err.snapshot;
+    json(res, status, body);
   }
 });
 
