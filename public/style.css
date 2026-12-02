@@ -1667,11 +1667,48 @@ html[data-theme="dark"] .surface { box-shadow: 0 1px 0 rgba(255, 255, 255, .03);
 .surface-expand.is-on { color: var(--accent); }
 .surface-expand svg { width: 15px; height: 15px; display: block; }
 
+/* 展开后面板头变成标签条：标题本身就是「工作台」标签（浏览器式，
+   底边与条框融合）。为后续更多页型（引用页等）预留的视觉语言——
+   页型注册机制等第二个真实标签进来再长，不提前抽象。 */
+.surface.is-expanded .surface-head {
+  padding: 6px 14px 0;
+  align-items: flex-end;
+  gap: 10px;
+  background: var(--bg);
+  border-bottom: 1px solid var(--line);
+  position: sticky;
+  top: 0;
+  z-index: 2;
+}
+.surface.is-expanded .surface-head-main {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-bottom: 1px solid var(--surface);
+  border-radius: 9px 9px 0 0;
+  padding: 7px 14px;
+  margin-bottom: -1px;
+  position: relative;
+  z-index: 1;
+  box-shadow: 0 -6px 18px -12px rgba(24, 19, 12, .5);
+}
+.surface.is-expanded .surface-meta { margin-bottom: 7px; }
+.surface.is-expanded .surface-expand { margin-bottom: 5px; }
+
 /* 展开为独立工作面板：聊天在左作控制通道，面板在右作工作台。
    不搬移 DOM（脚本岛 iframe 会重载丢状态），纯定位放大。 */
 /* 内联紧凑态：工作台在聊天流里只是锚点卡片，正文与交互全在展开面板。
    display:none 不卸载 iframe——岛内状态不丢，展开即还原。 */
-.surface:not(.is-expanded) .surface-body,
+/* 内联预览：露出正文顶部一截当「内容气味」，底部渐隐提示还有下文。
+   pointer-events 全关——看得见摸不着，交互只在展开面板；
+   display:none 不用了，但 iframe 露出一截也照常存活。 */
+.surface:not(.is-expanded) .surface-body {
+  max-height: 240px;
+  overflow: hidden;
+  pointer-events: none;
+  user-select: none;
+  -webkit-mask-image: linear-gradient(to bottom, #000 55%, transparent 98%);
+  mask-image: linear-gradient(to bottom, #000 55%, transparent 98%);
+}
 .surface:not(.is-expanded) .surface-foot { display: none; }
 .surface-compact {
   display: flex;

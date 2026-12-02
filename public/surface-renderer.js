@@ -701,6 +701,7 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
     else if (!teardown && expandedSurfaceId === surfaceId) expandedSurfaceId = null;
     root.classList.toggle('is-expanded', on);
     expandBtn.classList.toggle('is-on', on);
+    expandBtn.title = on ? '收回聊天流（Esc）' : '展开为独立面板（Esc 收回）';
     document.body.classList.toggle('has-expanded-surface', on);
     if (on) {
       let n = root.parentElement;
@@ -725,6 +726,10 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
   compact.addEventListener('click', () => setExpanded(true));
   head.addEventListener('click', (e) => {
     if (!e.target.closest('.surface-expand')) setExpanded(true);
+  });
+  // 收起态整个面板都是入口（预览区 pointer-events 已关，点击落到这里）
+  root.addEventListener('click', (e) => {
+    if (!expanded && !e.target.closest('.surface-expand')) setExpanded(true);
   });
   const onKey = (e) => { if (e.key === 'Escape' && expanded) setExpanded(false); };
   document.addEventListener('keydown', onKey);

@@ -363,7 +363,7 @@ test('workbench in the browser: a queued action waits for the running turn, and 
   assert.ok(cv.inMessage, '工作台挂在生成它的那条回答里');
   assert.ok(cached > cv.surface, `缓存高度 ${cached} 应包含入口卡 ${cv.surface}`);
   assert.ok(Math.abs(cached - cv.real) <= 2, `缓存高度 ${cached} 应等于实测 ${cv.real}`);
-  assert.ok(cv.surface < 160, `入口卡应紧凑（实测 ${cv.surface}px）`);
+  assert.ok(cv.surface < 480, `入口卡应紧凑（实测 ${cv.surface}px）`);
   await expandSurface(page);
 
   // 聊天轮在跑：动作排队（202），不打断聊天，也不重复执行
