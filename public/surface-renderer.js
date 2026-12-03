@@ -230,12 +230,13 @@ function createInput(c, ctx) {
 /*
  * 壳是常量 HTML，不含任何模型内容——模型代码只以 postMessage 的方式送进去 eval，
  * 永远不做字符串拼接进 HTML，所以没有 </script> 逃逸这一类问题。
- * 三道锁：sandbox 不给 allow-same-origin（透明源，碰不到父页面和存储）；
- * meta CSP default-src 'none'（发不了网络请求）；桥消息白名单（形状不对直接丢）。
+ * 几道锁：sandbox 不给 allow-same-origin（透明源，碰不到父页面和存储）；
+ * meta CSP default-src/connect-src/form-action/navigate-to 'none'；
+ * 执行时遮蔽 location/parent/eval/Function；桥消息白名单；自导航立刻处死。
  * 里面不能用反引号和 ${——这段壳本身住在外层模板字符串里。
  */
 const SCRIPT_SHELL = `<!doctype html><html><head><meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; img-src data:; font-src data:">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'; navigate-to 'none'; object-src 'none'">
 <style>
 /* 与宿主同源的设计令牌——脚本岛不是白纸，生下来就长在聊天界面的视觉体系里 */
 :root{
@@ -299,7 +300,7 @@ th{color:var(--text-dim);font-weight:500;font-size:12.5px}
     var d = e.data;
     if (!d || d.source !== 'wb-host') return;
     if (d.type === 'exec') {
-      try { new Function(d.code)(); } catch (err) { fail(err); }
+      try { runGuest(d.code); } catch (err) { fail(err); }
     } else if (d.type === 'state') {
       last = d;
       if (d.theme) document.documentElement.setAttribute('data-theme', d.theme);
@@ -308,6 +309,51 @@ th{color:var(--text-dim);font-weight:500;font-size:12.5px}
       }
     }
   });
+  function trapNav() { post({ type: 'escape' }); }
+  if (window.navigation && navigation.addEventListener) {
+    navigation.addEventListener('navigate', function (e) {
+      var url = (e.destination && e.destination.url) || '';
+      if (url.indexOf('about:') === 0) return;
+      try { e.preventDefault(); } catch (err) {}
+      trapNav();
+    });
+  }
+  window.addEventListener('beforeunload', trapNav);
+  document.addEventListener('click', function (e) {
+    var n = e.target;
+    while (n && n.nodeType === 1) {
+      if (n.tagName === 'A') { e.preventDefault(); trapNav(); return; }
+      n = n.parentNode;
+    }
+  }, true);
+  function blockedFn() { throw new Error('blocked'); }
+  function blockedFetch() { return Promise.reject(new Error('blocked')); }
+  function runGuest(code) {
+    var loc = { href: 'about:srcdoc', assign: function () {}, replace: function () {}, reload: function () {} };
+    var fake = {
+      wb: window.wb,
+      document: document,
+      location: loc,
+      addEventListener: function (t, f, o) { return window.addEventListener(t, f, o); },
+      removeEventListener: function (t, f, o) { return window.removeEventListener(t, f, o); },
+      setTimeout: function (f, n) { return window.setTimeout(f, n); },
+      clearTimeout: function (id) { return window.clearTimeout(id); },
+      setInterval: function (f, n) { return window.setInterval(f, n); },
+      clearInterval: function (id) { return window.clearInterval(id); },
+      JSON: JSON, Math: Math, Number: Number, String: String, Array: Array, Object: Object, Date: Date,
+      console: console,
+      open: function () { return null; },
+      fetch: blockedFetch
+    };
+    fake.window = fake;
+    fake.self = fake;
+    fake.globalThis = fake;
+    var boxed = new Function(
+      'wb', 'document', 'location', 'window', 'self', 'globalThis', 'parent', 'top', 'frames', 'open', 'fetch', 'Fn',
+      '"use strict"; var Function = Fn;\\n' + String(code || '')
+    );
+    boxed(window.wb, document, loc, fake, fake, fake, undefined, undefined, [], function () { return null; }, blockedFetch, blockedFn);
+  }
   window.addEventListener('error', function (e) { fail(e.message || 'script error'); });
   post({ type: 'ready' });
 })();
@@ -338,6 +384,7 @@ function createScriptIsland(c, ctx) {
   const frame = document.createElement('iframe');
   frame.className = 's-script-frame';
   frame.setAttribute('sandbox', 'allow-scripts');
+  frame.setAttribute('referrerpolicy', 'no-referrer');
   frame.setAttribute('srcdoc', SCRIPT_SHELL);
   frame.style.height = `${c.height || 320}px`;
   wrap.append(head, frame);
@@ -396,6 +443,9 @@ function createScriptIsland(c, ctx) {
       head.hidden = false;
       errLine.hidden = false;
       errLine.textContent = `脚本出错：${String(d.message || '').slice(0, 120)}`;
+    } else if (d.type === 'escape') {
+      fail('脚本试图离开沙箱，已停用');
+      try { frame.removeAttribute('srcdoc'); frame.src = 'about:blank'; } catch { /* ignore */ }
     }
   };
   ctx.registerIsland(handler);
@@ -404,7 +454,10 @@ function createScriptIsland(c, ctx) {
   let loads = 0;
   frame.addEventListener('load', () => {
     loads += 1;
-    if (loads > 1) fail('脚本试图离开沙箱，已停用');
+    if (loads > 1) {
+      fail('脚本试图离开沙箱，已停用');
+      try { frame.removeAttribute('srcdoc'); frame.src = 'about:blank'; } catch { /* ignore */ }
+    }
   });
 
   return { node: wrap, sync: sendState };

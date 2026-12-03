@@ -325,7 +325,8 @@ export function normalizeComponent(raw) {
     }
     case 'Script': {
       // 脚本岛：模型写的 JS 在沙箱 iframe 里跑，经窄桥读写。代码本身就是不可信输入，
-      // 这里的校验只管形状与体积——真正的边界在渲染层的 sandbox + connect-src 'none'。
+      // 这里的校验只管形状与体积——真正的边界在渲染层：sandbox 无 same-origin、
+      // CSP connect-src/form-action/navigate-to 'none'、执行时遮蔽 location/parent/eval。
       if (typeof raw.code !== 'string' || !raw.code.trim() || raw.code.length > LIMITS.scriptCode) return null;
       c.code = raw.code;
       if (raw.title !== undefined) {

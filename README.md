@@ -85,7 +85,7 @@ npm start
 - 动作和深度对话共用一把执行锁：对话在跑时动作排队，结束后自动执行；回退或切分支后，旧工作台自动归档、不能再执行。
 - 断线不重发：动作按 `eventId` 去重，页面只轮询对账；服务重启时没跑完的动作标成「待核实」，不会自动重跑。
 
-`WORKBENCH=0` 可整体关掉工作台，退回一次性交互表单。工作台状态存在 `data/surfaces/`（已被 git 忽略）。
+`WORKBENCH=0` 可整体关掉工作台，退回一次性交互表单。会话和工作台走 `lib/orm/`（Node 22 用 `data/workbot.db`，否则同构的 `data/workbot.db.json`）；旧的 `sessions.json` / `surfaces/*.json` 启动时迁一次。
 
 测试：`node --test tests/`（协议 + 服务端）。浏览器回归需要 Playwright：
 `PLAYWRIGHT_MODULE=/path/to/node_modules/playwright node --test tests/surface-browser.test.mjs`（手机视口 + 触屏）。
@@ -108,10 +108,11 @@ npm start
 server.js               HTTP 服务：REST + SSE 流式接口 + /api/files 上传代理 + 静态文件
 lib/
   config.js             API Key / 系统提示词 / 各功能开关（.env + data/config.json）
+  orm/                  表结构 + SQLite/文件引擎；会话树和工作台按行落盘
   deepseek.js           流式请求 + 官方工具事件解析（server_tool_event / annotations）
-  sessions.js           会话持久化（data/sessions.json，消息树 + 分支）+ 日期注入
+  sessions.js           会话（消息树 + 分支）+ 日期注入
   hermes.js             深度模式桥接（Hermes /v1/chat/completions，SSE）
-  surfaces.js           工作台状态（data/surfaces/，版本 / 字段修订 / 动作记录 / 归档）
+  surfaces.js           工作台状态（版本 / 字段修订 / 动作记录 / 归档）
 public/                 网页前端（index.html / style.css / app.js / temml.js）
   surface-contract.js   工作台协议：组件目录、补丁、三方合并、动作校验（前后端共用）
   surface-drafts.js     本地草稿（localStorage）与冲突标记

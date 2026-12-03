@@ -345,8 +345,9 @@ test('workbench: a full workbench instead of a patch fails the action without to
   assert.deepEqual(end.surface.data, RESUME.data);
 });
 
+
 test('workbench: scripts:false 的深发不带脚本岛协议，声明式协议保留', async (t) => {
-  const hermes = await startFakeHermes(t, () => OPEN);
+  const hermes = await startFakeHermes(t, (entry, i, res) => streamText(res, OPEN));
   const bot = await startChatbot(t, { hermesUrl: hermes.url });
   // 默认（不带 scripts 字段）：提示词里带脚本岛协议
   await sseEvents(await bot.chat({ message: '一', deep: true }));
@@ -357,242 +358,68 @@ test('workbench: scripts:false 的深发不带脚本岛协议，声明式协议�
   assert.match(hermes.requests[1].text, /"type":"TextArea"/);
 });
 
-test('workbench: a fence-only reply opens the workbench and frees the session lock', { timeout: 20_000 }, async (t) => {
-  // 回归：围栏独占的回复曾崩在占位符的 TDZ 上——工作台没建成，执行锁泄漏，
-  // 这个会话之后的深度消息全部 409
-  const fenceOnlyOpen = `\`\`\`surface\n${JSON.stringify(RESUME)}\n\`\`\`\n`;
-  const hermes = await startFakeHermes(t, (entry, i, res) => streamText(res, i === 0 ? fenceOnlyOpen : '继续说。'));
-  const bot = await startChatbot(t, { hermesUrl: hermes.url });
-
-  const events = await sseEvents(await bot.chat({ message: '帮我改简历', deep: true }));
-  const end = events.find((event) => event.type === 'end');
-  assert.ok(end.surfaceId, '围栏独占的回复也要能开出工作台');
-  assert.equal(end.content, '（已生成工作台）');
-  const sessionId = events.find((event) => event.type === 'session').sessionId;
-
-  // 锁必须已经放掉：同一个会话还能继续发深度消息
-  const followUp = await bot.chat({ sessionId, message: '继续', deep: true });
-  assert.equal(followUp.status, 200);
-  await sseEvents(followUp);
-
-  // 占位痕迹落进了消息树（刷新后还在）
-  const { session } = await bot.session(sessionId);
-  assert.equal(session.messages[1].content, '（已生成工作台）');
-});
-
-test('workbench: a patch smuggled into a plain chat turn is ignored', { timeout: 20_000 }, async (t) => {
-  const hermes = await startFakeHermes(t, (entry, i, res) => {
-    if (i === 0) return streamText(res, OPEN);
-    if (i === 1) return streamText(res, patch({ '/resume/p1': '对话里偷改' }));
-    return streamText(res, patch({ '/resume/p1': '第一段：按钮改的' }));
-  });
-  const bot = await startChatbot(t, { hermesUrl: hermes.url });
-  const { sessionId, surfaceId } = await openWorkbench(bot);
-
-  // 模型在普通对话里硬塞补丁：忽略、明说、工作台一个字节都不变
-  const chat = await sseEvents(await bot.chat({ sessionId, message: '顺便把第一段改短', deep: true }));
-  assert.equal(chat.find((event) => event.type === 'end').surfaceId, undefined);
-  assert.ok(chat.some((event) => event.type === 'notice' && /补丁已忽略/.test(event.text)));
-  assert.equal(chat.find((event) => event.type === 'end').content, '（补丁已忽略）');
-  const { surface } = await bot.surface(surfaceId);
-  assert.equal(surface.revision, 1);
-  assert.equal(surface.data.resume.p1, '第一段原文');
-  assert.equal(surface.actions.length, 0);
-
-  // 工作台只能被动作轮更新
-  const round = await sseEvents(await bot.action(surfaceId, actionBody()));
-  const end = round.find((event) => event.type === 'action_end');
-  assert.equal(end.state, 'done');
-  assert.equal(end.surface.revision, 2);
-  assert.equal(end.surface.data.resume.p1, '第一段：按钮改的');
-});
-
-test('workbench: stale versions are refused and a replayed eventId is not rerun', { timeout: 20_000 }, async (t) => {
-  const replies = [OPEN, patch({ '/resume/p1': '第一段：重写 1' }), patch({ '/resume/p1': '第一段：重写 2' })];
-  const hermes = await startFakeHermes(t, (entry, i, res) => streamText(res, replies[Math.min(i, replies.length - 1)]));
-  const bot = await startChatbot(t, { hermesUrl: hermes.url });
-  const { surfaceId } = await openWorkbench(bot);
-
-  const first = await sseEvents(await bot.action(surfaceId, actionBody()));
-  const done = first.find((event) => event.type === 'action_end');
-  assert.equal(done.state, 'done');
-  assert.equal(hermes.requests.length, 2);
-
-  // 同一个 eventId 重放：回放已受理的那一条，不再跑 hermes
-  const replay = await bot.action(surfaceId, actionBody());
-  assert.equal(replay.status, 200);
-  const replayBody = await replay.json();
-  assert.equal(replayBody.duplicate, true);
-  assert.equal(replayBody.action.id, done.actionId);
-  assert.equal(replayBody.action.state, 'done');
-  assert.equal(replayBody.surface.revision, 2);
-  assert.equal(hermes.requests.length, 2);
-
-  // 草稿基于旧版本（服务端在 r2 改过段落 1）：冲突，不执行
-  const staleDraft = await bot.action(surfaceId, actionBody({
-    eventId: 'evt-stale-draft',
-    baseRevision: 2,
-    context: { paragraph: '第一段：重写 1' },
-    drafts: [{ path: '/resume/p1', value: '我自己改的第一段', baseRev: 1 }],
-  }));
-  assert.equal(staleDraft.status, 409);
-  const staleBody = await staleDraft.json();
-  assert.deepEqual(staleBody.stale, ['/resume/p1']);
-  assert.equal(staleBody.snapshot.revision, 2);
-  assert.equal(hermes.requests.length, 2);
-
-  // 客户端还停在 r1：动作参数指向的字段已经被服务端改过，同样不执行
-  const staleBase = await bot.action(surfaceId, actionBody({ eventId: 'evt-stale-base', baseRevision: 1 }));
-  assert.equal(staleBase.status, 409);
-  assert.deepEqual((await staleBase.json()).stale, ['/resume/p1']);
-
-  // 参数对不上服务端解析结果（被篡改或过期）：不执行
-  const tampered = await bot.action(surfaceId, actionBody({
-    eventId: 'evt-tampered',
-    baseRevision: 2,
-    context: { paragraph: '别的段落' },
-  }));
-  assert.equal(tampered.status, 409);
-  assert.deepEqual((await tampered.json()).stale, ['/resume/p1']);
-
-  // 未声明的动作 / 参数：400
-  assert.equal((await bot.action(surfaceId, actionBody({ eventId: 'evt-unknown', action: 'drop_everything' }))).status, 400);
-  assert.equal((await bot.action(surfaceId, actionBody({ eventId: 'evt-extra', context: { paragraph: '第一段：重写 1', extra: 1 } }))).status, 400);
-  assert.equal(hermes.requests.length, 2);
-
-  // 确认冲突后（草稿 baseRev 跟到 r2）才能继续；参数要按「快照 + 草稿」填
-  const fresh = await sseEvents(await bot.action(surfaceId, actionBody({
-    eventId: 'evt-fresh',
-    baseRevision: 2,
-    context: { paragraph: '我自己改的第一段' },
-    drafts: [{ path: '/resume/p1', value: '我自己改的第一段', baseRev: 2 }],
-  })));
-  assert.equal(fresh.find((event) => event.type === 'action_end').state, 'done');
-  assert.equal(hermes.requests.length, 3);
-});
-
-test('workbench: rewind archives it and an archived workbench refuses actions', { timeout: 20_000 }, async (t) => {
-  const hermes = await startFakeHermes(t, (entry, i, res) => streamText(res, i === 0 ? OPEN : patch({ '/resume/p1': '不该发生' })));
-  const bot = await startChatbot(t, { hermesUrl: hermes.url });
-  const { sessionId, userNodeId, surfaceId } = await openWorkbench(bot);
-
-  const rewound = await bot.rewind(sessionId, userNodeId);
-  assert.equal(rewound.status, 200);
-  assert.deepEqual((await rewound.json()).archivedSurfaces, [surfaceId]);
-
-  const refused = await bot.action(surfaceId, actionBody());
-  assert.equal(refused.status, 409);
-  assert.equal((await refused.json()).snapshot.status, 'archived');
-  assert.equal(hermes.requests.length, 1);
-
-  const { surface, running } = await bot.surface(surfaceId);
-  assert.equal(surface.status, 'archived');
-  assert.equal(surface.archivedReason, 'anchor-rewound');
-  assert.equal(running, null);
-  // 归档的工作台不再出现在当前分支里
-  assert.deepEqual((await bot.session(sessionId)).surfaces, []);
-});
-
-test('workbench: an action queued behind a running turn runs when the lock frees', { timeout: 20_000 }, async (t) => {
-  const held = gate();
+test('workbench: finishing a chat turn does not drop the lock of a queued action', { timeout: 20_000 }, async (t) => {
+  // 回归：聊天路由 once 用 finally 无条件 deepRuns.delete，会把队列刚占上的动作锁删掉，
+  // 下一句深度消息变成 200 并和动作并发打 Hermes。
+  const chatHeld = gate();
+  const actionHeld = gate();
   const hermes = await startFakeHermes(t, async (entry, i, res) => {
     if (i === 0) return streamText(res, OPEN);
-    if (i === 1) await held.opened;
-    return streamText(res, i === 1 ? '岗位看完了。' : patch({ '/resume/p1': '第一段：排队后重写' }));
+    if (i === 1) { await chatHeld.opened; return streamText(res, '岗位看完了。'); }
+    if (i === 2) { await actionHeld.opened; return streamText(res, patch({ '/resume/p1': 'A 改的' })); }
+    return streamText(res, patch({ '/resume/p1': 'B 改的' }));
   });
   const bot = await startChatbot(t, { hermesUrl: hermes.url });
-  const { sessionId, surfaceId } = await openWorkbench(bot);
+  const opened = await sseEvents(await bot.chat({ message: '帮我改简历', deep: true }));
+  const sessionId = opened.find((e) => e.type === 'session').sessionId;
+  const surfaceId = opened.find((e) => e.type === 'end').surfaceId;
 
-  // 第二个聊天轮占住锁
   const chatTurn = bot.chat({ sessionId, message: '顺便看看岗位', deep: true });
-  await waitFor(() => hermes.requests.length === 2, { what: 'the chat turn to reach hermes' });
+  await waitFor(() => hermes.requests.length === 2, { what: 'chat turn at hermes' });
 
-  // 锁被聊天轮占着：动作先落库排队，立刻返回 202
-  const queued = await bot.action(surfaceId, actionBody());
-  assert.equal(queued.status, 202);
-  const queuedBody = await queued.json();
-  assert.equal(queuedBody.action.state, 'queued');
-  assert.equal(queuedBody.running, null);
-  assert.equal(hermes.requests.length, 2);
+  const a = await bot.action(surfaceId, actionBody({ eventId: 'evt-lock-aaa' }));
+  const b = await bot.action(surfaceId, actionBody({ eventId: 'evt-lock-bbb' }));
+  assert.equal(a.status, 202);
+  assert.equal(b.status, 202);
 
-  // 同一把锁：排队期间发聊天消息会被拒绝，回退也不行
-  assert.equal((await bot.chat({ sessionId, message: '插一句', deep: true })).status, 409);
-  assert.equal((await bot.rewind(sessionId, 'any-node')).status, 409);
-
-  held.release();
+  chatHeld.release();
   await sseEvents(await chatTurn);
+  await waitFor(() => hermes.requests.length === 3, { what: 'queued action A at hermes' });
 
-  // 放锁后自动接着跑，没人盯着也跑完
-  const finished = await waitFor(async () => {
+  const during = await bot.chat({ sessionId, message: '插一句', deep: true });
+  assert.equal(during.status, 409, '动作占锁期间深度消息必须 409');
+  during.text().catch(() => {});
+
+  const raced = await waitFor(() => hermes.requests.length >= 4, { what: 'should not start another hermes call', timeout: 800 }).then(() => true, () => false);
+  assert.equal(raced, false, '聊天轮 finally 不得把动作锁删掉导致并发');
+
+  actionHeld.release();
+  await waitFor(async () => {
     const { surface } = await bot.surface(surfaceId);
-    return surface.actions[0].state === 'done' ? surface : null;
-  }, { what: 'the queued action to finish' });
-  assert.equal(finished.revision, 2);
-  assert.equal(finished.data.resume.p1, '第一段：排队后重写');
-  assert.equal(hermes.requests.length, 3);
-  assert.equal(hermes.requests[2].session, hermes.requests[0].session);
-  assert.match(hermes.requests[2].text, /\[工作台动作\]/);
+    const aState = surface.actions.find((x) => x.eventId === 'evt-lock-aaa');
+    return aState?.state === 'done' ? surface : null;
+  }, { what: 'action A to finish' });
 });
 
-test('workbench: a crash during an action leaves it 待核实 and never reruns it', { timeout: 20_000 }, async (t) => {
-  const held = gate();
-  const hermes = await startFakeHermes(t, async (entry, i, res) => {
-    if (i === 1) await held.opened;
-    streamText(res, i === 0 ? OPEN : patch({ '/resume/p1': '第一段：崩溃后手动重试' }));
-  });
+test('workbench: export includes surfaces and import restores node fields', { timeout: 20_000 }, async (t) => {
+  const hermes = await startFakeHermes(t, (entry, i, res) => streamText(res, OPEN));
   const bot = await startChatbot(t, { hermesUrl: hermes.url });
-  const { surfaceId } = await openWorkbench(bot);
+  const opened = await openWorkbench(bot);
+  const dump = await bot.exportAll();
+  assert.ok(Array.isArray(dump.sessions) && dump.sessions.length >= 1);
+  assert.equal(dump.surfaces.length, 1);
+  assert.equal(dump.surfaces[0].id, opened.surfaceId);
+  const assistant = dump.sessions[0].nodes.find((n) => n.role === 'assistant');
+  assert.equal(assistant.deep, true);
+  assert.ok(dump.sessions[0].hermesId);
 
-  const running = await bot.action(surfaceId, actionBody());
-  assert.equal(running.status, 200);
-  await waitFor(() => hermes.requests.length === 2, { what: 'the action to reach hermes' });
-  await bot.stop('SIGKILL');
-  running.text().catch(() => {});
-
-  await bot.start();
-  const { surface } = await bot.surface(surfaceId);
-  assert.equal(surface.actions.length, 1);
-  assert.equal(surface.actions[0].state, 'unverified');
-  assert.match(surface.actions[0].error, /待核实/);
+  const bot2 = await startChatbot(t, { hermesUrl: hermes.url });
+  const imported = await bot2.importAll(dump);
+  assert.equal(imported.imported, 1);
+  assert.equal(imported.surfaces, 1);
+  const { session } = await bot2.session(dump.sessions[0].id);
+  assert.equal(session.messages.some((m) => m.deep), true);
+  const { surface } = await bot2.surface(opened.surfaceId);
+  assert.equal(surface.title, '简历编辑');
   assert.equal(surface.revision, 1);
-  await sleep(300);
-  assert.equal(hermes.requests.length, 2, '重启后不能自动重跑');
-
-  // 工作台本身还能用：用户确认后手动再来一次
-  const retry = await sseEvents(await bot.action(surfaceId, actionBody({ eventId: 'evt-after-crash' })));
-  assert.equal(retry.find((event) => event.type === 'action_end').state, 'done');
-  assert.equal(hermes.requests.length, 3);
-  const after = (await bot.surface(surfaceId)).surface;
-  assert.deepEqual(after.actions.map((a) => a.state), ['unverified', 'done']);
-  assert.equal(after.data.resume.p1, '第一段：崩溃后手动重试');
-});
-
-test('workbench: a full workbench instead of a patch fails the action without touching the surface', { timeout: 20_000 }, async (t) => {
-  const hermes = await startFakeHermes(t, (entry, i, res) => streamText(res, i === 0 ? OPEN : reply(RESUME)));
-  const bot = await startChatbot(t, { hermesUrl: hermes.url });
-  const { surfaceId } = await openWorkbench(bot);
-
-  const events = await sseEvents(await bot.action(surfaceId, actionBody()));
-  const end = events.find((event) => event.type === 'action_end');
-  assert.equal(end.state, 'failed');
-  assert.match(end.error, /只接受补丁/);
-  assert.equal(end.surface.revision, 1);
-  assert.deepEqual(end.surface.data, RESUME.data);
-});
-
-test('workbench: workbenchScripts 开关决定模型学不学得到脚本岛协议', async (t) => {
-  const hermes = await startFakeHermes(t, () => OPEN);
-  const bot = await startChatbot(t, { hermesUrl: hermes.url });
-  // 默认开：提示词里带脚本岛协议
-  await sseEvents(await bot.chat({ message: '一', deep: true }));
-  assert.match(hermes.requests[0].text, /wb\.onState/);
-  // 关掉：学不到脚本协议，但声明式协议还在
-  await fetch(`${bot.base}/api/config`, {
-    method: 'POST',
-    headers: bot.headers,
-    body: JSON.stringify({ workbenchScripts: false }),
-  });
-  await sseEvents(await bot.chat({ message: '二', deep: true }));
-  assert.doesNotMatch(hermes.requests[1].text, /wb\.onState/);
-  assert.match(hermes.requests[1].text, /"type":"TextArea"/);
 });

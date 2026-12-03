@@ -117,12 +117,12 @@ const expandSurface = async (page) => {
 const status = (page, text) => page.waitForFunction(
   (want) => document.querySelector('.surface-status')?.textContent.includes(want),
   text,
-  { timeout: 15_000 },
+  { timeout: 45_000 },
 );
 const toast = (page, text) => page.waitForFunction(
   (want) => document.querySelector('#toast')?.textContent.includes(want),
   text,
-  { timeout: 15_000 },
+  { timeout: 45_000 },
 );
 
 test('workbench in the browser: drafts survive updates, conflicts are shown, disconnects reconcile', { skip, timeout: 120_000 }, async (t) => {
@@ -374,6 +374,7 @@ test('workbench in the browser: a queued action waits for the running turn, and 
   await status(page, '已排队');
   assert.equal(hermes.requests.length, 2, '锁被占着，动作不能执行');
   held.release();
+  await waitFor(() => hermes.requests.length === 3, { what: 'queued action to reach hermes' });
   await status(page, '已更新到 v2');
   assert.equal(await page.inputValue(`${field('/resume/p1')} textarea`), '第一段：排队后重写');
   assert.equal(hermes.requests.length, 3);

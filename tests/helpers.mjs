@@ -129,6 +129,12 @@ export async function startChatbot(t, { hermesUrl, env = {}, home = null }) {
     }),
     surface: (surfaceId) => fetch(`${base}/api/surfaces/${surfaceId}`, { headers }).then((res) => res.json()),
     session: (sessionId) => fetch(`${base}/api/sessions/${sessionId}`, { headers }).then((res) => res.json()),
+    exportAll: () => fetch(`${base}/api/export`, { headers }).then((res) => res.json()),
+    importAll: (body) => fetch(`${base}/api/import`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+    }).then((res) => res.json()),
     rewind: (sessionId, nodeId) => fetch(`${base}/api/sessions/${sessionId}/rewind`, {
       method: 'POST',
       headers,

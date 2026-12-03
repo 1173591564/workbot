@@ -1,0 +1,566 @@
+/* 附件、发送、SSE、刷新会话。 */
+import { ARTIFACT_FENCE, formatArtifactResponse } from './artifact-contract.js';
+import { SURFACE_FENCE } from './surface-contract.js';
+import { state, els, LS, el, fmtNum, hooks, ui } from './store.js';
+import { api, authHeaders, showAuthGate, toast } from './http.js';
+import {
+  syncSessionSurfaces,
+  applySnapshot,
+  mountSurface,
+  stopAllSurfacePolls,
+} from './surfaces-client.js';
+import {
+  updateSendState,
+  autosize,
+  scrollToBottom,
+  anchorQuestion,
+  updateAnchorSpacer,
+  clearStreamAnchor,
+  applyAccurateCV,
+} from './layout.js';
+import {
+  loadSessions,
+  renderSessionList,
+  renderMessages,
+  addUserMessage,
+  addAssistantMessage,
+  addToolCard,
+  fillToolResult,
+  showArtifactForm,
+  showBrowserPreview,
+  cssEscape,
+} from './chat-ui.js';
+
+const PURPOSE_MAP = [
+  // 纯文本/表格/电子书：不计费，传 user_data
+  { re: /\.(txt|md|markdown|csv|json|js|ts|py|java|c|cpp|go|rs|html|css|xml|yml|yaml|log)$/i, purpose: 'user_data' },
+  { re: /\.(xlsx|xls|epub|mobi)$/i, purpose: 'user_data' },
+  // 需要解析的文档
+  { re: /\.(pdf|doc|docx|ppt|pptx)$/i, purpose: 'rich_layout_recognition' },
+  // 图片
+  { re: /\.(png|jpe?g|webp|gif|bmp|tiff?)$/i, purpose: 'text_recognition' },
+];
+
+export function purposeFor(name, type) {
+  for (const { re, purpose } of PURPOSE_MAP) if (re.test(name)) return purpose;
+  if (/^image\//.test(type || '')) return 'text_recognition';
+  return 'text_recognition';
+}
+
+export function fmtSize(n) {
+  if (!n && n !== 0) return '';
+  if (n < 1024) return `${n}B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(0)}KB`;
+  return `${(n / 1024 / 1024).toFixed(1)}MB`;
+}
+
+/** 上传一个文件：把原始字节发给后端，后端转发到官方 /files */
+export async function uploadFile(file) {
+  const purpose = purposeFor(file.name, file.type);
+  const res = await fetch('/api/files', {
+    method: 'POST',
+    headers: authHeaders({
+      'X-Filename': encodeURIComponent(file.name),
+      'X-Purpose': purpose,
+      'Content-Type': 'application/octet-stream',
+    }),
+    body: file,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  return data;
+}
+
+export function renderAttachments() {
+  if (!els.attachStrip) return;
+  els.attachStrip.innerHTML = '';
+  if (!state.attachments.length) {
+    els.attachStrip.hidden = true;
+    return;
+  }
+  els.attachStrip.hidden = false;
+  state.attachments.forEach((f, idx) => {
+    const chip = el('div', `chip${f.uploading ? ' uploading' : ''}${f.error ? ' is-error' : ''}`);
+    chip.append(el('span', 'c-name', f.name));
+    chip.append(el('span', 'c-size', f.error ? '失败' : f.uploading ? '解析中…' : fmtSize(f.size)));
+    const x = el('button', 'c-x');
+    x.type = 'button';
+    x.setAttribute('aria-label', '移除附件');
+    x.innerHTML = '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>';
+    x.addEventListener('click', () => {
+      state.attachments.splice(idx, 1);
+      renderAttachments();
+      updateSendState();
+    });
+    chip.append(x);
+    els.attachStrip.append(chip);
+  });
+}
+
+const MAX_UPLOAD = 100 * 1024 * 1024;
+
+export async function addFiles(fileList) {
+  for (const file of Array.from(fileList)) {
+    if (!file) continue;
+    if (file.size > MAX_UPLOAD) {
+      toast(`「${file.name}」超过 100MB，官方接口收不了`, true);
+      continue;
+    }
+    const item = { name: file.name, size: file.size, purpose: purposeFor(file.name, file.type), uploading: true };
+    state.attachments.push(item);
+    renderAttachments();
+    try {
+      const r = await uploadFile(file);
+      item.fileId = r.fileId;
+      item.purpose = r.purpose;
+      item.uploading = false;
+      // 图片额外存一份 data URL 用于 image_url 引用。
+      // 必须先压缩：手机照片动辄 3~8MB，base64 后能到 10MB，
+      // 而 /api/chat 的请求体上限是 2MB，不压就会「上传成功但一发送就 413」。
+      if (/^image\//.test(file.type || '')) {
+        let url = await shrinkImage(file);
+        if (!url) url = await fileToDataUrl(file);
+        if (url) {
+          // 仍然过大就放弃内联，只靠已上传的 fileId（服务端会按文档解析）
+          const bytes = Math.round((url.length * 3) / 4);
+          if (bytes > 1.2 * 1024 * 1024) {
+            item.imageTooBig = true;
+            item.image = undefined;
+          } else {
+            item.image = url;
+          }
+        }
+      }
+    } catch (err) {
+      item.uploading = false;
+      item.error = err.message;
+      toast(`「${file.name}」上传失败：${err.message}`, true);
+    }
+    renderAttachments();
+    updateSendState();
+  }
+}
+
+/** 图片等比压到 1600px 内并转 JPEG，避免 base64 撑爆请求体（服务端上限 2MB） */
+export function shrinkImage(file, maxSpan = 1600, quality = 0.86) {
+  return new Promise((resolve) => {
+    if (!/^image\/(jpeg|png|webp)$/.test(file.type || '')) return resolve(null);
+    if (typeof createImageBitmap !== 'function') return resolve(null);
+    const timer = setTimeout(() => resolve(null), 4000);
+    createImageBitmap(file)
+      .then((bmp) => {
+        const scale = Math.min(1, maxSpan / Math.max(bmp.width, bmp.height));
+        const w = Math.max(1, Math.round(bmp.width * scale));
+        const h = Math.max(1, Math.round(bmp.height * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        canvas.getContext('2d').drawImage(bmp, 0, 0, w, h);
+        bmp.close?.();
+        const url = canvas.toDataURL('image/jpeg', quality);
+        clearTimeout(timer);
+        resolve(url);
+      })
+      .catch(() => {
+        clearTimeout(timer);
+        resolve(null);
+      });
+  });
+}
+
+export function fileToDataUrl(file) {
+  return new Promise((resolve) => {
+    const r = new FileReader();
+    r.onload = () => resolve(r.result);
+    r.onerror = () => resolve(null);
+    r.readAsDataURL(file);
+  });
+}
+
+/* ============ 7. 发送 / 流式接收 ============ */
+
+let lastSendCtx = null;
+
+export function retrySend() {
+  if (!lastSendCtx || state.streaming) return;
+  const ctx = lastSendCtx;
+  if (ctx.regenNodeId) { send(ctx.regenNodeId); ui.autoRetryCount = 1; return; }
+  els.input.value = ctx.text;
+  autosize();
+  send();
+  ui.autoRetryCount = 1;
+}
+
+export async function send(regenNodeId = null, artifactResponse = null) {
+  if (state.streaming) {
+    stopStreaming();
+    return;
+  }
+  const text = artifactResponse ? formatArtifactResponse(artifactResponse.fields) : regenNodeId
+    ? (state.messages.find((m) => m.id === regenNodeId)?.content || '')
+    : els.input.value.trim();
+  const files = regenNodeId ? [] : state.attachments.filter((f) => f.fileId && !f.error);
+  if (state.attachments.some((f) => f.uploading)) {
+    toast('还有文件在上传，稍等一下', true);
+    return;
+  }
+  if (!text && !files.length) return;
+
+  const useDeep = state.deepLocked || state.deepMode;
+  const wantsBrowserPreview = !artifactResponse && useDeep && state.config?.browserPreview
+    && els.btnBrowserPreview.getAttribute('aria-pressed') === 'true';
+  // 深度会话是线性的：编辑/重生成入口在 UI 层已隐藏,这里再拦一道
+  if (useDeep && (state.editing || regenNodeId)) {
+    toast('深度任务线程不支持编辑/重新生成——直接追问补充即可', true);
+    return;
+  }
+  // 编辑旧提问：这条提问会被「新版本」取代显示，旧问答作为另一条分支留在树里
+  const editing = regenNodeId ? null : state.editing;
+  // 编辑第一句时 parentId 本来就是 null（挂在根上），
+  // 所以「有没有 parentId 字段」必须单独判断，不能看值真假。
+  const parentId = editing ? editing.parentId ?? null : null;
+  const keepCount = editing ? state.messages.findIndex((m) => m.id === editing.nodeId) : state.messages.length;
+  if (editing) {
+    state.editing = null;
+    els.hintText.textContent = '正在生成…';
+    // 只保留到被编辑提问之前的消息，后面的先不显示
+    state.messages = state.messages.slice(0, keepCount < 0 ? state.messages.length : keepCount);
+    renderMessages();
+  }
+
+  if (!artifactResponse) els.input.value = '';
+  els.btnBrowserPreview.setAttribute('aria-pressed', 'false');
+  state.attachments = [];
+  renderAttachments();
+  autosize();
+  updateSendState();
+
+  let userMsg = null;
+  let localUser = { id: null, role: 'user', content: text, files: files.length ? files : undefined };
+  lastSendCtx = artifactResponse ? null : { text, regenNodeId: regenNodeId || null };
+  ui.autoRetryCount = 0;
+  if (regenNodeId) {
+    // 复用原来那条提问，只把它后面的回答收起来（视图层）
+    const idx = state.messages.findIndex((m) => m.id === regenNodeId);
+    if (idx >= 0) {
+      localUser = state.messages[idx];
+      state.messages = state.messages.slice(0, idx + 1);
+      renderMessages();
+    }
+  } else {
+    userMsg = addUserMessage(text, null, files);
+    state.messages.push(localUser);
+  }
+
+  // 锚定目标：普通发送/编辑是刚追加的提问元素；重新生成是树上那条旧提问
+  const anchorEl = regenNodeId
+    ? els.messages.querySelector(`.msg.user[data-id="${cssEscape(regenNodeId)}"]`)
+    : userMsg;
+
+  const handle = addAssistantMessage('', '', [], state.model);
+  const toolsSeen = [];
+
+  let currentTool = null;
+  let citeList = null;
+  let wasAborted = false;
+  let roundBreak = false;   // 本轮流式块已经遇到过工具调用，下一段正文要另起段落
+  let content = '';
+  let reasoning = '';
+  let usage = null;
+
+  if (useDeep && !state.deepLocked) {
+    state.deepLocked = true;   // 服务端首轮即绑定 hermesId,乐观先锁;失败会被 openSession 纠正
+    hooks.syncDeepUI();
+  }
+  state.streaming = true;
+  updateSendState();
+  els.hintText.textContent = wantsBrowserPreview ? '等待任务结束并返回浏览器截图…'
+    : useDeep ? '深度任务执行中（可锁屏等待）…' : '正在生成…';
+  anchorQuestion(anchorEl);
+
+  const ctrl = new AbortController();
+  state.abortCtrl = ctrl;
+  // 这次请求属于哪条流、回答落库后是哪条节点，都记下来用于收尾校验。
+  // 不能用 sessionId 判断：新会话第一句时它还是 null，服务端随后才回填。
+  const ownerToken = ++state.streamToken;
+  let endAssistantId = null;
+  let browserPreviewImage; // undefined: no result; null: no screenshot was available
+  let artifactHtml;
+  let surfaceSnapshot = null;
+
+  try {
+    const res = await fetch('/api/chat', {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      signal: ctrl.signal,
+      body: JSON.stringify({
+        sessionId: state.sessionId,
+        ...(artifactResponse ? { artifactResponse } : { message: text }),
+        model: state.model,
+        useSearch: state.useSearch,
+        thinking: state.thinking,
+        ...(useDeep ? { deep: true, scripts: state.scriptsMode } : {}),
+        ...(wantsBrowserPreview ? { browserPreview: true } : {}),
+        ...(editing ? { parentId } : {}),
+        ...(regenNodeId ? { regenFrom: regenNodeId } : {}),
+        ...(files.length
+          ? { files: files.map((f) => ({ name: f.name, fileId: f.fileId, image: f.image || undefined })) }
+          : {}),
+      }),
+    });
+
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw new Error(data.error || `HTTP ${res.status}`);
+    }
+    if (!res.body) throw new Error('浏览器不支持流式读取');
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+
+      let sep;
+      while ((sep = buf.indexOf('\n\n')) >= 0) {
+        const rawEvent = buf.slice(0, sep);
+        buf = buf.slice(sep + 2);
+        for (const line of rawEvent.split('\n')) {
+          if (!line.startsWith('data:')) continue;
+          const payload = line.slice(5).trim();
+          if (!payload) continue;
+          let evt;
+          try {
+            evt = JSON.parse(payload);
+          } catch {
+            continue;
+          }
+          handleEvent(evt);
+        }
+      }
+      updateAnchorSpacer();
+    }
+
+    function handleEvent(evt) {
+      switch (evt.type) {
+        case 'session':
+          if (!state.sessionId) {
+            state.sessionId = evt.sessionId;
+            LS.set('sessionId', evt.sessionId);
+          }
+          break;
+        case 'user':
+          // 服务端已经把这句提问写进消息树，前端补上 id 当作分支锚点
+          if (evt.id) {
+            localUser.id = evt.id;
+            localUser.parentId = evt.parentId || null;
+            if (userMsg) userMsg.dataset.id = evt.id;
+          }
+          break;
+        case 'reasoning':
+          reasoning += evt.text;
+          handle.setReasoning(reasoning);
+          break;
+        case 'content':
+          // 工具调用之后模型会开启新一轮输出，补两个换行让 Markdown 分段
+          if (roundBreak && !/\n\s*\n$/.test(content)) {
+            content = content.replace(/\s+$/, '') + '\n\n';
+            roundBreak = false;
+          }
+          content += evt.text;
+          els.hintText.textContent = '正在生成…';
+          // 深度轮的围栏（表单/工作台）先不显示：流结束后由 end 事件带回去掉围栏的正文
+          const fence = useDeep ? ARTIFACT_FENCE.exec(content) || SURFACE_FENCE.exec(content) : null;
+          handle.setContent(fence ? content.slice(0, fence.index) : content);
+          break;
+        case 'tool_start': {
+          roundBreak = true;
+          const label = evt.label || '联网';
+          currentTool = handle.addTool({ tool: evt.tool, label });
+          toolsSeen.push({ tool: evt.tool, label, status: 'running' });
+          updateAnchorSpacer();
+          break;
+        }
+        case 'tool_result': {
+          if (currentTool) {
+            fillToolResult(currentTool, evt);
+            const last = toolsSeen[toolsSeen.length - 1];
+            if (last) {
+              last.status = evt.ok ? 'ok' : 'fail';
+              if (evt.items && evt.items.length) last.items = evt.items.slice(0, 6);
+              if (evt.page) last.page = evt.page;
+              if (evt.error) last.error = evt.error;
+              last.ms = evt.ms;
+            }
+            currentTool = null;
+          }
+          els.hintText.textContent = evt.ok ? '已获取资料，正在整理…' : '资料获取失败，继续回答…';
+          break;
+        }
+        case 'annotations':
+          if (evt.list?.length) {
+            handle.setAnnotations(evt.list);
+            citeList = evt.list;
+          }
+          break;
+        case 'step_done':
+          break;
+        case 'notice':
+          toast(evt.text);
+          break;
+        case 'browser_preview':
+          browserPreviewImage = evt.image;
+          break;
+        case 'error':
+          handle.fail(evt.message);
+          els.hintText.textContent = '生成中断';
+          break;
+        case 'done':
+          usage = evt.usage;
+          break;
+        case 'title':
+          els.chatTitle.textContent = evt.title;
+          loadSessions();
+          break;
+        case 'end':
+          if (evt.assistantId) endAssistantId = evt.assistantId;
+          if (typeof evt.content === 'string') content = evt.content;
+          if (evt.artifactHtml) artifactHtml = evt.artifactHtml;
+          if (evt.surface) surfaceSnapshot = evt.surface;
+          handle.setContent(content);
+          break;
+        default:
+          break;
+      }
+    }
+  } catch (err) {
+    if (err.name === 'AbortError') {
+      wasAborted = true;
+      if (useDeep) {
+        // 深度任务的停止=观众离席: 服务端继续执行,转轮询追踪
+        handle.notice('已停止观看——任务继续在服务器执行，完成后自动更新');
+        if (state.sessionId) hooks.trackDeepRun(state.sessionId);
+      } else {
+        handle.notice('已停止生成');
+      }
+    } else {
+      // 网络类错误且一个字都没收到：自动重试一次（移动网络/隧道抖动是常态）
+      const retryable = err.name === 'TypeError' || /network|failed to fetch|load failed/i.test(err.message || '');
+      if (retryable && !artifactResponse && !wantsBrowserPreview && !content.trim() && ui.autoRetryCount < 1) {
+        ui.autoRetryCount += 1;
+        handle.notice('网络中断，正在自动重试…');
+        // 必须走定时器：finally 先收尾旧流，再启动重试——直接 await 调用会被 finally 踩掉新流状态
+        setTimeout(() => retrySend(), 1500);
+      }
+      if (artifactResponse && !localUser.id) toast(`表单回复未确认送达：${err.message}`, true);
+      handle.fail(err.message);
+    }
+  } finally {
+    state.streaming = false;
+    state.abortCtrl = null;
+    handle.finish();
+    updateSendState();
+    applyAccurateCV();
+
+    // 只有「这条流已经不是当前流」时才丢弃（切了会话/开了新会话会 +1 token）
+    const staleSession = ownerToken !== state.streamToken;
+
+    if (!staleSession && content.trim()) {
+      const id = endAssistantId || null;
+      state.messages.push({
+        id,
+        parentId: localUser.id || null,
+        role: 'assistant',
+        content,
+        reasoning: reasoning || undefined,
+        tools: toolsSeen.length ? toolsSeen : undefined,
+        model: state.model,
+        annotations: citeList || undefined,
+        artifactHtml,
+      });
+      if (id) handle.node.dataset.id = id;
+      if (artifactHtml && id) showArtifactForm(handle.node, id, artifactHtml);
+      if (surfaceSnapshot && id) {
+        // 这一轮开出了工作台：挂到刚流完的这条回答下面
+        applySnapshot(surfaceSnapshot);
+        const snapshot = state.surfaces.get(surfaceSnapshot.surfaceId);
+        if (snapshot) mountSurface(handle.node, snapshot);
+      }
+    }
+    if (usage) {
+      const bits = [`输入 ${fmtNum(usage.prompt_tokens)}`, `输出 ${fmtNum(usage.completion_tokens)}`];
+      if (usage.reasoning_tokens) bits.push(`思考 ${fmtNum(usage.reasoning_tokens)}`);
+      els.usageText.textContent = `${bits.join(' · ')} tokens`;
+    }
+    els.hintText.textContent = '内容由 AI 生成，请注意核实';
+
+    // 本地同步一条，避免刷新后丢失标题
+    if (state.sessionId && content.trim()) {
+      state.sessions = state.sessions.map((s) =>
+        s.id === state.sessionId
+          ? { ...s, updatedAt: Date.now(), title: s.title === '新对话' ? text.slice(0, 24) : s.title }
+          : s
+      );
+      if (!state.sessions.some((s) => s.id === state.sessionId)) {
+        state.sessions.unshift({
+          id: state.sessionId,
+          title: text.slice(0, 24),
+          model: state.model,
+          updatedAt: Date.now(),
+        });
+      }
+      renderSessionList();
+      els.chatTitle.textContent = state.sessions.find((s) => s.id === state.sessionId)?.title || '';
+    }
+    // 分支角标只有服务端知道完整信息：拉一次真实状态重画（长会话会有点开销，
+    // 但只在回答结束后发生，且不打断阅读位置）。
+    // ① 中止时服务端还在收尾（写节点、setLeaf），要等一会儿再拉，
+    //    否则会拉到「有提问、没 leafId」的中间态，把界面刷成空对话；
+    // ② 拉回来的消息数比本地少也不重画，宁可留着本地的完整内容。
+    if (!staleSession && content.trim() && state.sessionId) {
+      if (wantsBrowserPreview && browserPreviewImage !== undefined && endAssistantId) {
+        // Keep one preview in this tab, not in chat history.
+        state.browserPreview = { assistantId: endAssistantId, image: browserPreviewImage };
+        showBrowserPreview(handle.node, browserPreviewImage);
+      }
+      if (wasAborted) await new Promise((r) => setTimeout(r, 700));
+      const y = els.scroll.scrollTop;
+      const before = state.messages.length;
+      await refreshSession({ minCount: before });
+      updateAnchorSpacer();
+      els.scroll.scrollTop = y;
+    } else if (!staleSession && artifactResponse && !localUser.id) {
+      await refreshSession();
+    }
+    if (!matchMedia('(pointer: coarse)').matches) els.input.focus();
+  }
+}
+
+/** 重新拉当前会话，保持滚动位置 */
+export async function refreshSession({ minCount = 0 } = {}) {
+  const sessionId = state.sessionId;
+  const owner = state.streamToken;
+  if (!sessionId) return;
+  try {
+    const { session, surfaces } = await api(`/api/sessions/${sessionId}`);
+    if (state.sessionId !== sessionId || state.streamToken !== owner) return;
+    const msgs = session.messages || [];
+    // 服务端还没写完时拉到的可能比本地少，这种情况直接放弃这次重画
+    if (msgs.length < minCount) return;
+    state.messages = msgs;
+    state.branches = session.branches || {};
+    syncSessionSurfaces(surfaces);
+    renderMessages();
+  } catch {
+    /* 静默：拉不到就维持现状 */
+  }
+}
+
+export function stopStreaming() {
+  state.abortCtrl?.abort();
+}
+
+/* ============ 8. 设置 ============ */
