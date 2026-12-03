@@ -1736,8 +1736,8 @@ html[data-theme="dark"] .surface { box-shadow: 0 1px 0 rgba(255, 255, 255, .03);
 }
 /* 宽屏是真并排：聊天列让出面板宽度，输入框一直是活的控制通道——
    背板只会挡点击，这种模式下不画。窄屏（手机）面板全屏，输入框天然让位给工作面。 */
+body.has-panel-open.panel-fits .main { margin-right: clamp(420px, 55vw, 860px); }
 @media (min-width: 701px) {
-  body.has-panel-open .main { margin-right: clamp(420px, 55vw, 860px); }
   .surface-backdrop { display: none; }
 }
 @media (max-width: 700px) {

@@ -74,14 +74,16 @@ function renderStrip() {
   const surface = sessionSurface();
   const tabs = [];
   if (surface) tabs.push({ id: 'workbench', label: surface.title || '工作台' });
+  // 引用页永远在场:它是「会话内容的视角」而非活对象——藏起来用户永远发现不了它,
+  // 空态本身就是教学。工作台不同:没有工作台对象就是没有,空标签是纯噪音
   const n = refsCount();
-  if (n) tabs.push({ id: 'references', label: '参考引用', badge: n });
+  tabs.push({ id: 'references', label: '参考引用', badge: n || 0 });
   for (const t of tabs) {
     const btn = el('button', `panel-tab${state.panel.tab === t.id ? ' is-active' : ''}`);
     btn.type = 'button';
     btn.dataset.tab = t.id;
     btn.append(el('span', 'panel-tab-label', t.label));
-    if (t.badge) btn.append(el('span', 'panel-tab-badge', String(t.badge)));
+    if (t.badge > 0) btn.append(el('span', 'panel-tab-badge', String(t.badge)));
     tabBar.append(btn);
   }
   const collapse = el('button', 'panel-collapse');
@@ -96,7 +98,7 @@ function renderRefs() {
   const groups = extractSessionRefs(state.messages);
   refsBox.innerHTML = '';
   if (!groups.length) {
-    refsBox.append(el('p', 'panel-refs-empty', '这个会话还没有可对照的参考来源'));
+    refsBox.append(el('p', 'panel-refs-empty', '这个会话还没有引用来源。联网搜索或深度任务给出的回答里,来源会自动归集到这里,读长文时可以对照着看。'));
     return;
   }
   const focus = state.panel.focus;
@@ -137,9 +139,26 @@ function renderRefs() {
 
 /* ---------- 可见性协调 ---------- */
 
+function syncLayoutFit() {
+  if (!state.panel.open) {
+    document.body.classList.remove('panel-fits');
+    return;
+  }
+  const sidebar = document.querySelector('.sidebar');
+  const app = document.querySelector('.app');
+  const sidebarW = !sidebar || app?.classList.contains('collapsed') ? 0 : sidebar.getBoundingClientRect().width;
+  const panelW = Math.min(Math.max(420, window.innerWidth * 0.55), 860);
+  // 手机(narrow)面板全屏,没有并排一说;桌面看剩余聊天列够不够读
+  // 260 是真底线:再窄聊天列就换行换到没法读(837px 窗口+侧栏只剩 165px 的竖排灾难
+  // 是实测);1280 桌面+侧栏剩 324px 虽然窄但能用——控制通道是产品本体,门槛就低不就高
+  const fits = window.innerWidth > 700 && (window.innerWidth - sidebarW - panelW) >= 260;
+  document.body.classList.toggle('panel-fits', fits);
+}
+
 function syncVisibility() {
   const { open, tab } = state.panel;
   document.body.classList.toggle('has-panel-open', open);
+  syncLayoutFit();
   if (!open) {
     strip.hidden = true;
     refsBox.hidden = true;
@@ -198,16 +217,18 @@ export function refreshPanel() {
   if (!strip) return;
   if (!state.panel.open) return;
   const hasWorkbench = !!sessionSurface();
-  const hasRefs = refsCount() > 0;
-  if (!hasWorkbench && !hasRefs) { closePanel(); return; }
-  if (state.panel.tab === 'workbench' && !hasWorkbench && hasRefs) state.panel.tab = 'references';
-  if (state.panel.tab === 'references' && !hasRefs && hasWorkbench) state.panel.tab = 'workbench';
+  // 空白会话(没消息没工作台)面板开着也是占地方——收掉;其余情况内容跟着会话走
+  if (!hasWorkbench && !state.messages.length) { closePanel(); return; }
+  if (state.panel.tab === 'workbench' && !hasWorkbench) state.panel.tab = 'references';
   syncVisibility();
 }
 
 /** 装监听：工作台展开/收回驱动面板开合。restored=重画后的自动恢复,不抢当前标签 */
 export function initPanel() {
   ensureDom();
+  window.addEventListener('resize', syncLayoutFit);
+  // 侧栏收放改变可用宽度——它的 transition 结束后剩余宽度才稳定,直接按 class 变化重算
+  new MutationObserver(syncLayoutFit).observe(document.querySelector('.app'), { attributes: true, attributeFilter: ['class'] });
   hooks.surfaceExpanded = (surfaceId, { restored } = {}) => {
     if (surfaceId) {
       const wasOpen = state.panel.open;
