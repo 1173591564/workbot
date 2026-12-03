@@ -93,6 +93,10 @@ export function persistNode(db, sessionId, node) {
   db.insert('nodes', nodeRow(sessionId, node));
 }
 
+export function upsertNode(db, sessionId, node) {
+  db.upsert('nodes', nodeRow(sessionId, node));
+}
+
 export function dropNodes(db, ids) {
   for (const id of ids) db.delete('nodes', { id });
 }

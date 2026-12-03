@@ -3,7 +3,7 @@
  * HTTP 路由仍在 server.js。
  */
 import type { ChatSession, ChatNode, ServerEvent, Surface } from './types.js';
-import { addNode, setLeaf, getSession, updateSession, flush, findNode } from './sessions.js';
+import { addNode, setLeaf, getSession, updateSession, updateNodeContent, flush, findNode } from './sessions.js';
 import { chatDeep } from './hermes.js';
 import { SurfaceStore } from './surfaces.js';
 import { paths } from './config.js';
@@ -416,10 +416,7 @@ export async function runDeepTurn({ session, userNode, prompt, browserPreview = 
       const ignoredPatch = !surface && isPlainObject(parsed) && isPlainObject(parsed.patch);
       visible = surfaceHandled ? (surface ? '（已更新工作台）' : '（已生成工作台）')
         : surface ? '（工作台更新失败）' : ignoredPatch ? '（补丁已忽略）' : '（工作台未生成）';
-      if (assistantNode) {
-        assistantNode.content = visible;
-        flush();
-      }
+      if (assistantNode) updateNodeContent(sessionId, assistantNode.id, visible);
       out.visible = visible;
     }
 

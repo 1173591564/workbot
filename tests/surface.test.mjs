@@ -145,6 +145,26 @@ test('workbench: a fence-only reply opens the workbench and frees the session lo
   assert.equal(session.messages[1].content, '（已生成工作台）');
 });
 
+test('workbench: fence-only 回合的占位痕迹在服务重启后还在', { timeout: 20_000 }, async (t) => {
+  // 回归：回填发生在 addNode 落库之后，曾靠空操作的 flush()「持久化」——
+  // 内存里是对的，重启后这条消息在库里永远空白
+  const fenceOnlyOpen = `\`\`\`surface
+${JSON.stringify(RESUME)}
+\`\`\`
+`;
+  const hermes = await startFakeHermes(t, (entry, i, res) => streamText(res, fenceOnlyOpen));
+  const bot = await startChatbot(t, { hermesUrl: hermes.url });
+
+  const events = await sseEvents(await bot.chat({ message: '帮我改简历', deep: true }));
+  assert.equal(events.find((event) => event.type === 'end').content, '（已生成工作台）');
+  const sessionId = events.find((event) => event.type === 'session').sessionId;
+
+  await bot.stop('SIGKILL');
+  await bot.start();
+  const { session } = await bot.session(sessionId);
+  assert.equal(session.messages[1].content, '（已生成工作台）', '回填痕迹必须写穿透，不能只在内存里');
+});
+
 test('workbench: a patch smuggled into a plain chat turn is ignored', { timeout: 20_000 }, async (t) => {
   const hermes = await startFakeHermes(t, (entry, i, res) => {
     if (i === 0) return streamText(res, OPEN);

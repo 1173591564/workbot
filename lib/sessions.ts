@@ -16,7 +16,7 @@ import type { ChatNode, ChatSession, SessionTree } from './types.js';
 
 import crypto from 'node:crypto';
 import { getDb, putSession, loadSessionsFromDb } from './orm/index.js';
-import { persistSessionHead, persistNode, dropNodes, dropSessionRows } from './orm/rows.js';
+import { persistSessionHead, persistNode, upsertNode, dropNodes, dropSessionRows } from './orm/rows.js';
 
 const MAX_SESSIONS = 200;
 
@@ -217,6 +217,16 @@ export function updateSession(id: string, patch: Partial<ChatSession> & { forceH
   s.updatedAt = Date.now();
   write((db) => persistSessionHead(db, s));
   return s;
+}
+
+/** 已落库节点的内容改写。写穿透架构下变异必须自带落盘——直接改字段不会进库 */
+export function updateNodeContent(sessionId: string, nodeId: string, content: string) {
+  const s = getSession(sessionId);
+  const n = findNode(s, nodeId);
+  if (!n) return null;
+  n.content = content;
+  write((db) => upsertNode(db, sessionId, n));
+  return n;
 }
 
 export function deleteSession(id) {
