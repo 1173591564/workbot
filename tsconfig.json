@@ -3,14 +3,31 @@
     "target": "esnext",
     "module": "nodenext",
     "moduleResolution": "nodenext",
-    "lib": ["esnext", "dom", "dom.iterable"],
-    "types": ["node"],
+    "lib": [
+      "esnext",
+      "dom",
+      "dom.iterable"
+    ],
+    "types": [
+      "node"
+    ],
     "allowJs": true,
     "checkJs": true,
     "noEmit": true,
     "strict": false,
     "skipLibCheck": true
   },
-  "include": ["server.js", "lib/**/*.js", "public/**/*.js"],
-  "exclude": ["public/temml.js", "node_modules", "data", "android-app", "shots"]
+  "include": [
+    "server.js",
+    "lib/**/*.js",
+    "public/**/*.js",
+    "public/**/*.d.ts"
+  ],
+  "exclude": [
+    "public/temml.js",
+    "node_modules",
+    "data",
+    "android-app",
+    "shots"
+  ]
 }

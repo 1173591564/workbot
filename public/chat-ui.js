@@ -730,7 +730,7 @@ export function applyAnnotations(container, anns, raw, onOpenSource) {
     const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT, null);
     let n;
     while ((n = walker.nextNode())) {
-      if (n.parentNode.closest?.('.code-head, button, .cite, .cite-sources, .caret-blink')) continue;
+      if ((/** @type {Element} */ (n.parentNode)).closest?.('.code-head, button, .cite, .cite-sources, .caret-blink')) continue;
       const cps = Array.from(n.nodeValue);
       // 注意：offset 必须按「码点」记，取字符也要用同一个码点数组取，
       // 不能拿它当 UTF-16 下标——一个 emoji 占两个 UTF-16 单元，
@@ -779,7 +779,7 @@ export function applyAnnotations(container, anns, raw, onOpenSource) {
       }
       if (di < 0) continue;
       const at = domChars[di];
-      if (at.node.parentNode.closest?.('pre, code, sup')) continue;
+      if ((/** @type {Element} */ (at.node.parentNode)).closest?.('pre, code, sup')) continue;
 
       const num = seen.get(c.url);
       const sup = el('sup', 'cite');

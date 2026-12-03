@@ -59,3 +59,11 @@
 - 全量: `PLAYWRIGHT_MODULE=<playwright路径> node --test tests/*.test.mjs`——浏览器测试靠 PLAYWRIGHT_MODULE 解析 playwright,本项目无 package.json/node_modules,本地可用 deepseek-harness 的 pnpm 存储: `C:/Users/11735/Desktop/Projects/deepseek-harness/node_modules/.pnpm/playwright@1.61.1/node_modules/playwright`
 - **坑: 不带 PLAYWRIGHT_MODULE 跑,浏览器测试静默 skip——pass 数字照样绿**。判门禁先看 skipped=0,上次"29 pass"实际是 7 个浏览器测试全跳过的假绿灯
 - 文件引擎兜底路径: `ORM_ENGINE=file` 环境变量会穿透到子进程 server,整套 surface 测试可在兜底引擎下重跑
+
+## 类型检查(2026-12 上线,零构建 JSDoc 路线)
+
+- `npm run typecheck`(tsc --noEmit checkJs)——**门禁要求零错误**,新代码不许引入新错
+- 共享契约在 lib/types.js(SSE 事件联合/领域形状);外链脚本全局在 public/globals.d.ts
+- 发射端 send 闭包已标注 ServerEvent,改动 SSE 载荷形状会前后端同时报错——这是设计目的不是噪音
+- 运行时零依赖不变: typescript/@types/node 纯 devDep,node 直接跑 JS,部署管线不含构建步骤
+- 严格度现状 strict=false;TS6 默认偏严格,别手贱开 strict 再关掉——棘轮方向是逐目录收紧

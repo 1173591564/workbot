@@ -273,7 +273,7 @@ function bindEvents() {
   let cvResizeTimer = 0;
   window.addEventListener('resize', () => {
     clearTimeout(cvResizeTimer);
-    cvResizeTimer = setTimeout(() => { if (state.messages.length) applyAccurateCV(); }, 220);
+    cvResizeTimer = window.setTimeout(() => { if (state.messages.length) applyAccurateCV(); }, 220);
   });
   if (window.visualViewport) {
     window.visualViewport.addEventListener('resize', () => {
@@ -297,7 +297,7 @@ function bindEvents() {
       return;
     }
     if (t.clientX <= 40 || t.clientX > window.innerWidth * 0.7) return;
-    for (let p = e.target; p && p !== document.body; p = p.parentElement) {
+    for (let p = /** @type {HTMLElement|null} */ (e.target); p && p !== document.body; p = p.parentElement) {
       if (p.scrollWidth > p.clientWidth + 8 && p.scrollLeft > 4) return;
     }
     edgeSwipe = { x: t.clientX, id: t.identifier };
@@ -479,7 +479,7 @@ init();
 (function initAuthGate() {
   const gate = document.getElementById('authGate');
   if (!gate) return;
-  const input = document.getElementById('authTokenInput');
+  const input = /** @type {HTMLInputElement} */ (document.getElementById('authTokenInput'));
   const btn = document.getElementById('authTokenBtn');
   const submit = () => {
     const t = (input.value || '').trim();

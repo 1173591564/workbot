@@ -71,7 +71,9 @@ function createInput(c, ctx) {
   let read;
   let write;
   let focused;
+  /** @type {(v: boolean) => void} */
   let disable = () => {};
+  /** @type {(data: object) => void} */
   let renderOptions = () => {};
   let paintChoice = () => {};
 
@@ -569,7 +571,7 @@ const busyIn = (snapshot) => snapshot.actions.some((a) => a.state === 'queued' |
  * @param {(path, choice) => void} o.onResolve
  * @param {(button) => void} o.onAction
  * @param {() => boolean} [o.isBusy]  动作是否正在流式执行（快照之外的状态）
- * @returns {{ node, update, setDrafts, setProgress, setFlash, destroy }}
+ * @returns {{ node, update, setDrafts, setExpanded, isExpanded, setProgress, setFlash, destroy }}
  */
 export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onAction, isBusy }) {
   const surfaceId = snapshot.surfaceId;

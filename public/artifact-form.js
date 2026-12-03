@@ -53,8 +53,9 @@ function bridge(parentOrigin) {
   const form = document.getElementById('artifact-fields');
   const post = (type, data) => parent.postMessage({ type, ...data }, parentOrigin);
   document.getElementById('artifact-review').addEventListener('click', (event) => {
-    if (!event.isTrusted || !HTMLFormElement.prototype.reportValidity.call(form)) return;
-    post('artifact-review', { fields: [...new FormData(form)] });
+    const f = /** @type {HTMLFormElement} */ (form);
+    if (!event.isTrusted || !HTMLFormElement.prototype.reportValidity.call(f)) return;
+    post('artifact-review', { fields: [...new FormData(f)] });
   });
   new ResizeObserver(([entry]) => post('artifact-height', { height: Math.ceil(entry.contentRect.height) }))
     .observe(document.body);
@@ -79,7 +80,7 @@ export function createArtifactFrame(html, onReview) {
   const dark = document.documentElement.dataset.theme === 'dark';
   const frame = document.createElement('iframe');
   frame.title = 'Hermes 交互表单';
-  frame.height = 320;
+  frame.height = '320';
   frame.setAttribute('sandbox', 'allow-scripts');
   frame.srcdoc = `<!doctype html><meta charset="utf-8">
     <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">

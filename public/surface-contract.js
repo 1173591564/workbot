@@ -61,6 +61,7 @@ const SENSITIVE_RE = /密码|口令|验证码|动态码|校验码|令牌|密钥|
 
 const isPlainObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const clone = (v) => (v === undefined ? v : JSON.parse(JSON.stringify(v)));
+/** @type {(v: unknown, max?: number) => boolean} */
 const literalText = (v, max = LIMITS.propText) => typeof v === 'string' && v.length <= max;
 /** 只有一个 path 键的对象：{"path": "/a"} */
 export const isPathRef = (v) => isPlainObject(v) && Object.keys(v).length === 1 && parsePath(v.path) !== null;

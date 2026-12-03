@@ -26,7 +26,7 @@ export const fmtNum = (n) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n
  *   retrySend: () => void,
  *   stopStreaming: () => void,
  *   trackDeepRun: (sessionId: string) => void,
- *   untrackDeepRun: (sessionId: string) => void,
+ *   untrackDeepRun: () => void,
  *   syncDeepUI: () => void,
  *   surfaceExpanded: null | ((surfaceId: string, opts?: {restored?: boolean}) => void),
  * }}

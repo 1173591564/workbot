@@ -67,7 +67,8 @@ process.on('SIGTERM', () => shutdown('SIGTERM'));
 server.listen(PORT, HOST, () => {
   const cfg = getConfig();
   console.log(`\n  🐋 DeepSeek 聊天机器人已启动`);
-  console.log(`  ➜  http://localhost:${server.address().port}`);
+  const addr = server.address();
+  console.log(`  ➜  http://localhost:${addr && typeof addr === 'object' ? addr.port : '?'}`);
   console.log(`  ➜  API Key: ${cfg.apiKey ? '已配置' : '未配置（打开页面后点右上角「设置」填写）'}`);
   console.log(`  ➜  联网搜索: ${cfg.webSearch ? '开启' : '关闭'}\n`);
 });

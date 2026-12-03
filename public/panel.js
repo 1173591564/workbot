@@ -45,7 +45,8 @@ function ensureDom() {
     if (e.target.closest('.panel-collapse')) closePanel();
   });
   document.addEventListener('click', (e) => {
-    if (!plusMenu.hidden && !e.target.closest('.panel-plus-menu') && !e.target.closest('.panel-plus')) {
+    const t = /** @type {HTMLElement} */ (e.target);
+    if (!plusMenu.hidden && !t.closest('.panel-plus-menu') && !t.closest('.panel-plus')) {
       plusMenu.hidden = true;
     }
   });

@@ -26,6 +26,7 @@ export async function api(path, opts = {}) {
   }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
+    /** @type {Error & {status?: number}} */
     const err = new Error(data.error || `HTTP ${res.status}`);
     err.status = res.status;   // 调用方要按状态码分流（404 = 东西没了）
     throw err;
@@ -33,12 +34,14 @@ export async function api(path, opts = {}) {
   return data;
 }
 
+let toastTimer = 0;
+
 export function toast(msg, isErr = false) {
   els.toast.textContent = msg;
   els.toast.className = `toast show${isErr ? ' err' : ''}`;
   els.toast.hidden = false;
-  clearTimeout(toast._t);
-  toast._t = setTimeout(() => {
+  clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => {
     els.toast.classList.remove('show');
     setTimeout(() => (els.toast.hidden = true), 260);
   }, 2600);
