@@ -224,8 +224,11 @@ export function openSse(res) {
   });
   res.write(': connected\n\n');
   const heartbeat = setInterval(() => {
-    if (!res.writableEnded) res.write(': ping\n\n');
+    if (res.writableEnded || res.destroyed) return;
+    try { res.write(': ping\n\n'); } catch { /* 客户端已断开 */ }
   }, 15000);
+  // 客户端断开=观众离席：任务继续执行,但心跳没理由再写几分钟死 socket
+  res.on('close', () => clearInterval(heartbeat));
   const send = (payload: ServerEvent) => {
     if (res.writableEnded) return;
     try {
@@ -258,7 +261,7 @@ export async function runDeepTurn({ session, userNode, prompt, browserPreview = 
   if (surface) run.surfaceId = surface.id;
   try {
 
-  // 回退后的第一轮要把逐字稿播种进新线程——必须在清掉 deepSeedPending 之前判断
+  // 回退后的第一轮要把压缩摘要播种进新线程——必须在清掉 deepSeedPending 之前判断
   const firstDeep = !session.hermesId;
   const seeded = buildDeepPrompt(session, userNode, prompt, firstDeep || !!session.deepSeedPending);
   const hermesIdForRun = session.hermesId || `cb-${sessionId}`;

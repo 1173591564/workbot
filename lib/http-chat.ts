@@ -94,6 +94,9 @@ export async function handleChat(req, res, { pathname, method }) {
     }
     if (deep && !hermesConfigured()) throw new UserError('深度模式未配置（服务端缺 HERMES_API_KEY）', 500);
     if (deep && body.regenFrom) throw new UserError('深度模式暂不支持重新生成——直接追问补充即可', 400);
+    // 深度会话线性不只是"不支持重生成"：hermes 线程只有线性追加语义,
+    // 本地 parentId 开叉会让 transcript 与 agent 记忆永久分叉（播种/锚点全错位）
+    if (deep && 'parentId' in body) throw new UserError('深度任务是线性线程——不能开分支,要修正请用回退', 400);
     if (deep && sessionId && deepRuns.has(sessionId)) throw new UserError('这个会话的深度任务还在执行中，等它跑完再发', 409);
     if (deep && Array.isArray(body.files) && body.files.length) throw new UserError('深度模式暂时不支持附件', 400);
 
@@ -179,15 +182,17 @@ export async function handleChat(req, res, { pathname, method }) {
       }
     };
 
-    // 心跳，防止中间层掐断
+    // 心跳，防止中间层掐断。写已销毁 socket 会抛 ERR_STREAM_DESTROYED,必须防护
     const heartbeat = setInterval(() => {
-      if (!res.writableEnded) res.write(': ping\n\n');
+      if (res.writableEnded || res.destroyed) return;
+      try { res.write(': ping\n\n'); } catch { /* 客户端已断开 */ }
     }, 15000);
 
-    // 注意：req 的 'close' 在响应正常结束后也会触发，
-    // 所以要同时看 res.writableEnded，避免把「正常收尾」误判成「用户中断」。
+    // 客户端断开的正确观测点是 res 的 'close' 不是 req 的——
+    // req.close 在 POST 体读完时就触发（Node 16+ 语义）,用它会把
+    // 心跳立刻清掉,真正的中途断开反而永远观测不到,上游继续跑继续计费
     const abort = new AbortController();
-    req.on('close', () => {
+    res.on('close', () => {
       clearInterval(heartbeat);
       // 深度模式刻意不 abort: 锁屏/断网后 hermes 继续跑,结果落库等用户回来
       if (!res.writableEnded && !deep) abort.abort();

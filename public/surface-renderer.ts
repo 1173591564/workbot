@@ -438,6 +438,15 @@ function createScriptIsland(c, ctx) {
       // hasOwnProperty 而非 in——'constructor' 借原型链就能冒充已声明动作
       if (typeof d.name !== 'string' || !c.actions || !Object.prototype.hasOwnProperty.call(c.actions, d.name)) return;
       if (ctx.getSnapshot().status !== 'active') return;
+      // payload 必须是可序列化的 JSON 值——cyclic/BigInt 会在父页面 stringify 炸掉,
+      // 还会被统一 catch 误报成「连接中断,动作可能已提交」（实际请求从未发出）
+      if (d.payload !== undefined) {
+        try {
+          if (!validValue(d.payload) || JSON.stringify(d.payload ?? null).length > LIMITS.text) return;
+        } catch {
+          return;   // cyclic 结构——直接丢弃
+        }
+      }
       ctx.onAction({ action: d.name, id: c.id, script: true, payload: d.payload });
     } else if (d.type === 'resize') {
       if (Number.isFinite(d.height)) frame.style.height = `${Math.min(900, Math.max(120, Math.round(d.height)))}px`;
@@ -733,6 +742,10 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
     if (path) {
       const value = nextDrafts[path] ? nextDrafts[path].value : getPath(current.data, path);
       if (value !== undefined) setPath(data, path, value);
+    } else {
+      // 无 path 的调用（冲突解决）会增删草稿条目——单路径补丁表达不了,
+      // 必须全量重算合并视图,否则 Text/Table/脚本岛继续读到已丢弃的草稿值
+      data = withDrafts(current, nextDrafts);
     }
     syncAll();
   }

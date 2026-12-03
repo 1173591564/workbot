@@ -50,8 +50,20 @@ export async function handleSessions(req, res, { pathname, method }) {
     const body = await readJsonBody(req, 30_000_000);  // 迁移是全量历史，默认 2MB 不够
     const r = inTx(() => {
       const out: { imported: number; skipped: number; surfaces?: unknown } = importSessions(body.sessions);
+      // 孤儿工作台预过滤：宿主会话既不在库也不在本次导入里——
+      // 外键约束下它根本插不进去,在事务内炸掉只会留下内存/库分叉
+      const validIds = new Set(listSessions().map((s) => s.id));
+      const surfaceList = Array.isArray(body.surfaces) ? body.surfaces : [];
+      const reachable = [];
+      let orphaned = 0;
+      for (const sf of surfaceList) {
+        if (sf && typeof sf.sessionId === 'string' && validIds.has(sf.sessionId)) reachable.push(sf);
+        else orphaned += 1;
+      }
+      if (orphaned) console.warn(`[import] 丢弃 ${orphaned} 个孤儿工作台（宿主会话不存在）`);
       // 工作台按 id 补回（已存在的跳过）；排队中的动作标成待核实
-      out.surfaces = surfaces.importAll(body.surfaces);
+      out.surfaces = surfaces.importAll(reachable);
+      if (orphaned) (out as { orphanedSurfaces?: number }).orphanedSurfaces = orphaned;
       return out;
     });
     // 导入文件里若有孤儿工作台（会话没一起导入），当场归档，别等下次重启
@@ -169,7 +181,7 @@ export async function handleSessions(req, res, { pathname, method }) {
     }
 
     // 深度会话回退: 截断到 targetUserNode 之前(含该条),hermes 线程换代,
-    // 下次深发时以逐字稿播种新线程——hermes API 无原生截断,这是验证过的最佳逼近
+    // 下次深发时以压缩摘要播种新线程（近 8 条×400 字）——hermes API 无原生截断,这是验证过的最佳逼近
     if (method === 'POST' && pathname.endsWith('/rewind')) {
       const body = await readJsonBody(req);
       if (!s.hermesId) throw new UserError('只有深度会话支持回退', 400);
@@ -192,6 +204,9 @@ export async function handleSessions(req, res, { pathname, method }) {
     }
 
     if (method === 'DELETE') {
+      // 与 rewind 同口径：任务执行中拒绝删除——否则 agent 继续消耗资源执行,
+      // 且重导入同 id 会话后任务收尾会把回答写进不是原来那棵树的会话
+      if (deepRuns.has(id)) throw new UserError('这个会话的深度任务还在执行中，等它跑完再删', 409);
       inTx(() => {
         deleteSession(id);
         surfaces.removeSession(id);

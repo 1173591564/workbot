@@ -52,7 +52,12 @@ function ensureDom() {
   });
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape') return;
-    if (!plusMenu.hidden) { plusMenu.hidden = true; return; }
+    if (!plusMenu.hidden) {
+      plusMenu.hidden = true;
+      // 菜单这层的 Esc 已被消费——不得再穿透到工作台/面板的同级监听
+      e.stopImmediatePropagation();
+      return;
+    }
     if (!state.panel.open) return;
     // 工作台展开时 Esc 由工作台自己收（它的收起会带动面板关）；引用页兜底
     if (state.panel.tab === 'references' && !expandedSurfaceView()) closePanel();

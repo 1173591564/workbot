@@ -102,16 +102,25 @@ export function validateSessionTree(nodes, leafId) {
   for (const n of nodes) {
     if (n.parentId && !ids.has(n.parentId)) return `节点 ${n.id} 的 parentId 指向不存在的节点`;
   }
-  // 环检测：沿 parent 链回走,Set 判重——环链会让 pathOf 复制放大、
-  // buildDeepPrompt 永久循环
+  // 节点数上限：导入面向全量历史,但单会话几千轮已是病态;
+  // 更重要的是无上限时校验本身与后续遍历都是放大面
+  if (nodes.length > 20000) return `节点数超过上限（${nodes.length} > 20000）`;
+  // 环检测 O(n)：三色标记（1=当前链路 2=已完成）——朴素逐节点回走是 O(n²),
+  // 几万节点的合法迁移输入会把事件循环同步卡死
+  const state = new Map();
   for (const n of nodes) {
-    const seen = new Set();
+    if ((state.get(n.id) || 0) === 2) continue;
     let cur: typeof n | null | undefined = n;
+    const trail = [];
     while (cur) {
-      if (seen.has(cur.id)) return `parent 链成环（经过 ${cur.id}）`;
-      seen.add(cur.id);
+      const st = state.get(cur.id) || 0;
+      if (st === 1) return `parent 链成环（经过 ${cur.id}）`;
+      if (st === 2) break;
+      state.set(cur.id, 1);
+      trail.push(cur);
       cur = cur.parentId ? byId.get(cur.parentId) : null;
     }
+    for (const t of trail) state.set(t.id, 2);
   }
   if (!leafId || !ids.has(leafId)) return 'leafId 缺失或指向不存在的节点';
   return null;
@@ -122,10 +131,15 @@ export function validateSessionTree(nodes, leafId) {
 export function importSessions(incoming) {
   const list = Array.isArray(incoming) ? incoming : [];
   const have = new Set(store.sessions.map((s) => s.id));
+  // 节点主键全局唯一（nodes 表 PK 是 id 不是 (sessionId,id)）——
+  // 跨会话撞 id 会让 putSession 的 INSERT 中途炸掉,必须先验后放
+  const usedNodeIds = new Set();
+  for (const s of store.sessions) for (const n of s.nodes) usedNodeIds.add(n.id);
   const now = Date.now();
   let imported = 0;
   let skipped = 0;
   let rejected = 0;
+  const staged = [];
   for (const raw of list) {
     if (!raw || typeof raw.id !== 'string' || have.has(raw.id)) { skipped += 1; continue; }
     // 会话 id 受路由 [\w-]+ 约束——此外的字符导进来也是永远不可寻址的死数据
@@ -155,7 +169,13 @@ export function importSessions(incoming) {
       console.warn(`[import] 拒绝坏树会话 ${raw.id}：${treeErr}`);
       continue;
     }
-    store.sessions.push({
+    if (nodes.some((n) => usedNodeIds.has(n.id))) {
+      rejected += 1;
+      console.warn(`[import] 拒绝节点 id 跨会话碰撞 ${raw.id}`);
+      continue;
+    }
+    for (const n of nodes) usedNodeIds.add(n.id);
+    staged.push({
       id: raw.id,
       title: String(raw.title || '旧对话').slice(0, 80),
       model: typeof raw.model === 'string' ? raw.model : 'deepseek-flash',
@@ -170,6 +190,8 @@ export function importSessions(incoming) {
     have.add(raw.id);
     imported += 1;
   }
+  // 第二阶段才动内存与库——验证期任何拒绝都不留半提交状态
+  for (const s of staged) store.sessions.push(s);
   if (imported) {
     store.sessions.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
     write((db) => {

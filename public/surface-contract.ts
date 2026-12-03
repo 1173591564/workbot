@@ -377,8 +377,8 @@ export function refPaths(c) {
 }
 
 /** 可编辑路径 —— 输入组件的 bind ∪ 脚本岛声明的 edits，也就是「字段」 */
-export function inputPaths(components) {
-  const out = new Set();
+export function inputPaths(components: Array<{ type: string; bind?: string; edits?: string[] }>): Set<string> {
+  const out = new Set<string>();
   for (const c of components) {
     if (INPUT_TYPES.has(c.type)) out.add(c.bind);
     if (c.type === 'Script') for (const p of c.edits) out.add(p);

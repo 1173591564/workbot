@@ -22,7 +22,7 @@
 
 import fs from 'node:fs';
 import crypto from 'node:crypto';
-import { applyPatch, normalizeComponent, normalizePatch, normalizeSurface, previewValue, validateGraph } from '../public/surface-contract.js';
+import { applyPatch, inputPaths, normalizeComponent, normalizePatch, normalizeSurface, previewValue, validateGraph } from '../public/surface-contract.js';
 import { getDb, putSurface, loadSurfacesFromDb } from './orm/index.js';
 
 const REVISIONS_KEPT = 50;
@@ -176,7 +176,16 @@ export class SurfaceStore {
       return { surface: s, changedPaths: [], warnings: checked.warnings };
     }
     s.revision += 1;
-    for (const p of changed) s.fieldRev[p] = s.revision;
+    // fieldRev 的语义是「该路径最后修改版本」——补丁写 /resume 时,/resume/p1 的值
+    // 同样变了；写 /resume/p1/deep 时,/resume 整体也变了。只记字面 key 会让
+    // 父路径补丁逃过子输入路径的冲突检测（用户草稿静默盖掉服务端新值）
+    const editPaths = inputPaths(applied.components);
+    for (const p of changed) {
+      s.fieldRev[p] = s.revision;
+      for (const e of editPaths) {
+        if (e !== p && (e.startsWith(p + '/') || p.startsWith(e + '/'))) s.fieldRev[e] = s.revision;
+      }
+    }
     s.components = applied.components;
     s.data = applied.data;
     s.history.push({ revision: s.revision, at: nowIso(), origin: 'patch' });

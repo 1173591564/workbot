@@ -43,7 +43,7 @@
 - hermes API **无原生消息截断**: fork=全量复制+终结原会话,无 undo/rewind/truncate 端点(实证)。路由表在 `gateway/platforms/api_server.py` 78-100 行
 - 因此回退=**换线播种**: 本地截断(`truncatePathFrom` in lib/sessions.js) + hermesId 换代(`cb-<sid>` → `cb-<sid>-rN`) + `deepSeedPending` 标记,下次深发时 buildDeepPrompt 自动携带截断后逐字稿播种新线程
 - 端点: `POST /api/sessions/:id/rewind {nodeId}`;前端深度会话用户消息上有「回退」按钮,确认后原文回填输入框
-- 会话深度消息短,逐字稿是高保真播种(非压缩摘要);tool 细节不重放(对前向行为是噪音)
+- 播种是压缩摘要(近 8 条 x 400 字)不是逐字稿——长上下文的细节约束会丢,这是 token 预算的取舍;tool 细节不重放(对前向行为是噪音)
 - updateSession 白名单: `forceHermes` 才允许 hermesId 重绑
 
 ## 模拟器调试备忘录(2026-11-30 实证)
