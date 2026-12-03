@@ -83,10 +83,10 @@ test('panel tabs: workbench and references switch without rebuilding the surface
   await page.waitForSelector('.surface.is-expanded');
   await page.waitForSelector('#panelStrip:not([hidden])');
   const tabs = await page.$$eval('.panel-tab', (els) => els.map((e) => ({ tab: e.dataset.tab, active: e.classList.contains('is-active') })));
-  assert.deepEqual(tabs, [
-    { tab: 'workbench', active: true },
-    { tab: 'references', active: false },
-  ]);
+  assert.equal(tabs.length, 2);
+  assert.match(tabs[0].tab, /^wb:sf-/, '工作台标签是实例不是页型单例');
+  assert.equal(tabs[0].active, true);
+  assert.deepEqual(tabs[1], { tab: 'references', active: false });
 
   // 在工作台里留草稿,验证跨切换存活
   await page.fill('.s-field[data-path="/note"] textarea', '我的草稿笔记');
@@ -110,7 +110,7 @@ test('panel tabs: workbench and references switch without rebuilding the surface
   assert.match(cards[1].href, /blog\.example\.com\/deep-dive/);
 
   // 切回工作台:同一个 DOM 元素(零重建),草稿原样在
-  await page.click('.panel-tab[data-tab="workbench"]');
+  await page.click('.panel-tab[data-tab^="wb:"]');
   await page.waitForSelector('.surface.is-expanded');
   const sameEl = await page.evaluate((before) => document.querySelector('.surface') === before, surfaceElBefore);
   assert.equal(sameEl, true, '切换标签不许重建工作台 DOM(脚本岛存活性)');
@@ -175,5 +175,60 @@ test('citation superscript opens the panel with the matching card highlighted', 
 
   // 抽屉已死:DOM 里不该再出现
   assert.equal(await page.evaluate(() => !!document.getElementById('sourcesDrawer')), false);
+  assert.deepEqual(errors, []);
+});
+
+/* 多轮对话多个工作台:每个都是独立标签实例,+ 菜单做全域导航 */
+test('multiple workbenches in one session each get their own tab', { skip, timeout: 60_000 }, async (t) => {
+  const SECOND = {
+    title: '周报生成器',
+    components: [
+      { id: 'root', type: 'Column', children: ['h', 't1'] },
+      { id: 'h', type: 'Heading', text: '周报' },
+      { id: 't1', type: 'TextArea', label: '内容', bind: '/content' },
+    ],
+    data: { content: '周报内容' },
+  };
+  const replyB = `第二个好了。\n\n\`\`\`surface\n${JSON.stringify(SECOND)}\n\`\`\`\n`;
+  const hermes = await startFakeHermes(t, async (entry, i, res) => streamText(res, i === 0 ? DEEP_REPLY : replyB));
+  const bot = await startChatbot(t, { hermesUrl: hermes.url });
+  const { page, errors } = await openPage(t, bot);
+
+  // 两轮深度,两个工作台
+  await page.click('#btnDeep');
+  await page.fill('#input', '整理这些资料');
+  await page.click('#btnSend');
+  await page.waitForSelector('.surface', { timeout: 30_000 });
+  await page.waitForSelector('.sources-trigger', { timeout: 30_000 });
+  await page.fill('#input', '再做个周报');
+  await page.click('#btnSend');
+  await page.waitForFunction(() => document.querySelectorAll('.surface').length === 2, null, { timeout: 30_000 });
+
+  // 打开第一个工作台的入口卡 → 标签实例出现
+  await page.click('.surface .surface-expand');
+  await page.waitForSelector('#panelStrip:not([hidden])');
+  let tabs = await page.$$eval('.panel-tab', (els) => els.map((e) => ({ tab: e.dataset.tab, label: e.textContent.trim() })));
+  const wbTabs = tabs.filter((x) => x.tab.startsWith('wb:'));
+  assert.equal(wbTabs.length, 1, '只开过的工作台才有标签——条不是全量陈列');
+  assert.match(wbTabs[0].label, /资料对比/);
+
+  // + 菜单要列出两个工作台 + 引用页,选第二个
+  await page.click('.panel-plus');
+  await page.waitForSelector('.panel-plus-menu:not([hidden])');
+  const items = await page.$$eval('.panel-plus-item', (els) => els.map((e) => e.textContent.trim()));
+  assert.equal(items.length, 3, `两个工作台 + 引用页: ${items.join('|')}`);
+  assert.ok(items.some((x) => x.includes('周报生成器')), '第二个工作台在菜单里');
+  await page.$$eval('.panel-plus-item', (els) => els.find((e) => e.textContent.includes('周报生成器')).click());
+  await page.waitForFunction(() => {
+    const expanded = [...document.querySelectorAll('.surface.is-expanded')];
+    return expanded.length === 1 && expanded[0].querySelector('.surface-title')?.textContent === '周报生成器';
+  }, null, { timeout: 5000 });
+
+  // 此时两个工作台标签都在,激活的是周报;资料对比被收回内联
+  tabs = await page.$$eval('.panel-tab', (els) => els.map((e) => ({ tab: e.dataset.tab, active: e.classList.contains('is-active'), label: e.textContent.trim() })));
+  assert.equal(tabs.filter((x) => x.tab.startsWith('wb:')).length, 2, '两个实例标签并存');
+  const active = tabs.find((x) => x.active);
+  assert.match(active.label, /周报生成器/);
+  assert.equal(await page.evaluate(() => document.querySelectorAll('.surface.is-expanded').length), 1, '同刻只有一个展开');
   assert.deepEqual(errors, []);
 });

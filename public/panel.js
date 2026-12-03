@@ -1,11 +1,13 @@
-/* 侧栏面板外壳：标签条 + 参考引用页。
+/* 侧栏面板外壳：标签条 + 参考引用页 + 多工作台标签。
  *
- * 架构纪律（两个真实页型压出来的抽象，不多不少）：
- *   - 面板是会话级工作区，不是某个工作台的附属品——引用页可以独立于工作台打开；
- *   - 工作台页型不搬 DOM（脚本岛 iframe 搬移即重载）：展开的表面继续用纯 CSS 定位
- *     占住面板内容区，切到引用页只是给它加 display:none（不卸载 iframe）；
- *   - 标签条活在面板外壳里、独立于两个内容元素——不然工作台隐藏时条也跟着没了；
- *   - Esc/收起 = 关整个面板，不是关当前标签。
+ * 标签模型（用户拍板的浏览器语义）：
+ *   - 标签是「内容对象的实例」不是页型单例——多轮对话生成多个工作台,每个都可以
+ *     有自己的标签;只认最新一个等于把早期工作台关进死胡同;
+ *   - 工作台标签随「打开」出现:点内联入口卡是开,点 + 菜单选也是开——条上不是
+ *     会话全部对象的陈列,是用户真正在用的那几个;
+ *   - 同一时刻只有一个工作台占住面板内容区(展开是纯 CSS 定位,收放都不毁 DOM);
+ *   - 引用页永远在场:它是会话内容的视角,空态本身就是教学;
+ *   - Esc/收起 = 关整个面板,不是关当前标签。
  *
  * 与 surface-renderer 的契约：展开状态的所有权仍在视图里（重建恢复逻辑依赖它），
  * 面板通过 hooks.surfaceExpanded 听变化；restore（重画后自动恢复）不抢标签。 */
@@ -15,9 +17,14 @@ import { extractSessionRefs } from './references.js';
 let strip = null;
 let refsBox = null;
 let tabBar = null;
+let plusMenu = null;
 
-/* state.panel: { open: bool, tab: 'workbench'|'references'|null, focus: {nodeId,num}|null } */
-if (!state.panel) state.panel = { open: false, tab: null, focus: null };
+/* state.panel: { open, tab: 'references'|'wb:<surfaceId>'|null, focus, openWbs: Set } */
+if (!state.panel) state.panel = { open: false, tab: null, focus: null, openWbs: new Set() };
+state.panel.openWbs ||= new Set();
+
+/* 程序化切换标签时会先收后扩工作台——hook 不能把这一收当成「用户关面板」 */
+let switching = false;
 
 function ensureDom() {
   if (strip) return;
@@ -28,30 +35,35 @@ function ensureDom() {
   refsBox = el('div', 'panel-refs');
   refsBox.id = 'panelRefs';
   refsBox.hidden = true;
-  document.body.append(strip, refsBox);
+  plusMenu = el('div', 'panel-plus-menu');
+  plusMenu.hidden = true;
+  document.body.append(strip, refsBox, plusMenu);
   strip.addEventListener('click', (e) => {
+    if (e.target.closest('.panel-plus')) { togglePlusMenu(); return; }
     const tabBtn = e.target.closest('[data-tab]');
     if (tabBtn) { activateTab(tabBtn.dataset.tab); return; }
     if (e.target.closest('.panel-collapse')) closePanel();
   });
+  document.addEventListener('click', (e) => {
+    if (!plusMenu.hidden && !e.target.closest('.panel-plus-menu') && !e.target.closest('.panel-plus')) {
+      plusMenu.hidden = true;
+    }
+  });
   document.addEventListener('keydown', (e) => {
-    // 工作台展开时 Esc 由工作台自己收（它的收起会带动面板关）；
-    // 引用页在工作台未展开时独立开着，这里兜底
-    if (e.key !== 'Escape' || !state.panel.open) return;
+    if (e.key !== 'Escape') return;
+    if (!plusMenu.hidden) { plusMenu.hidden = true; return; }
+    if (!state.panel.open) return;
+    // 工作台展开时 Esc 由工作台自己收（它的收起会带动面板关）；引用页兜底
     if (state.panel.tab === 'references' && !expandedSurfaceView()) closePanel();
   });
 }
 
 /* ---------- 会话内容盘点 ---------- */
 
-/** 当前会话最近一个 active 工作台（工作台标签指向它） */
-function sessionSurface() {
-  let best = null;
-  for (const s of state.surfaces.values()) {
-    if (s.status !== 'active') continue;
-    if (!best || String(s.createdAt || '') >= String(best.createdAt || '')) best = s;
-  }
-  return best;
+/** 会话的全部工作台,按创建顺序——标签与 + 菜单共用这份清单 */
+function sessionSurfaces() {
+  return [...state.surfaces.values()]
+    .sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
 }
 
 function expandedSurfaceView() {
@@ -71,11 +83,13 @@ function renderStrip() {
   if (!state.panel.open) { strip.hidden = true; return; }
   strip.hidden = false;
   tabBar.innerHTML = '';
-  const surface = sessionSurface();
+  const surfaces = sessionSurfaces();
   const tabs = [];
-  if (surface) tabs.push({ id: 'workbench', label: surface.title || '工作台' });
-  // 引用页永远在场:它是「会话内容的视角」而非活对象——藏起来用户永远发现不了它,
-  // 空态本身就是教学。工作台不同:没有工作台对象就是没有,空标签是纯噪音
+  for (const s of surfaces) {
+    if (!state.panel.openWbs.has(s.surfaceId)) continue;
+    tabs.push({ id: `wb:${s.surfaceId}`, label: s.title || '工作台', archived: s.status !== 'active' });
+  }
+  // 引用页永远在场（见文件头纪律）
   const n = refsCount();
   tabs.push({ id: 'references', label: '参考引用', badge: n || 0 });
   for (const t of tabs) {
@@ -83,14 +97,55 @@ function renderStrip() {
     btn.type = 'button';
     btn.dataset.tab = t.id;
     btn.append(el('span', 'panel-tab-label', t.label));
-    if (t.badge > 0) btn.append(el('span', 'panel-tab-badge', String(t.badge)));
+    if (t.archived) btn.append(el('span', 'panel-tab-badge', '归档'));
+    else if (t.badge > 0) btn.append(el('span', 'panel-tab-badge', String(t.badge)));
     tabBar.append(btn);
   }
+  const plus = el('button', 'panel-plus');
+  plus.type = 'button';
+  plus.title = '打开本会话的页面';
+  plus.innerHTML = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>';
+  tabBar.append(plus);
   const collapse = el('button', 'panel-collapse');
   collapse.type = 'button';
   collapse.title = '收回聊天流（Esc）';
   collapse.innerHTML = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m14 6-6 6 6 6"/><path d="M20 4v16"/></svg>';
   tabBar.append(collapse);
+}
+
+/** + 菜单：会话全部可开页面的清单——长会话里不用翻聊天记录找旧工作台 */
+function togglePlusMenu() {
+  if (!plusMenu.hidden) { plusMenu.hidden = true; return; }
+  plusMenu.innerHTML = '';
+  const surfaces = sessionSurfaces();
+  const n = refsCount();
+  const items = [
+    ...surfaces.map((s) => ({
+      tab: `wb:${s.surfaceId}`,
+      label: s.title || '工作台',
+      hint: s.status !== 'active' ? '归档' : `v${s.revision}`,
+    })),
+    { tab: 'references', label: '参考引用', hint: n ? `${n} 条` : '空' },
+  ];
+  for (const item of items) {
+    const row = el('button', 'panel-plus-item');
+    row.type = 'button';
+    row.append(el('span', 'panel-plus-label', item.label));
+    row.append(el('span', 'panel-plus-hint', item.hint));
+    row.addEventListener('click', () => {
+      plusMenu.hidden = true;
+      if (!state.panel.open) openPanel(item.tab);
+      else activateTab(item.tab);
+    });
+    plusMenu.append(row);
+  }
+  // 贴齐 + 按钮右缘——条宽随窗口变,CSS 算不出这个位置
+  const btn = tabBar.querySelector('.panel-plus');
+  if (btn) {
+    const r = btn.getBoundingClientRect();
+    plusMenu.style.right = `${Math.max(8, window.innerWidth - r.right)}px`;
+  }
+  plusMenu.hidden = false;
 }
 
 /** 引用页内容：按回答分节，节头取它回答的那个问题（定位感），卡片带编号与正文角标同号 */
@@ -148,7 +203,6 @@ function syncLayoutFit() {
   const app = document.querySelector('.app');
   const sidebarW = !sidebar || app?.classList.contains('collapsed') ? 0 : sidebar.getBoundingClientRect().width;
   const panelW = Math.min(Math.max(420, window.innerWidth * 0.55), 860);
-  // 手机(narrow)面板全屏,没有并排一说;桌面看剩余聊天列够不够读
   // 260 是真底线:再窄聊天列就换行换到没法读(837px 窗口+侧栏只剩 165px 的竖排灾难
   // 是实测);1280 桌面+侧栏剩 324px 虽然窄但能用——控制通道是产品本体,门槛就低不就高
   const fits = window.innerWidth > 700 && (window.innerWidth - sidebarW - panelW) >= 260;
@@ -162,10 +216,10 @@ function syncVisibility() {
   if (!open) {
     strip.hidden = true;
     refsBox.hidden = true;
+    if (plusMenu) plusMenu.hidden = true;
     for (const [, view] of state.surfaceViews) view.node.classList.remove('is-backgrounded');
     return;
   }
-  const expanded = expandedSurfaceView();
   const refsActive = tab === 'references';
   refsBox.hidden = !refsActive;
   if (refsActive) renderRefs();
@@ -178,12 +232,32 @@ function syncVisibility() {
 
 /* ---------- 状态机 ---------- */
 
+/** 让指定工作台占住面板内容区:同刻只能一个展开,其余收回(收放都不毁 DOM) */
+function expandWorkbench(surfaceId) {
+  const target = state.surfaceViews.get(surfaceId);
+  if (!target) return false;
+  switching = true;
+  try {
+    for (const [id, view] of state.surfaceViews) {
+      if (id !== surfaceId && view.isExpanded?.()) view.setExpanded(false);
+    }
+    if (!target.isExpanded?.()) target.setExpanded(true);
+  } finally {
+    switching = false;
+  }
+  return true;
+}
+
 export function openPanel(tab = 'references', focus = null) {
   ensureDom();
   state.panel.open = true;
   state.panel.tab = tab;
   state.panel.focus = focus;
-  if (tab === 'workbench') ensureWorkbenchExpanded();
+  if (tab.startsWith('wb:')) {
+    const surfaceId = tab.slice(3);
+    state.panel.openWbs.add(surfaceId);
+    expandWorkbench(surfaceId);
+  }
   syncVisibility();
 }
 
@@ -191,8 +265,12 @@ export function closePanel() {
   if (!state.panel.open) return;
   state.panel.open = false;
   state.panel.tab = null;
-  const expanded = expandedSurfaceView();
-  expanded?.view.setExpanded(false);
+  switching = true;
+  try {
+    expandedSurfaceView()?.view.setExpanded(false);
+  } finally {
+    switching = false;
+  }
   syncVisibility();
 }
 
@@ -200,26 +278,28 @@ export function activateTab(tab, focus = null) {
   if (!state.panel.open) { openPanel(tab, focus); return; }
   state.panel.tab = tab;
   if (focus) state.panel.focus = focus;
-  if (tab === 'workbench') ensureWorkbenchExpanded();
+  if (tab.startsWith('wb:')) {
+    const surfaceId = tab.slice(3);
+    state.panel.openWbs.add(surfaceId);
+    expandWorkbench(surfaceId);
+  }
   syncVisibility();
 }
 
-function ensureWorkbenchExpanded() {
-  if (expandedSurfaceView()) return;
-  const surface = sessionSurface();
-  if (!surface) return;
-  const view = state.surfaceViews.get(surface.surfaceId);
-  view?.setExpanded(true);
-}
-
-/** 消息重画/会话切换后刷新计数与内容；会话里没有的东西把面板降级或关掉 */
+/** 消息重画/会话切换后刷新：会话里没有的标签剪掉,活动标签失了对象就降级 */
 export function refreshPanel() {
   if (!strip) return;
   if (!state.panel.open) return;
-  const hasWorkbench = !!sessionSurface();
+  const ids = new Set(sessionSurfaces().map((s) => s.surfaceId));
+  for (const id of [...state.panel.openWbs]) {
+    if (!ids.has(id)) state.panel.openWbs.delete(id);
+  }
   // 空白会话(没消息没工作台)面板开着也是占地方——收掉;其余情况内容跟着会话走
-  if (!hasWorkbench && !state.messages.length) { closePanel(); return; }
-  if (state.panel.tab === 'workbench' && !hasWorkbench) state.panel.tab = 'references';
+  if (!ids.size && !state.messages.length) { closePanel(); return; }
+  if (state.panel.tab?.startsWith('wb:') && !ids.has(state.panel.tab.slice(3))) {
+    state.panel.tab = state.panel.openWbs.size ? `wb:${[...state.panel.openWbs][0]}` : 'references';
+    if (state.panel.tab.startsWith('wb:')) expandWorkbench(state.panel.tab.slice(3));
+  }
   syncVisibility();
 }
 
@@ -231,16 +311,23 @@ export function initPanel() {
   new MutationObserver(syncLayoutFit).observe(document.querySelector('.app'), { attributes: true, attributeFilter: ['class'] });
   hooks.surfaceExpanded = (surfaceId, { restored } = {}) => {
     if (surfaceId) {
+      // 同刻只留一个展开:用户在聊天里直接开了另一个,前一个让位
+      for (const [id, view] of state.surfaceViews) {
+        if (id !== surfaceId && view.isExpanded?.()) {
+          switching = true;
+          try { view.setExpanded(false); } finally { switching = false; }
+        }
+      }
       const wasOpen = state.panel.open;
       state.panel.open = true;
-      if (!wasOpen || !restored) {
-        if (!restored) state.panel.tab = 'workbench';
-        else if (!state.panel.tab) state.panel.tab = 'workbench';
-      }
+      state.panel.openWbs.add(surfaceId);
+      if (!restored) state.panel.tab = `wb:${surfaceId}`;
+      else if (!wasOpen || !state.panel.tab) state.panel.tab ||= `wb:${surfaceId}`;
       syncVisibility();
       return;
     }
-    // 工作台收回 = 关面板（引用页没有独立存在的形态——它是面板的一个标签）
+    if (switching) return;   // 程序化切换/关面板的中间态,不是用户手势
+    // 工作台被用户收回 = 关面板（引用页没有独立存在的形态——它是面板的一个标签）
     if (state.panel.open) {
       state.panel.open = false;
       state.panel.tab = null;
