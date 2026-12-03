@@ -53,3 +53,9 @@
 - CDP: socket 是 webview_devtools_remote_<pid>,pid 变要重 forward;多个 page target 时 cdp-eval.js 拿第一个会拿错
 - 模拟器内存压力大会直接杀 app 进程(测不到挂起恢复,真机才行)
 - WebView chrome-error 死页已修: MainActivity onReceivedError 退避重试 6 次,onPageFinished 清零——正式 APK 已部署生产下载位
+
+## 测试门禁(2026-12 补)
+
+- 全量: `PLAYWRIGHT_MODULE=<playwright路径> node --test tests/*.test.mjs`——浏览器测试靠 PLAYWRIGHT_MODULE 解析 playwright,本项目无 package.json/node_modules,本地可用 deepseek-harness 的 pnpm 存储: `C:/Users/11735/Desktop/Projects/deepseek-harness/node_modules/.pnpm/playwright@1.61.1/node_modules/playwright`
+- **坑: 不带 PLAYWRIGHT_MODULE 跑,浏览器测试静默 skip——pass 数字照样绿**。判门禁先看 skipped=0,上次"29 pass"实际是 7 个浏览器测试全跳过的假绿灯
+- 文件引擎兜底路径: `ORM_ENGINE=file` 环境变量会穿透到子进程 server,整套 surface 测试可在兜底引擎下重跑
