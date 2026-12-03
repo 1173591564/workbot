@@ -422,6 +422,7 @@ export function startEdit(nodeId) {
   ta.value = m.content;
   const grow = () => { ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight, 300) + 'px'; };
   ta.addEventListener('input', grow);
+  const coarse = matchMedia('(pointer: coarse)').matches;
   ta.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey && !coarse) { e.preventDefault(); confirmEdit(); }
     else if (e.key === 'Escape') { e.preventDefault(); cancelEdit(); }

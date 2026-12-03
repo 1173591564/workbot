@@ -1,0 +1,12 @@
+{
+  "name": "workbot",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc"
+  },
+  "devDependencies": {
+    "typescript": "6.0.3",
+    "@types/node": "24.13.3"
+  }
+}
