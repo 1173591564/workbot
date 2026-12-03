@@ -3,7 +3,7 @@
  * HTTP 路由仍在 server.js。
  */
 import type { ChatSession, ChatNode, ServerEvent, Surface } from './types.js';
-import { addNode, setLeaf, getSession, updateSession, updateNodeContent, flush, findNode } from './sessions.js';
+import { evictionProtected, addNode, setLeaf, getSession, updateSession, updateNodeContent, flush, findNode } from './sessions.js';
 import { chatDeep } from './hermes.js';
 import { SurfaceStore } from './surfaces.js';
 import { paths } from './config.js';
@@ -21,6 +21,7 @@ export const surfaceQueue = new Map();
 
 /** 占锁。同一会话同时只能有一个 run；返回这把锁的引用，释放时必须对上。 */
 export function beginDeepRun(sessionId, extra = {}) {
+  evictionProtected.add(sessionId);
   const lock = { startedAt: Date.now(), ...extra };
   deepRuns.set(sessionId, lock);
   return lock;
@@ -40,6 +41,7 @@ export function attachDeepRun(sessionId, extra = {}) {
 export function releaseDeepRun(sessionId, lock) {
   if (!lock || deepRuns.get(sessionId) !== lock) return false;
   deepRuns.delete(sessionId);
+  evictionProtected.delete(sessionId);
   return true;
 }
 

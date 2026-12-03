@@ -158,7 +158,9 @@ function bindEvents() {
     els.btnBrowserPreview.setAttribute('aria-pressed', 'false');
     syncDeepUI();
     LS.set('sessionId', null);
-    renderWelcome();
+    // 统一走 renderMessages——直接 renderWelcome 会绕过工作台视图销毁与面板清理,
+    // 旧会话的引用页/展开工作台/标签条会残留在新会话里
+    renderMessages();
     renderSessionList();
     els.app.classList.remove('mobile-open');
     if (!matchMedia('(pointer: coarse)').matches) els.input.focus();

@@ -160,11 +160,14 @@ export function untrackDeepRun() {
    (abort 路径自启动 trackDeepRun),已完工就以服务器落库内容重渲染。 */
 document.addEventListener('visibilitychange', async () => {
   if (document.visibilityState !== 'visible' || !state.sessionId) return;
+  const reconcileSid = state.sessionId;   // await 期间可能切会话——返回后必须重新校验
   // 工作台动作：回到前台立刻对账一次（排队/执行中的动作不靠后台 timer）
   for (const surfaceId of [...state.surfacePolls.keys()]) pollSurface(surfaceId);
   if (!state.deepLocked) return;
   try {
     const { session, surfaces } = await api(`/api/sessions/${state.sessionId}`);
+    // await 期间用户切了会话——这份旧会话数据不得覆盖当前视图
+    if (state.sessionId !== reconcileSid) return;
     if (session.deepRunning) {
       if (!state.deepPoll) {
         if (state.streaming) stopStreaming(); // 僵尸流→abort 路径自动转追踪;活流也可弃,无损失
@@ -174,6 +177,9 @@ document.addEventListener('visibilitychange', async () => {
     }
     // 服务器已完工: streaming 卡死说明完工事件在锁屏期间错过了,以服务器真相重渲染
     untrackDeepRun();
+    // 先把僵尸流作废再 abort——否则它的 finally 会在覆盖之后把半截残影
+    // 重新 push 进服务器真相,消息树多出一条不存在的回答
+    state.streamToken += 1;
     if (state.streaming) stopStreaming();
     state.messages = session.messages || [];
     state.branches = session.branches || {};

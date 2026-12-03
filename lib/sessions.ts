@@ -132,12 +132,10 @@ export function importSessions(incoming) {
   }
   if (imported) {
     store.sessions.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-    const extra = store.sessions.slice(MAX_SESSIONS);
-    store.sessions = store.sessions.slice(0, MAX_SESSIONS);
     write((db) => {
       for (const s of store.sessions) putSession(db, s);
-      for (const s of extra) dropSessionRows(db, s.id);
     });
+    evictOverflow();
   }
   return { imported, skipped };
 }
@@ -190,12 +188,8 @@ export function createSession({ title = '新对话', model = 'deepseek-flash' }:
     leafId: null,
   };
   store.sessions.unshift(session);
-  const extra = store.sessions.slice(MAX_SESSIONS);
-  store.sessions = store.sessions.slice(0, MAX_SESSIONS);
-  write((db) => {
-    persistSessionHead(db, session);
-    for (const s of extra) dropSessionRows(db, s.id);
-  });
+  write((db) => persistSessionHead(db, session));
+  evictOverflow();
   return session;
 }
 
@@ -284,6 +278,37 @@ export function addNode(sessionId: string, { parentId = null, role, content = ''
 }
 
 
+/** 淘汰保护：深度任务在跑的会话不得被容量淘汰（结果会丢失）。workbench 维护 */
+export const evictionProtected: Set<string> = new Set();
+
+/** 会话被淘汰时的级联清理钩子（surfaces 等跨模块资源）。http 层装配 */
+const dropHooks: Array<(sessionId: string) => void> = [];
+export function onSessionDrop(fn: (sessionId: string) => void) {
+  dropHooks.push(fn);
+}
+
+/** 容量淘汰统一入口：受害者按 updatedAt 升序（最久未动先出），受保护的跳过。
+    返回被淘汰的会话 id 列表。 */
+function evictOverflow() {
+  const over = store.sessions.length - MAX_SESSIONS;
+  if (over <= 0) return [];
+  const victims = [...store.sessions]
+    .sort((a, b) => (a.updatedAt || 0) - (b.updatedAt || 0))
+    .filter((s) => !evictionProtected.has(s.id))
+    .slice(0, over);
+  if (!victims.length) return [];
+  const victimIds = new Set(victims.map((v) => v.id));
+  store.sessions = store.sessions.filter((s) => !victimIds.has(s.id));
+  write((db) => {
+    for (const v of victims) dropSessionRows(db, v.id);
+  });
+  // 钩子在最外层事务之后——级联失败最差留孤儿行,不会腐蚀会话数据本身
+  for (const v of victims) for (const fn of dropHooks) {
+    try { fn(v.id); } catch { /* 级联尽力而为 */ }
+  }
+  return victims.map((v) => v.id);
+}
+
 /**
  * 深度会话回退截断: 删掉 targetNode 及其后沿当前分支的全部节点。
  * 返回被删节点列表;target 不存在/不在当前分支时返回空数组。
@@ -296,6 +321,18 @@ export function truncatePathFrom(sessionId, nodeId) {
   const idx = path.findIndex((n) => n.id === nodeId);
   if (idx < 0) return [];
   const doomed = new Set(path.slice(idx).map((n) => n.id));
+  // 后代闭包：被删节点在分支上的其他后代（转深度前的快速分叉）必须一并删除——
+  // 否则它们的 parentId 悬空,成为不可达不可删的孤儿（删除语义失效,有隐私含义）
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const n of s.nodes) {
+      if (!doomed.has(n.id) && n.parentId && doomed.has(n.parentId)) {
+        doomed.add(n.id);
+        grew = true;
+      }
+    }
+  }
   const removed = s.nodes.filter((n) => doomed.has(n.id));
   s.nodes = s.nodes.filter((n) => !doomed.has(n.id));
   const survivors = path.slice(0, idx);

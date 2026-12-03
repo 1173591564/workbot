@@ -71,7 +71,7 @@ export function renderSessionList() {
           stopAllSurfacePolls();
           state.browserPreview = null;
           LS.set('sessionId', null);
-          renderWelcome();
+          renderMessages();   // 统一清理入口——见 newSession 同款注释
         }
         renderSessionList();
         toast('已删除');
@@ -187,6 +187,7 @@ export function renderMessages() {
   els.messages.innerHTML = '';
   if (!state.messages.length) {
     renderWelcome();
+    refreshPanel();   // 空会话不得残留旧会话的引用页/工作台标签
     return;
   }
   for (const m of state.messages) {
@@ -754,6 +755,7 @@ export function applyAnnotations(container, anns, raw, onOpenSource) {
   let skipped = 0;
   for (let di = 0; di < domChars.length; di += 1) {
     const ch = domChars[di].ch;
+    const ri0 = ri;
     let guard = 0;
     while (ri < srcCps.length && srcCps[ri] !== ch && guard < 400) {
       if (SKIP.has(srcCps[ri])) skipped += 1;
@@ -761,6 +763,12 @@ export function applyAnnotations(container, anns, raw, onOpenSource) {
       guard += 1;
     }
     if (ri >= srcCps.length) break;
+    if (srcCps[ri] !== ch) {
+      // guard 耗尽=这个字符在原文里根本不存在（典型：数学渲染把 \alpha 变成一个码点 α）。
+      // 写映射=钉死在错误位置、后续全部漂移——必须放弃该字符并回退扫描位置
+      ri = ri0;
+      continue;
+    }
     map[di] = ri;
     ri += 1;
   }

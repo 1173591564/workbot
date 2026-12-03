@@ -192,6 +192,11 @@ export function retrySend() {
   // 不能再走全新发送——否则树上挂出重复的提问节点链
   if (ctx.userNodeId) { send(ctx.userNodeId); ui.autoRetryCount = 1; return; }
   els.input.value = ctx.text;
+  // 附件也要带回——否则重试的消息只剩文本,附件静默丢失
+  if (ctx.files?.length) {
+    state.attachments = ctx.files.filter((f) => f.fileId && !f.error);
+    renderAttachments();
+  }
   autosize();
   send();
   ui.autoRetryCount = 1;
@@ -252,7 +257,7 @@ export async function send(regenNodeId = null, artifactResponse = null) {
 
   let userMsg = null;
   let localUser = { id: null, role: 'user', content: text, files: files.length ? files : undefined };
-  lastSendCtx = artifactResponse ? null : { text, regenNodeId: regenNodeId || null };
+  lastSendCtx = artifactResponse ? null : { text, regenNodeId: regenNodeId || null, files };
   ui.autoRetryCount = 0;
   if (regenNodeId) {
     // 复用原来那条提问，只把它后面的回答收起来（视图层）

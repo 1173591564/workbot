@@ -1,4 +1,4 @@
-import {
+import { onSessionDrop,
   listSessions,
   getSession,
   createSession,
@@ -27,6 +27,9 @@ import {
   readJsonBody,
 } from './http-util.js';
 import { inTx } from './orm/index.js';
+
+// 容量淘汰的级联：工作台缓存/行随会话一起清（手动 DELETE 走自己的路径,幂等不冲突）
+onSessionDrop((sessionId) => surfaces.removeSession(sessionId));
 
 
 export async function handleSessions(req, res, { pathname, method }) {
@@ -140,7 +143,13 @@ export async function handleSessions(req, res, { pathname, method }) {
           const next = sibs[body.leafId === 'prev' ? i - 1 : i + 1];
           if (next) setLeaf(id, deepestLeaf(s, next.id));
         } else {
-          updateSession(id, body);
+          // 显式白名单——body 整体传给 updateSession 会把 forceHermes/hermesId/
+          // deepSeedPending 等内部控制字段暴露给客户端（可任意重绑 hermes 线程）
+          const allowed: { title?: string; model?: string; leafId?: string | null } = {};
+          if (typeof body.title === 'string') allowed.title = body.title;
+          if (typeof body.model === 'string') allowed.model = body.model;
+          if (body.leafId !== undefined) allowed.leafId = body.leafId;
+          updateSession(id, allowed);
         }
         const fresh = getSession(id);
         // 切分支后，锚点不在当前分支上的工作台归档：旧工作台不能再执行动作

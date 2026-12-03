@@ -32,11 +32,18 @@ export async function readJsonBody(req, limit = 2_000_000) {
     chunks.push(chunk);
   }
   if (!chunks.length) return {};
+  let parsed;
   try {
-    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
   } catch {
     throw new UserError('请求体不是合法的 JSON', 400);
   }
+  // 根值必须是对象——'null'/'[...]'/'42' 都是合法 JSON,
+  // 但端点一律按对象访问字段,放过去就是 TypeError 500
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new UserError('请求体必须是 JSON 对象', 400);
+  }
+  return parsed;
 }
 
 const MIME = {

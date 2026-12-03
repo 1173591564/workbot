@@ -34,15 +34,18 @@ export async function api(path: string, opts: RequestInit & { headers?: Record<s
 }
 
 let toastTimer = 0;
+let toastHideTimer = 0;
 
 export function toast(msg, isErr = false) {
   els.toast.textContent = msg;
   els.toast.className = `toast show${isErr ? ' err' : ''}`;
   els.toast.hidden = false;
+  // 两个定时器都要清——否则上一条 toast 的淡出收尾会提前藏掉这一条
   clearTimeout(toastTimer);
+  clearTimeout(toastHideTimer);
   toastTimer = window.setTimeout(() => {
     els.toast.classList.remove('show');
-    setTimeout(() => (els.toast.hidden = true), 260);
+    toastHideTimer = window.setTimeout(() => (els.toast.hidden = true), 260);
   }, 2600);
 }
 

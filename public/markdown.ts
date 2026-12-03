@@ -61,6 +61,9 @@ function highlight(code, lang = '') {
 }
 
 const SOH = String.fromCharCode(1);
+// blockquote 递归深度计数：病态嵌套输入（模型半可信输出）会让无上限递归栈溢出,
+// 而已落库内容每次重开会话都重新渲染——那就是持久化前端 DoS
+let quoteDepth = 0;
 const hasTemml = typeof temml !== 'undefined' && temml && typeof temml.renderToString === 'function';
 function mml(tex, display) {
   if (!hasTemml) return null;
@@ -93,20 +96,26 @@ function renderInline(text) {
   s = escapeHtml(s);
 
   // 图片 ![alt](url)
-  s = s.replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+&quot;[^&]*&quot;)?\)/g, (_, alt, url) => {
+  // URL 允许一层平衡括号——Wikipedia 的 ...(planet) 形式否则在第一个 ) 处被截断
+  s = s.replace(/!\[([^\]]*)\]\(((?:[^()\s]|\([^()\s]*\))+)(?:\s+&quot;[^&]*&quot;)?\)/g, (_, alt, url) => {
     const safe = sanitizeUrl(url);
     return safe ? `<img src="${safe}" alt="${alt}" loading="lazy" style="max-width:100%;border-radius:8px">` : alt;
   });
   // 链接 [text](url)
-  s = s.replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+&quot;[^&]*&quot;)?\)/g, (_, label, url) => {
+  s = s.replace(/\[([^\]]+)\]\(((?:[^()\s]|\([^()\s]*\))+)(?:\s+&quot;[^&]*&quot;)?\)/g, (_, label, url) => {
     const safe = sanitizeUrl(url);
     return safe
       ? `<a href="${safe}" target="_blank" rel="noopener noreferrer">${label}</a>`
       : label;
   });
   // 裸链接
-  s = s.replace(/(^|[\s(])(https?:\/\/[^\s<)）]+)/g, (_, pre, url) => {
-    const trimmed = url.replace(/[.,;:!?]+$/, '');
+  s = s.replace(/(^|[\s(])(https?:\/\/[^\s<）]+)/g, (_, pre, url) => {
+    // 尾部剥离与 references.ts 统一：中英文收尾标点都不是 URL 的一部分；
+    // 不平衡的右括号同理（平衡括号是 Wikipedia 形式的合法内容）
+    let trimmed = url.replace(/[.,;:!?，。；：！？、]+$/, '');
+    while (trimmed.endsWith(')') && trimmed.split(')').length - 1 > trimmed.split('(').length - 1) {
+      trimmed = trimmed.slice(0, -1);
+    }
     const tail = url.slice(trimmed.length);
     return `${pre}<a href="${sanitizeUrl(trimmed)}" target="_blank" rel="noopener noreferrer">${trimmed}</a>${tail}`;
   });
@@ -207,7 +216,16 @@ export function renderMarkdown(src = '') {
         buf.push(lines[i].replace(/^\s*>\s?/, ''));
         i += 1;
       }
-      html.push(`<blockquote>${renderMarkdown(buf.join('\n'))}</blockquote>`);
+      if (quoteDepth >= 20) {
+        html.push(`<blockquote>${renderInline(buf.join(' ').replace(/^\s*>\s?/gm, ''))}</blockquote>`);
+      } else {
+        quoteDepth += 1;
+        try {
+          html.push(`<blockquote>${renderMarkdown(buf.join('\n'))}</blockquote>`);
+        } finally {
+          quoteDepth -= 1;
+        }
+      }
       continue;
     }
 

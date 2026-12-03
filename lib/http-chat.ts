@@ -1,5 +1,5 @@
 import { getConfig } from './config.js';
-import {
+import { deepestLeaf,
   getSession,
   createSession,
   updateSession,
@@ -48,7 +48,9 @@ export async function handleChat(req, res, { pathname, method }) {
   if (pathname === '/api/chat' && method === 'POST') {
     // 聊天体可能带图片 base64（前端已压到 ~1MB，最多若干张），给 24MB 上限
     const body = await readJsonBody(req, 24 * 1024 * 1024);
-    const cfg = getConfig();
+    // 每请求副本：本轮的联网/思考覆盖写在这份拷贝上——
+    // getConfig() 返回的是全局 mutable 单例,直接改会污染其他标签页/设备直到重启
+    const cfg = { ...getConfig() };
 
     const model = MODELS.includes(body.model) ? body.model : MODELS[0];
     // message 只接受字符串。以前用 String(body.message) 兜底，
@@ -195,7 +197,10 @@ export async function handleChat(req, res, { pathname, method }) {
     // 不限制大小会把「一张手机照片」原样写进 sessions.json，还会在后续每一轮
     // 都被重新塞回请求体——文件会越滚越大，因此这里做两道闸。
     const MAX_INLINE_IMAGE = 1_200_000; // 约 0.9MB 原始字节
-    const files = (Array.isArray(body.files) ? body.files.slice(0, 20) : [])
+    if (Array.isArray(body.files) && body.files.length > 20) {
+      throw new UserError(`一次最多带 20 个附件（这次传了 ${body.files.length} 个）`, 400);
+    }
+    const files = (Array.isArray(body.files) ? body.files : [])
       .filter((f) => f && typeof f === 'object')
       .map((f) => {
         const out: { name: string; fileId?: string; purpose?: string; image?: string; imageDropped?: boolean } = { name: String(f.name || 'file').slice(0, 180) };
@@ -401,8 +406,10 @@ export async function handleChat(req, res, { pathname, method }) {
       trySend({ type: 'end', assistantId: assistantNode?.id || null });
       trySend({ type: 'title', title: getSession(session.id)?.title || '新对话' });
     } else {
-      // 中止/失败：提问已经落库了，分支停在这条提问上，重试时可以复用它
-      if (userNode) setLeaf(session.id, userNode.id);
+      // 中止/失败：提问已经落库了，分支停在这条提问上，重试时可以复用它。
+      // 但重新生成场景下 userNode 已有旧回答子节点——leaf 必须落到最深的
+      // 幸存末端,否则旧回答从当前路径消失且分支导航不可达（等同丢失）
+      if (userNode) setLeaf(session.id, deepestLeaf(session, userNode.id) || userNode.id);
       trySend({ type: 'end', assistantId: null });
     }
 
