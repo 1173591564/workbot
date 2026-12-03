@@ -84,7 +84,9 @@ function shortLabel(evt) {
 }
 
 export class HermesError extends Error {
-  constructor(message, status = 502) {
+  status: number;
+  isUserError: boolean;
+  constructor(message: string, status = 502) {
     super(message);
     this.status = status;
     this.isUserError = true;
@@ -229,8 +231,7 @@ export async function chatDeep({ text, hermesSessionId, signal, emit, browserPre
     clearTimeout(timer);
     signal?.removeEventListener('abort', onAbort);
     if (err.name === 'AbortError' || signal?.aborted) {
-      /** @type {Error & {aborted?: boolean, partialContent?: string, partialReasoning?: string}} */
-      const e = new Error('已取消');
+      const e: Error & { aborted?: boolean; partialContent?: string; partialReasoning?: string } = new Error('已取消');
       e.aborted = true;
       e.partialContent = content;
       e.partialReasoning = reasoning;

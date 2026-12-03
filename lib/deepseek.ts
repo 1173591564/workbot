@@ -18,7 +18,9 @@ import { getConfig } from './config.js';
 const REQUEST_TIMEOUT_MS = 300000; // 深度搜索会连着调很多次工具，给足时间
 
 export class UserError extends Error {
-  constructor(message, status = 400) {
+  status: number;
+  isUserError: boolean;
+  constructor(message: string, status = 400) {
     super(message);
     this.status = status;
     this.isUserError = true;
@@ -43,6 +45,11 @@ export function buildBody({ messages, model, cfg }) {
     messages,
     stream: true,
     stream_options: { include_usage: true },
+  } as {
+    model: string; messages: unknown; stream: boolean;
+    stream_options: { include_usage: boolean };
+    thinking?: { type: string }; safety_check?: { level: string };
+    title?: { enabled: boolean }; tools?: { type: string }[]; tool_choice?: string;
   };
 
   // 思考模式：新版模型默认开启思考，必须显式传 disabled 才能真正关闭

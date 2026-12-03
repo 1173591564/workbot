@@ -661,7 +661,7 @@ export const previewValue = (v) => (typeof v === 'string' ? v : JSON.stringify(v
  * 返回 { ok, action, stale, errors }。stale 非空表示有字段在客户端上次看到之后被服务端改过。
  */
 export function validateActionRequest(body, surface) {
-  const fail = (msg) => ({ ok: false, errors: [msg], stale: [] });
+  const fail = (msg: string): { ok: false; errors: string[]; stale: never[] } => ({ ok: false, errors: [msg], stale: [] });
   if (!isPlainObject(body)) return fail('请求体必须是 JSON 对象');
   const { eventId, baseRevision, action, sourceComponentId, context, drafts } = body;
   if (typeof eventId !== 'string' || !EVENT_ID_RE.test(eventId)) return fail('eventId 无效');

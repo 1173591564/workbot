@@ -37,7 +37,8 @@ const nowIso = () => new Date().toISOString();
 const isPlainObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 
 export class SurfaceError extends Error {
-  constructor(status, message, extra = {}) {
+  status: number;
+  constructor(status: number, message: string, extra: object = {}) {
     super(message);
     this.name = 'SurfaceError';
     this.status = status;
@@ -60,7 +61,8 @@ export function briefAction(a) {
 }
 
 export class SurfaceStore {
-  constructor(_dataDir) {
+  cache: Map<string, import('./types.js').Surface & { actions?: import('./types.js').SurfaceAction[]; history?: object[] }>;
+  constructor(_dataDir: string) {
     this.cache = new Map();
   }
 
@@ -149,7 +151,7 @@ export class SurfaceStore {
       data: checked.surface.data,
       fieldRev: {},
       history: [{ revision: 1, at: nowIso(), origin: 'created' }],
-      status: 'active',
+      status: 'active' as const,
       actions: [],
     };
     this.cache.set(id, s);
@@ -191,7 +193,7 @@ export class SurfaceStore {
     const existing = s.actions.find((a) => a.eventId === validated.eventId);
     if (existing) return { action: existing, duplicate: true };
     if (s.status !== 'active') throw new SurfaceError(409, '工作台已归档，不能再执行动作');
-    const action = {
+    const action: import('./types.js').SurfaceAction = {
       id: newId('sa'),
       eventId: validated.eventId,
       name: validated.name,
@@ -202,7 +204,7 @@ export class SurfaceStore {
       // 草稿原文不落库：动作记录只留 200 字摘要，重启后也用不着重放
       drafts: validated.drafts.map((d) => ({ path: d.path, preview: previewValue(d.value) })),
       baseRevision: validated.baseRevision,
-      state: 'queued',
+      state: 'queued' as const,
       createdAt: nowIso(),
     };
     s.actions.push(action);

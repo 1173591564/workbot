@@ -43,7 +43,7 @@ export async function handleFiles(req, res, { pathname, method }) {
     });
 
     const text = await r.text();
-    let data = {};
+    let data: { error?: { message?: string }; id?: string; filename?: string; bytes?: number; purpose?: string } = {};
     try {
       data = JSON.parse(text);
     } catch {

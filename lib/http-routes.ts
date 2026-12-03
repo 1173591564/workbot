@@ -93,7 +93,7 @@ export async function handleRequest(req, res, { authToken }) {
     const known = err.isUserError || err instanceof SurfaceError;
     const status = known ? err.status || 400 : 500;
     if (!known) console.error('[server]', err);
-    const body = { error: err.message || '服务器内部错误' };
+    const body: { error: string; stale?: unknown; snapshot?: unknown } = { error: err.message || '服务器内部错误' };
     // 工作台冲突/归档时把最新快照一并带回，前端不用再发一次请求
     if (err.stale) body.stale = err.stale;
     if (err.snapshot) body.snapshot = err.snapshot;

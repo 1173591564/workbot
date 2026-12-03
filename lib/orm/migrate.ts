@@ -1,3 +1,5 @@
+import type { ChatNode, ChatSession, SurfaceAction } from '../types.js';
+
 /**
  * 把旧的 data/sessions.json + data/surfaces/*.json 迁进表引擎，只跑一次。
  */
@@ -52,7 +54,7 @@ export function loadSessionsFromDb(db) {
     bySession.set(n.sessionId, list);
   }
   return sessions.map((s) => {
-    const session = {
+    const session: ChatSession & { nodes: ChatNode[] } = {
       id: s.id,
       title: s.title,
       model: s.model,
@@ -68,8 +70,8 @@ export function loadSessionsFromDb(db) {
   });
 }
 
-function nodeFromRow(n) {
-  const node = {
+function nodeFromRow(n: any): ChatNode {
+  const node: ChatNode = {
     id: n.id,
     parentId: n.parentId ?? null,
     role: n.role,
@@ -123,8 +125,8 @@ export function loadSurfacesFromDb(db) {
   }));
 }
 
-function actionFromRow(a) {
-  const out = {
+function actionFromRow(a: any): SurfaceAction {
+  const out: SurfaceAction = {
     id: a.id,
     eventId: a.eventId,
     name: a.name,
@@ -153,7 +155,7 @@ function migrateLegacySession(session) {
   let parentId = null;
   for (const m of legacy) {
     if (!m || !m.role) continue;
-    const node = {
+    const node: ChatNode = {
       id: crypto.randomUUID(),
       parentId,
       role: m.role,

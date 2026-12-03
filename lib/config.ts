@@ -55,7 +55,7 @@ const defaults = {
 };
 
 let current = { ...defaults };
-let persisted = {};
+let persisted: Partial<typeof defaults> = {};
 
 try {
   if (fs.existsSync(CONFIG_FILE)) {
@@ -87,7 +87,7 @@ export function getConfig() {
   return current;
 }
 
-export function setConfig(patch = {}) {
+export function setConfig(patch: Partial<typeof defaults> & { systemPrompt?: string } = {}) {
   if (typeof patch.apiKey === 'string') {
     current.apiKey = patch.apiKey.trim();
   }

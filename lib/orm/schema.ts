@@ -5,7 +5,7 @@
 
 export const SCHEMA_VERSION = 1;
 
-export const TABLES = {
+export const TABLES: Record<string, { pk: string; columns: Record<string, string>; indexes?: string[][] }> = {
   meta: {
     pk: 'key',
     columns: {

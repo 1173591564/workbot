@@ -1,3 +1,4 @@
+import type { ChatNode, ChatSession, SessionTree } from './types.js';
 /**
  * 会话存储：内存里仍是消息树；落盘写穿透到 ORM 表（改哪行写哪行）。
  *
@@ -42,13 +43,13 @@ load();
 
 /* ---------------- 树操作 ---------------- */
 
-export function findNode(session, nodeId) {
+export function findNode(session: SessionTree | null | undefined, nodeId: string | null | undefined) {
   if (!session || !nodeId) return null;
   return session.nodes.find((n) => n.id === nodeId) || null;
 }
 
 /** 从 leaf 往上回溯到根，返回正序路径 */
-export function pathOf(session, leafId = session?.leafId) {
+export function pathOf(session: SessionTree | null | undefined, leafId: string | null | undefined = session?.leafId) {
   if (!session) return [];
   const out = [];
   let cur = findNode(session, leafId);
@@ -177,7 +178,7 @@ export function getSession(id) {
   return store.sessions.find((s) => s.id === id) || null;
 }
 
-export function createSession({ title = '新对话', model = 'deepseek-flash' } = {}) {
+export function createSession({ title = '新对话', model = 'deepseek-flash' }: { title?: string; model?: string } = {}) {
   const now = Date.now();
   const session = {
     id: crypto.randomUUID(),
@@ -198,7 +199,7 @@ export function createSession({ title = '新对话', model = 'deepseek-flash' } 
   return session;
 }
 
-export function updateSession(id, patch = {}) {
+export function updateSession(id: string, patch: Partial<ChatSession> & { forceHermes?: boolean } = {}) {
   const s = getSession(id);
   if (!s) return null;
   if (typeof patch.title === 'string') s.title = patch.title.slice(0, 80);
@@ -229,28 +230,25 @@ export function deleteSession(id) {
  * 往树里加一条消息。
  * parentId 为 null 表示挂在根上（新会话的第一句）。
  */
-/**
- * @param {string} sessionId
- * @param {object} [init]
- * @param {string|null} [init.parentId]
- * @param {'user'|'assistant'} [init.role]
- * @param {string} [init.content]
- * @param {string} [init.reasoning]
- * @param {object[]} [init.tools]
- * @param {string} [init.model]
- * @param {object[]} [init.files]
- * @param {import('./types.js').UrlCitation[]} [init.annotations]
- * @param {object[]} [init.serverCalls]
- * @param {boolean} [init.deep]
- * @param {string} [init.artifactHtml]
- */
-export function addNode(sessionId, { parentId = null, role, content = '', reasoning, tools, model, files, annotations, serverCalls, deep, artifactHtml } = {}) {
+export function addNode(sessionId: string, { parentId = null, role, content = '', reasoning, tools, model, files, annotations, serverCalls, deep, artifactHtml }: {
+  parentId?: string | null;
+  role?: 'user' | 'assistant';
+  content?: string;
+  reasoning?: string;
+  tools?: object[];
+  model?: string;
+  files?: object[];
+  annotations?: import('./types.js').UrlCitation[];
+  serverCalls?: object[];
+  deep?: boolean;
+  artifactHtml?: string;
+} = {}) {
   const s = getSession(sessionId);
   if (!s) return null;
-  const node = {
+  const node: ChatNode = {
     id: crypto.randomUUID(),
     parentId: parentId && findNode(s, parentId) ? parentId : null,
-    role,
+    role: role || 'user',
     content,
     createdAt: Date.now(),
   };
@@ -351,7 +349,7 @@ export function userContent(text = '', files = []) {
 }
 
 /** 按 purpose / 文件名判断是不是图片附件 */
-function isImageFile(f = {}) {
+function isImageFile(f: { purpose?: string; name?: string } = {}) {
   if (f.purpose === 'text_recognition') return true;
   return /\.(png|jpe?g|webp|gif|bmp|tiff?)$/i.test(String(f.name || ''));
 }
@@ -381,7 +379,7 @@ export function toApiMessages(session, systemPrompt, upToId) {
 
     if (m.role === 'assistant') {
       if (!m.content) continue;
-      const am = { role: 'assistant', content: m.content };
+      const am: { role: string; content: string; server_tool_calls?: object[]; annotations?: object[] } = { role: 'assistant', content: m.content };
       // 官方要求：上一轮的 server_tool_calls / annotations 原样回传，
       // 否则模型会重复搜索，或引用编号对不上。
       if (m.serverCalls) am.server_tool_calls = m.serverCalls;

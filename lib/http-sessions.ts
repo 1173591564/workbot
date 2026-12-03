@@ -46,7 +46,7 @@ export async function handleSessions(req, res, { pathname, method }) {
     if (pathname === '/api/import' && method === 'POST') {
     const body = await readJsonBody(req, 30_000_000);  // 迁移是全量历史，默认 2MB 不够
     const r = inTx(() => {
-      const out = importSessions(body.sessions);
+      const out: { imported: number; skipped: number; surfaces?: unknown } = importSessions(body.sessions);
       // 工作台按 id 补回（已存在的跳过）；排队中的动作标成待核实
       out.surfaces = surfaces.importAll(body.surfaces);
       return out;

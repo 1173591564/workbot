@@ -198,7 +198,7 @@ export async function handleChat(req, res, { pathname, method }) {
     const files = (Array.isArray(body.files) ? body.files.slice(0, 20) : [])
       .filter((f) => f && typeof f === 'object')
       .map((f) => {
-        const out = { name: String(f.name || 'file').slice(0, 180) };
+        const out: { name: string; fileId?: string; purpose?: string; image?: string; imageDropped?: boolean } = { name: String(f.name || 'file').slice(0, 180) };
         if (f.fileId) out.fileId = String(f.fileId);
         if (f.purpose) out.purpose = String(f.purpose);
         if (typeof f.image === 'string' && f.image.startsWith('data:image/')) {

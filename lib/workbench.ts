@@ -2,6 +2,7 @@
  * 工作台运行时：深度锁、Hermes 回合、动作队列。
  * HTTP 路由仍在 server.js。
  */
+import type { ChatSession, ChatNode, ServerEvent, Surface } from './types.js';
 import { addNode, setLeaf, getSession, updateSession, flush, findNode } from './sessions.js';
 import { chatDeep } from './hermes.js';
 import { SurfaceStore } from './surfaces.js';
@@ -84,7 +85,7 @@ export function buildDeepPrompt(session, userNode, text, firstDeep) {
   ].join('\n');
 }
 
-export function describeCall(call = {}) {
+export function describeCall(call: { action?: { type?: string; queries?: string[]; url?: string; pattern?: string; [k: string]: unknown }; kind?: string; status?: string; sources?: { title?: string; url?: string; snippet?: string }[]; page?: unknown; error?: { code?: string }; index?: number } = {}) {
   const a = call.action || {};
   const kind = call.kind || '';
   if (a.type === 'search') {
@@ -220,8 +221,7 @@ export function openSse(res) {
   const heartbeat = setInterval(() => {
     if (!res.writableEnded) res.write(': ping\n\n');
   }, 15000);
-  /** @type {(payload: import('./types.js').ServerEvent) => void} */
-  const send = (payload) => {
+  const send = (payload: ServerEvent) => {
     if (res.writableEnded) return;
     try {
       res.write(`data: ${JSON.stringify(payload)}\n\n`);
@@ -238,17 +238,15 @@ export function openSse(res) {
  *   - 客户端断开只影响 send，执行与落库照常
  *   - surface 给定时是动作轮：只接受补丁；否则是聊天轮：可以新开一个工作台
  */
-/**
- * @param {object} args
- * @param {import('./types.js').ChatSession} args.session
- * @param {import('./types.js').ChatNode|null} args.userNode
- * @param {string} args.prompt
- * @param {boolean} [args.browserPreview]
- * @param {(payload: import('./types.js').ServerEvent) => void} [args.send]
- * @param {AbortSignal} [args.signal]
- * @param {import('./types.js').Surface|null} [args.surface]
- */
-export async function runDeepTurn({ session, userNode, prompt, browserPreview = false, send = () => {}, signal, surface = null }) {
+export async function runDeepTurn({ session, userNode, prompt, browserPreview = false, send = () => {}, signal, surface = null }: {
+  session: ChatSession;
+  userNode: ChatNode | null;
+  prompt: string;
+  browserPreview?: boolean;
+  send?: (payload: ServerEvent) => void;
+  signal?: AbortSignal;
+  surface?: Surface | null;
+}) {
   const sessionId = session.id;
   const lock = attachDeepRun(sessionId);
   const run = lock;
