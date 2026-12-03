@@ -68,3 +68,9 @@
 - nginx 配置: /etc/nginx/conf.d/chatbot.conf;SSE 必须 proxy_buffering off(已配);宿主原有 agent-learning.conf 是 default_server 静态站,别动
 - chatbot 容器**不需要**改绑 0.0.0.0——nginx 在宿主直接代理 10.47.0.1:3000 即可,WireGuard 通道并存不受影响
 - 服务器是阿里云轻量应用服务器(SWAS,实例名 Docker-qrp)不是 ECS,防火墙在轻量控制台管
+
+## 测试门禁(2026-12 补)
+
+- 全量: `PLAYWRIGHT_MODULE=<playwright路径> node --test tests/*.test.mjs`——浏览器测试靠 PLAYWRIGHT_MODULE 解析 playwright,本项目无 package.json/node_modules,本地可用 deepseek-harness 的 pnpm 存储: `C:/Users/11735/Desktop/Projects/deepseek-harness/node_modules/.pnpm/playwright@1.61.1/node_modules/playwright`
+- **坑: 不带 PLAYWRIGHT_MODULE 跑,浏览器测试静默 skip——pass 数字照样绿**。判门禁先看 skipped=0,上次"29 pass"实际是 7 个浏览器测试全跳过的假绿灯
+- 文件引擎兜底路径: `ORM_ENGINE=file` 环境变量会穿透到子进程 server,整套 surface 测试可在兜底引擎下重跑

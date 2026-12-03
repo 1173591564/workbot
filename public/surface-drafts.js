@@ -1,0 +1,155 @@
+/**
+ * 工作台草稿 —— 只存在浏览器本地（localStorage），按 surfaceId + 字段路径存。
+ *
+ * 为什么单独一个模块：renderMessages() 每次都清空消息区 DOM，草稿不能挂在 DOM 上；
+ * 服务端也不存草稿（草稿是「没提交」的改动）。所以草稿放模块级缓存 + localStorage，
+ * 每次重画都从草稿库重新灌进输入框，切分支/刷新/重连都不丢。
+ *
+ * 合并规则在 surface-contract.js 的 mergeDrafts()：服务端没碰过的字段保留草稿，
+ * 改成相同值的草稿作废，改成不同值的草稿标成冲突——绝不静默覆盖。
+ */
+import { deepEqual, getPath, inputPaths, mergeDrafts, resolveDraft, setPath } from './surface-contract.js';
+
+const PREFIX = 'ds.surface.';
+const INDEX_KEY = 'ds.surface.index';
+const MAX_AGE = 30 * 24 * 60 * 60 * 1000;   // 一个月没碰过的草稿自动清掉
+
+const cache = new Map();   // surfaceId → { [path]: { value, baseRev, conflict? } }
+let storageFull = false;
+
+function read(surfaceId) {
+  if (cache.has(surfaceId)) return cache.get(surfaceId);
+  let drafts = {};
+  try {
+    const raw = localStorage.getItem(PREFIX + surfaceId);
+    const parsed = raw ? JSON.parse(raw) : null;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) drafts = parsed;
+  } catch {
+    /* 读不到就当没有 */
+  }
+  cache.set(surfaceId, drafts);
+  return drafts;
+}
+
+function write(surfaceId, drafts) {
+  cache.set(surfaceId, drafts);
+  touch(surfaceId);
+  try {
+    localStorage.setItem(PREFIX + surfaceId, JSON.stringify(drafts));
+    return true;
+  } catch {
+    storageFull = true;   // 配额满了：本次会话内还在内存里，刷新会丢
+    return false;
+  }
+}
+
+function readIndex() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(INDEX_KEY) || '{}');
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function touch(surfaceId) {
+  try {
+    const index = readIndex();
+    index[surfaceId] = Date.now();
+    localStorage.setItem(INDEX_KEY, JSON.stringify(index));
+  } catch {
+    /* 索引丢了只是清理不及时 */
+  }
+}
+
+/** 启动时清一次：太久没碰过的工作台草稿 */
+export function sweepDrafts() {
+  const index = readIndex();
+  const now = Date.now();
+  let changed = false;
+  for (const [surfaceId, at] of Object.entries(index)) {
+    if (typeof at !== 'number' || now - at <= MAX_AGE) continue;
+    delete index[surfaceId];
+    cache.delete(surfaceId);
+    try {
+      localStorage.removeItem(PREFIX + surfaceId);
+    } catch {
+      /* ignore */
+    }
+    changed = true;
+  }
+  if (changed) {
+    try {
+      localStorage.setItem(INDEX_KEY, JSON.stringify(index));
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+export const draftStorageFull = () => storageFull;
+
+export function getDrafts(surfaceId) {
+  return read(surfaceId);
+}
+
+export function clearDrafts(surfaceId) {
+  cache.delete(surfaceId);
+  try {
+    localStorage.removeItem(PREFIX + surfaceId);
+    const index = readIndex();
+    delete index[surfaceId];
+    localStorage.setItem(INDEX_KEY, JSON.stringify(index));
+  } catch {
+    /* ignore */
+  }
+}
+
+/** 草稿叠在快照上的「有效数据」：展示组件和动作参数都按它算 */
+export function effectiveData(snapshot, drafts = read(snapshot.surfaceId)) {
+  const data = JSON.parse(JSON.stringify(snapshot.data));
+  for (const [path, draft] of Object.entries(drafts)) setPath(data, path, draft.value);
+  return data;
+}
+
+/**
+ * 用户改了一个字段。值回到服务端的样子就撤掉草稿；否则保留原 baseRev
+ * （冲突中的草稿仍是冲突——必须先让用户选边，不能靠继续打字蒙混过去）。
+ */
+export function setDraft(surfaceId, snapshot, path, value) {
+  const drafts = { ...read(surfaceId) };
+  const prev = drafts[path];
+  if (deepEqual(value, getPath(snapshot.data, path))) {
+    if (!prev) return drafts;
+    delete drafts[path];
+  } else if (prev) {
+    drafts[path] = { ...prev, value };
+  } else {
+    drafts[path] = { value, baseRev: snapshot.fieldRev?.[path] || 0 };
+  }
+  write(surfaceId, drafts);
+  return drafts;
+}
+
+/** 新快照到来：三方合并 + 丢掉组件已经不存在的字段。返回 { drafts, conflicts } */
+export function mergeSnapshot(surfaceId, snapshot) {
+  const { drafts, conflicts } = mergeDrafts(read(surfaceId), snapshot);
+  const bound = inputPaths(snapshot.components);
+  for (const path of Object.keys(drafts)) {
+    if (!bound.has(path)) delete drafts[path];   // 组件被补丁删了，草稿没地方显示
+  }
+  write(surfaceId, drafts);
+  return { drafts, conflicts };
+}
+
+/** 用户给冲突选边：'server' 用服务端的（丢草稿），'mine' 保留草稿并把 baseRev 推到最新 */
+export function resolveConflict(surfaceId, snapshot, path, choice) {
+  const drafts = resolveDraft(read(surfaceId), snapshot, path, choice);
+  write(surfaceId, drafts);
+  return drafts;
+}
+
+/** 动作请求里要带的草稿列表 */
+export function draftList(drafts) {
+  return Object.entries(drafts).map(([path, d]) => ({ path, value: d.value, baseRev: d.baseRev }));
+}

@@ -72,6 +72,24 @@ npm start
 
 打开 <http://localhost:3000>。
 
+### 深度模式交互表单
+
+例如请 Hermes「生成一张投递前审阅表单，包含职位、城市和备注；不要投递」。Hermes 用 `html-form` 代码块交付 HTML；聊天页只渲染允许的控件，不执行生成的脚本，也不载入外部资源。填完先预览，再在聊天页确认发送；字段会成为当前 Hermes 会话的下一条用户消息。表单随会话保存，未提交的填写内容不保存。不要在表单输入密码或验证码；发送表单也不等于授权对外提交。
+
+### 深度模式工作台（多轮）
+
+需要用户判断时，Hermes 会在回答里交付一个任务专用的小工作台（`surface` 代码块）：表格、卡片、输入框、单选、开关、按钮都由模型按任务决定，页面只用可信组件渲染，不执行生成的脚本，也不载入外部资源。工作台挂在生成它的那条回答下面，可以反复「改 → 点按钮 → Hermes 更新」，不用回到输入框。
+
+- 按钮只是「请 Hermes 做一件事」，不会替你对外提交；工作台里填的内容会作为草稿一起发给 Hermes。不要在里面输入密码或验证码。
+- 没提交的草稿只存在本机浏览器（localStorage），服务端更新、刷新、断线重连都不会丢；服务端改过同一个字段时会显示冲突，由你选「用 Hermes 的」或「保留我的」，不会静默覆盖。
+- 动作和深度对话共用一把执行锁：对话在跑时动作排队，结束后自动执行；回退或切分支后，旧工作台自动归档、不能再执行。
+- 断线不重发：动作按 `eventId` 去重，页面只轮询对账；服务重启时没跑完的动作标成「待核实」，不会自动重跑。
+
+`WORKBENCH=0` 可整体关掉工作台，退回一次性交互表单。会话和工作台走 `lib/orm/`（Node 22 用 `data/workbot.db`，否则同构的 `data/workbot.db.json`）；旧的 `sessions.json` / `surfaces/*.json` 启动时迁一次。
+
+测试：`node --test tests/`（协议 + 服务端）。浏览器回归需要 Playwright：
+`PLAYWRIGHT_MODULE=/path/to/node_modules/playwright node --test tests/surface-browser.test.mjs`（手机视口 + 触屏）。
+
 ---
 
 ## 计费须知
@@ -90,9 +108,15 @@ npm start
 server.js               HTTP 服务：REST + SSE 流式接口 + /api/files 上传代理 + 静态文件
 lib/
   config.js             API Key / 系统提示词 / 各功能开关（.env + data/config.json）
+  orm/                  表结构 + SQLite/文件引擎；会话树和工作台按行落盘
   deepseek.js           流式请求 + 官方工具事件解析（server_tool_event / annotations）
-  sessions.js           会话持久化（data/sessions.json，消息树 + 分支）+ 日期注入
+  sessions.js           会话（消息树 + 分支）+ 日期注入
+  hermes.js             深度模式桥接（Hermes /v1/chat/completions，SSE）
+  surfaces.js           工作台状态（版本 / 字段修订 / 动作记录 / 归档）
 public/                 网页前端（index.html / style.css / app.js / temml.js）
+  surface-contract.js   工作台协议：组件目录、补丁、三方合并、动作校验（前后端共用）
+  surface-drafts.js     本地草稿（localStorage）与冲突标记
+  surface-renderer.js   可信组件渲染器（桌面与安卓 WebView 共用）
 android-app/            安卓 WebView 壳（assets/www/ 与网页版同一套 UI）
   app/src/main/assets/www/   前端（md.js 独立渲染器 + temml.js）
   app/src/main/java/.../     MainActivity（安全区/键盘避让/开屏动画/WebView 调试）
@@ -118,10 +142,12 @@ tests/
 | POST | `/api/files` | **上传代理**：原始字节 + `X-Filename`（encodeURIComponent）/ `X-Purpose` 头 → 官方 `POST /files` |
 | GET | `/api/sessions` | 会话列表 |
 | POST | `/api/sessions` | 新建会话 |
-| GET | `/api/sessions/:id` | 会话详情（当前分支消息 + `branches`） |
+| GET | `/api/sessions/:id` | 会话详情（当前分支消息 + `branches` + 当前分支上的 `surfaces`） |
 | PATCH | `/api/sessions/:id` | 改标题 / 模型 / 切换分支（`leafId` 或 `leafId:'prev'/'next'`） |
 | DELETE | `/api/sessions/:id` | 删除会话 |
-| POST | `/api/chat` | **SSE 流式对话**（可带 `parentId` / `regenFrom` / `files[]`） |
+| POST | `/api/chat` | **SSE 流式对话**（可带 `parentId` / `regenFrom` / `files[]` / `deep`） |
+| GET | `/api/surfaces/:id` | 工作台快照 + 正在执行的动作（断线对账用） |
+| POST | `/api/surfaces/:id/actions` | 执行工作台动作：`{eventId, baseRevision, action, sourceComponentId, context, drafts}`；锁空闲回 SSE，锁被占回 `202` 排队，过期 / 归档回 `409` + 最新快照 |
 | GET | `/api/health` | 健康检查 |
 
 ### SSE 事件
@@ -137,9 +163,11 @@ tests/
 {"type":"annotations", "list":[{ "type":"url_citation", "url_citation":{…} }]}
 {"type":"done",        "usage":{…}, "finishReason":"stop"}
 {"type":"error",       "message":"…", "aborted":false}
-{"type":"end",         "assistantId":"…"}
+{"type":"end",         "assistantId":"…", "surfaceId":"sf-…", "surface":{…}}   // 深度轮交付工作台时附带
 {"type":"title",       "title":"…"}                    // 服务端自动生成标题
 ```
+
+工作台动作的 SSE：`action`（已受理）/ `reasoning` / `content` / `tool_start` / `tool_result` / `notice` / `error` / `action_end`（`state` + 最新 `surface` + `changedPaths`）。
 
 `tool` 取值：`search_web` / `fetch_url` / `image_search`（由官方 `action.type` 映射）。
 
