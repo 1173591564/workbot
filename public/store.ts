@@ -1,7 +1,7 @@
 /* 前端共享状态。els 在模块加载时取 DOM，依赖 app.js 作为 body 末尾的入口。 */
 
-export const $ = (sel, root = document) => root.querySelector(sel);
-export const el = (tag, cls, text) => {
+export const $ = <T extends Element = HTMLElement>(sel: string, root: ParentNode = document) => root.querySelector(sel) as T | null;
+export const el = <K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: string): HTMLElementTagNameMap[K] => {
   const n = document.createElement(tag);
   if (cls) n.className = cls;
   if (text !== undefined) n.textContent = text;
@@ -18,20 +18,18 @@ export const fmtTime = (ts) => {
 };
 export const fmtNum = (n) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
 
-/** 聊天页填进来的回调，避免模块之间循环依赖
- * @type {{
- *   applyAccurateCV: () => void,
- *   refreshSession: (opts?: object) => Promise<any>,
- *   send: (...args: any[]) => Promise<any>,
- *   retrySend: () => void,
- *   stopStreaming: () => void,
- *   trackDeepRun: (sessionId: string) => void,
- *   untrackDeepRun: () => void,
- *   syncDeepUI: () => void,
- *   surfaceExpanded: null | ((surfaceId: string, opts?: {restored?: boolean}) => void),
- * }}
- */
-export const hooks = {
+/** 聊天页填进来的回调，避免模块之间循环依赖 */
+export const hooks: {
+  applyAccurateCV: () => void;
+  refreshSession: (opts?: object) => Promise<any>;
+  send: (...args: any[]) => Promise<any>;
+  retrySend: () => void;
+  stopStreaming: () => void;
+  trackDeepRun: (sessionId: string) => void;
+  untrackDeepRun: () => void;
+  syncDeepUI: () => void;
+  surfaceExpanded: null | ((surfaceId: string, opts?: { restored?: boolean }) => void);
+} = {
   applyAccurateCV: () => {},
   refreshSession: async () => {},
   send: async () => {},
@@ -74,6 +72,12 @@ export const state = {
   surfacePolls: new Map(),  // surfaceId → 动作轮询 timer
   surfaceRuns: new Set(),   // 正在流式执行动作的 surfaceId
   surfaceFlashes: new Map(), // surfaceId → { text, err }：动作结果提示，要活过重画
+  panel: null as null | {
+    open: boolean;
+    tab: string | null;      // 'references' | 'wb:<surfaceId>'
+    focus: any;
+    openWbs: Set<string>;
+  },                         // panel.js 装配时初始化（模块加载即赋真值）
 };
 
 export const LS = {
@@ -101,26 +105,26 @@ export const els = {
   sessionList: $('#sessionList'),
   messages: $('#messages'),
   scroll: $('#scroll'),
-  input: $('#input'),
+  input: $<HTMLTextAreaElement>('#input'),
   btnSend: $('#btnSend'),
-  modelSelect: $('#modelSelect'),
+  modelSelect: $<HTMLSelectElement>('#modelSelect'),
   btnSearch: $('#btnSearch'),
   chatTitle: $('#chatTitle'),
   composer: $('#composer'),
   usageText: $('#usageText'),
   hintText: $('#hintText'),
   settingsModal: $('#settingsModal'),
-  apiKeyInput: $('#apiKeyInput'),
-  baseUrlInput: $('#baseUrlInput'),
-  sysPromptInput: $('#sysPromptInput'),
-  searchCheck: $('#searchCheck'),
+  apiKeyInput: $<HTMLInputElement>('#apiKeyInput'),
+  baseUrlInput: $<HTMLInputElement>('#baseUrlInput'),
+  sysPromptInput: $<HTMLTextAreaElement>('#sysPromptInput'),
+  searchCheck: $<HTMLInputElement>('#searchCheck'),
   searchStatus: $('#searchStatus'),
-  readUrlCheck: $('#readUrlCheck'),
-  thinkingCheck: $('#thinkingCheck'),
-  safetyCheck: $('#safetyCheck'),
-  titleCheck: $('#titleCheck'),
+  readUrlCheck: $<HTMLInputElement>('#readUrlCheck'),
+  thinkingCheck: $<HTMLInputElement>('#thinkingCheck'),
+  safetyCheck: $<HTMLInputElement>('#safetyCheck'),
+  titleCheck: $<HTMLInputElement>('#titleCheck'),
   attachStrip: $('#attachStrip'),
-  filePicker: $('#filePicker'),
+  filePicker: $<HTMLInputElement>('#filePicker'),
   btnAttach: $('#btnAttach'),
   keyDot: $('#keyDot'),
   toast: $('#toast'),

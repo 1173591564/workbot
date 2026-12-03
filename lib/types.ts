@@ -136,7 +136,7 @@ export interface Surface {
   status: 'active' | 'archived';
   archivedReason?: string | null;
   archivedAt?: string | null;
-  components: { id: string; type?: string; bind?: string; props?: Record<string, unknown>; [k: string]: unknown }[];
+  components: { id: string; type?: string; bind?: string; props?: Record<string, any>; [k: string]: any }[];
   data: Record<string, unknown>;
   fieldRev: Record<string, number>;
 }

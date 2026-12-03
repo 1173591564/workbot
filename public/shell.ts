@@ -41,7 +41,10 @@ export function closeSettings() {
 }
 
 export async function saveSettings() {
-  const patch = {
+  const patch: {
+    baseUrl?: string; webSearch: boolean; readUrl: boolean; thinking: boolean;
+    safety: boolean; title: boolean; systemPrompt: string; apiKey?: string;
+  } = {
     baseUrl: els.baseUrlInput.value.trim() || undefined,
     webSearch: els.searchCheck.checked,
     readUrl: els.readUrlCheck.checked,

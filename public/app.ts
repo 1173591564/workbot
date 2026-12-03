@@ -234,7 +234,7 @@ function bindEvents() {
 
   /* 侧栏折叠 / 展开 */
   /** expanded: true 展开 / false 收起 / 不传则切换 */
-  function toggleSidebar(expanded) {
+  function toggleSidebar(expanded?) {
     if (window.innerWidth <= 820) {
       els.app.classList.toggle('mobile-open', expanded === undefined ? undefined : expanded);
       return;
@@ -297,7 +297,7 @@ function bindEvents() {
       return;
     }
     if (t.clientX <= 40 || t.clientX > window.innerWidth * 0.7) return;
-    for (let p = /** @type {HTMLElement|null} */ (e.target); p && p !== document.body; p = p.parentElement) {
+    for (let p = e.target as HTMLElement | null; p && p !== document.body; p = p.parentElement) {
       if (p.scrollWidth > p.clientWidth + 8 && p.scrollLeft > 4) return;
     }
     edgeSwipe = { x: t.clientX, id: t.identifier };
@@ -360,7 +360,7 @@ function bindEvents() {
     $('#btnToggleKey').textContent = isPw ? '隐藏' : '显示';
   });
   $('#btnTestKey').addEventListener('click', async () => {
-    const btn = $('#btnTestKey');
+    const btn = $<HTMLButtonElement>('#btnTestKey');
     const old = btn.textContent;
     btn.textContent = '测试中…';
     btn.disabled = true;
@@ -384,7 +384,7 @@ function bindEvents() {
 
   /* 消息操作（事件委托） */
   els.messages.addEventListener('click', async (e) => {
-    const copyBtn = e.target.closest('.copy-code');
+    const copyBtn = (e.target as Element).closest<HTMLElement>('.copy-code');
     if (copyBtn) {
       const code = copyBtn.closest('pre')?.querySelector('code')?.textContent || '';
       await copyText(code);
@@ -392,10 +392,10 @@ function bindEvents() {
       setTimeout(() => (copyBtn.textContent = '复制'), 1400);
       return;
     }
-    const actCopy = e.target.closest('.act-copy');
+    const actCopy = (e.target as Element).closest('.act-copy');
     if (actCopy) {
-      const msg = actCopy.closest('.msg');
-      const text = msg.querySelector('.prose')?.innerText || '';
+      const msg = actCopy.closest<HTMLElement>('.msg');
+      const text = msg.querySelector<HTMLElement>('.prose')?.innerText || '';
       await copyText(text);
       const label = actCopy.querySelector('.act-label');
       if (label) label.textContent = '已复制';
@@ -406,9 +406,9 @@ function bindEvents() {
       }, 1400);
       return;
     }
-    const actRegen = e.target.closest('.act-regen');
+    const actRegen = (e.target as Element).closest<HTMLElement>('.act-regen');
     if (actRegen) {
-      const msg = actRegen.closest('.msg');
+      const msg = actRegen.closest<HTMLElement>('.msg');
       const aid = msg?.dataset.id;
       if (!aid) { toast('这条回答还没保存，暂时不能重新生成', true); return; }
       if (state.streaming) { toast('正在生成，先停止再重试', true); return; }
@@ -422,9 +422,9 @@ function bindEvents() {
       send(qid);
       return;
     }
-    const actEdit = e.target.closest('.act-edit');
+    const actEdit = (e.target as Element).closest<HTMLElement>('.act-edit');
     if (actEdit) {
-      const msg = actEdit.closest('.msg');
+      const msg = actEdit.closest<HTMLElement>('.msg');
       const id = msg?.dataset.id;
       if (!id) {
         toast('这条提问还没保存，暂时不能编辑', true);
@@ -440,8 +440,8 @@ function bindEvents() {
 
   /* 双击提问也能进编辑 */
   els.messages.addEventListener('dblclick', (e) => {
-    const bubble = e.target.closest('.msg.user .bubble');
-    const id = bubble?.closest('.msg')?.dataset.id;
+    const bubble = (e.target as Element).closest<HTMLElement>('.msg.user .bubble');
+    const id = bubble?.closest<HTMLElement>('.msg')?.dataset.id;
     if (id && !state.streaming) startEdit(id);
   });
 
@@ -479,8 +479,8 @@ init();
 (function initAuthGate() {
   const gate = document.getElementById('authGate');
   if (!gate) return;
-  const input = /** @type {HTMLInputElement} */ (document.getElementById('authTokenInput'));
-  const btn = document.getElementById('authTokenBtn');
+  const input = document.getElementById('authTokenInput') as HTMLInputElement;
+  const btn = document.getElementById('authTokenBtn') as HTMLButtonElement;
   const submit = () => {
     const t = (input.value || '').trim();
     if (!t) return;

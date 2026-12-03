@@ -45,7 +45,7 @@ function ensureDom() {
     if (e.target.closest('.panel-collapse')) closePanel();
   });
   document.addEventListener('click', (e) => {
-    const t = /** @type {HTMLElement} */ (e.target);
+    const t = e.target as HTMLElement;
     if (!plusMenu.hidden && !t.closest('.panel-plus-menu') && !t.closest('.panel-plus')) {
       plusMenu.hidden = true;
     }

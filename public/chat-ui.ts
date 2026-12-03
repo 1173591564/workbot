@@ -292,10 +292,10 @@ export function paintBranches() {
       <span class="b-count"></span>
       <button class="b-next" type="button" aria-label="下一个版本">›</button>`;
     sw.querySelector('.b-count').textContent = `${info.index} / ${info.count}`;
-    sw.querySelector('.b-prev').disabled = info.index <= 1;
-    sw.querySelector('.b-next').disabled = info.index >= info.count;
+    sw.querySelector<HTMLButtonElement>('.b-prev').disabled = info.index <= 1;
+    sw.querySelector<HTMLButtonElement>('.b-next').disabled = info.index >= info.count;
     sw.addEventListener('click', (e) => {
-      const dir = e.target.closest('.b-prev') ? 'prev' : e.target.closest('.b-next') ? 'next' : null;
+      const dir = (e.target as Element).closest('.b-prev') ? 'prev' : (e.target as Element).closest('.b-next') ? 'next' : null;
       if (dir) switchBranch(m.id, dir);
     });
     // 提问没有 .msg-role（那是回答的标题行），挂到自己的 actions 区，否则编辑分支永远画不出切换器
@@ -361,7 +361,7 @@ export function addUserMessage(text, nodeId, files) {
     msg.querySelector('.msg-files')?.remove();
   }
   // 深度会话专属: 回退按钮(线性线程的"后悔药")
-  const rewindBtn = msg.querySelector('.act-rewind');
+  const rewindBtn = msg.querySelector<HTMLElement>('.act-rewind');
   if (state.deepLocked && nodeId) {
     rewindBtn.hidden = false;
     rewindBtn.addEventListener('click', async (e) => {
@@ -418,7 +418,7 @@ export function startEdit(nodeId) {
       <button class="edit-cancel" type="button">取消</button>
       <button class="edit-send" type="button">发送</button>
     </div>`;
-  const ta = bubble.querySelector('.edit-input');
+  const ta = bubble.querySelector<HTMLTextAreaElement>('.edit-input');
   ta.value = m.content;
   const grow = () => { ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight, 300) + 'px'; };
   ta.addEventListener('input', grow);
@@ -513,13 +513,13 @@ export function addAssistantMessage(text = '', reasoning = '', tools = [], model
   els.messages.append(msg);
 
   const prose = msg.querySelector('.prose');
-  const processBox = msg.querySelector('.process-box');
+  const processBox = msg.querySelector<HTMLElement>('.process-box');
   const processHead = processBox.querySelector('.process-head');
   const processTitle = processBox.querySelector('.p-title');
   const processMeta = processBox.querySelector('.p-meta');
   const processMore = processBox.querySelector('.p-more');
-  const toolStack = processBox.querySelector('.tool-stack');
-  const reasoningEl = processBox.querySelector('.reasoning');
+  const toolStack = processBox.querySelector<HTMLElement>('.tool-stack');
+  const reasoningEl = processBox.querySelector<HTMLElement>('.reasoning');
   const reasoningHead = reasoningEl.querySelector('.reasoning-head');
   const reasoningBody = reasoningEl.querySelector('.reasoning-body');
   const reasoningMore = reasoningEl.querySelector('.r-more');
@@ -660,7 +660,7 @@ export function addAssistantMessage(text = '', reasoning = '', tools = [], model
       });
       renderSourcesTrigger(sourcesSlot, sources, nodeId);
     }
-    if (!state.streaming || api._done) prose.querySelector('.caret-blink')?.remove();
+    if (!state.streaming || (api as { _done?: boolean })._done) prose.querySelector('.caret-blink')?.remove();
   }
 
   if (reasoning) {
@@ -813,7 +813,7 @@ export function renderSourcesTrigger(slot, sources, nodeId = null) {
   slot.append(btn);
 }
 
-export function addToolCard(stack, tool = {}) {
+export function addToolCard(stack: HTMLElement, tool: { tool?: string; label?: string; status?: string; ms?: number; items?: any; content?: string; error?: string; page?: any } = {}) {
   const card = el('div', 'tool-card');
   const head = el('button', 'tool-head');
   head.type = 'button';

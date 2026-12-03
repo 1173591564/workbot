@@ -79,7 +79,7 @@ function renderInline(text) {
 
   // 数学公式也先挖出来占位，避免 * ^ _ 被当成强调
   const maths = [];
-  const grabMath = (re, d) => {
+  const grabMath = (re: RegExp, d?: number) => {
     s = s.replace(re, (m, tex) => {
       maths.push({ raw: m, tex, d: !!d });
       return `${SOH}${maths.length - 1}${SOH}`;

@@ -5,7 +5,7 @@ export function authToken() {
   return localStorage.getItem('ds.token') || '';
 }
 
-export function authHeaders(extra = {}) {
+export function authHeaders(extra: Record<string, string> = {}) {
   const t = authToken();
   return t ? { ...extra, Authorization: 'Bearer ' + t } : extra;
 }
@@ -15,10 +15,10 @@ export function showAuthGate() {
   if (gate) gate.hidden = false;
 }
 
-export async function api(path, opts = {}) {
+export async function api(path: string, opts: RequestInit & { headers?: Record<string, string> } = {}) {
   const res = await fetch(path, {
     ...opts,
-    headers: authHeaders({ 'Content-Type': 'application/json', ...(opts.headers || {}) }),
+    headers: authHeaders({ 'Content-Type': 'application/json', ...((opts.headers || {}) as Record<string, string>) }),
   });
   if (res.status === 401) {
     showAuthGate();
@@ -26,8 +26,7 @@ export async function api(path, opts = {}) {
   }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    /** @type {Error & {status?: number}} */
-    const err = new Error(data.error || `HTTP ${res.status}`);
+    const err: Error & { status?: number } = new Error(data.error || `HTTP ${res.status}`);
     err.status = res.status;   // 调用方要按状态码分流（404 = 东西没了）
     throw err;
   }

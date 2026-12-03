@@ -60,10 +60,13 @@
 - **坑: 不带 PLAYWRIGHT_MODULE 跑,浏览器测试静默 skip——pass 数字照样绿**。判门禁先看 skipped=0,上次"29 pass"实际是 7 个浏览器测试全跳过的假绿灯
 - 文件引擎兜底路径: `ORM_ENGINE=file` 环境变量会穿透到子进程 server,整套 surface 测试可在兜底引擎下重跑
 
-## 类型检查(2026-12 上线,零构建 JSDoc 路线)
+## TypeScript 工作流(2026-12-03 全量转换落地)
 
-- `npm run typecheck`(tsc --noEmit checkJs)——**门禁要求零错误**,新代码不许引入新错
-- 共享契约在 lib/types.js(SSE 事件联合/领域形状);外链脚本全局在 public/globals.d.ts
-- 发射端 send 闭包已标注 ServerEvent,改动 SSE 载荷形状会前后端同时报错——这是设计目的不是噪音
-- 运行时零依赖不变: typescript/@types/node 纯 devDep,node 直接跑 JS,部署管线不含构建步骤
-- 严格度现状 strict=false;TS6 默认偏严格,别手贱开 strict 再关掉——棘轮方向是逐目录收紧
+- **源码是 .ts,`.js` 是 tsc 发射产物**——lib/public/server 全部 TypeScript,零错误门禁。改代码只动 .ts,永远不要手改 .js(会被下次编译覆盖)
+- 工作循环: 改 .ts → `npm run build`(或 `npm run dev` 挂 watch)→ 测试跑在发射的 .js 上
+- `npm run typecheck` = 纯检查不发射;**门禁要求零错误**
+- 发射产物已被 gitignore(`/lib/**/*.js`、`/public/**/*.js`、`/server.js`)——**部署前必须先 `npm run build`**,拷的是产物不是源
+- 共享契约在 lib/types.ts(SSE 事件联合/领域形状);发射端 send 闭包已标注 ServerEvent,改动 SSE 载荷形状前后端同时报错——设计目的不是噪音
+- 转换期教训: `.ts` 文件里 JSDoc `@type` 强转**不生效**,要用原生 `as`;noop-init 家族(`let f = () => {}` 后赋真值)必须显式标注函数类型
+- 运行时零依赖不变: typescript/@types/node 纯 devDep,node 跑的是编译后的 JS
+- 严格度现状 strict=false;棘轮方向是逐目录收紧(lib/ 优先,public/ 的 DOM 密集区最后)

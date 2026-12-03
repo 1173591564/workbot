@@ -12,7 +12,7 @@
 import { formatValue, getPath, isPathRef, setPath, validValue, LIMITS } from './surface-contract.js';
 import { hooks } from './store.js';
 
-const el = (tag, cls, text) => {
+const el = <K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: string): HTMLElementTagNameMap[K] => {
   const n = document.createElement(tag);
   if (cls) n.className = cls;
   if (text !== undefined) n.textContent = text;
@@ -71,10 +71,8 @@ function createInput(c, ctx) {
   let read;
   let write;
   let focused;
-  /** @type {(v: boolean) => void} */
-  let disable = () => {};
-  /** @type {(data: object) => void} */
-  let renderOptions = () => {};
+  let disable: (v: boolean) => void = () => {};
+  let renderOptions: (data: object) => void = () => {};
   let paintChoice = () => {};
 
   // 输入框里的文字和「服务端值的文本形式」一样时不算改动（服务端可能是数字/布尔）
@@ -365,7 +363,7 @@ th{color:var(--text-dim);font-weight:500;font-size:12.5px}
 /* 主题切换时给所有活着的岛重推一次状态——壳在派发前会把 data-theme 应用到文档根，
    岛上的令牌变量随之换色。岛断开连接后自行从登记表里移除（见 sendState）。 */
 let expandedSurfaceId = null;
-const liveIslandSyncs = new Set();
+const liveIslandSyncs = new Set<() => void>();
 new MutationObserver(() => {
   for (const sync of [...liveIslandSyncs]) sync();
 }).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
@@ -557,7 +555,7 @@ function createComponent(c, ctx) {
 
 const withDrafts = (snapshot, drafts) => {
   const data = JSON.parse(JSON.stringify(snapshot.data));
-  for (const [path, draft] of Object.entries(drafts)) setPath(data, path, draft.value);
+  for (const [path, draft] of Object.entries(drafts) as [string, { value: any }][]) setPath(data, path, draft.value);
   return data;
 };
 
@@ -617,7 +615,7 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
 
   // 脚本岛的消息都进 window：每个视图只挂一个共享监听器，按 iframe 分发给各岛。
   // 岛handler自己校验 e.source；frame 不连了自我注销（见 createScriptIsland）
-  const islands = new Set();
+  const islands = new Set<(e: MessageEvent) => void>();
   const onMessage = (e) => {
     for (const h of [...islands]) h(e);
   };
@@ -669,7 +667,7 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
   function renderChrome() {
     // 内联只是入口卡：正文、交互、冲突选边全部只在展开面板里发生。
     // 有冲突时入口卡给警告——用户点进面板再做决策。
-    const clashCount = Object.values(currentDrafts).filter((d) => d?.conflict).length;
+    const clashCount = (Object.values(currentDrafts) as { conflict?: any }[]).filter((d) => d?.conflict).length;
     compact.classList.toggle('has-clash', clashCount > 0);
     compactText.textContent = clashCount
       ? `${clashCount} 处冲突待选择 · ${countsSummary}`
@@ -729,7 +727,7 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
   }
 
   /** 只有草稿变了（用户打字）：只动这一个路径，不重算整份数据 */
-  function setDrafts(nextDrafts, path) {
+  function setDrafts(nextDrafts, path?) {
     currentDrafts = nextDrafts;
     if (path) {
       const value = nextDrafts[path] ? nextDrafts[path].value : getPath(current.data, path);
@@ -785,11 +783,11 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
   expandBtn.addEventListener('click', () => setExpanded(!expanded));
   compact.addEventListener('click', () => setExpanded(true));
   head.addEventListener('click', (e) => {
-    if (!e.target.closest('.surface-expand')) setExpanded(true);
+    if (!(e.target as Element).closest('.surface-expand')) setExpanded(true);
   });
   // 收起态整个面板都是入口（预览区 pointer-events 已关，点击落到这里）
   root.addEventListener('click', (e) => {
-    if (!expanded && !e.target.closest('.surface-expand')) setExpanded(true);
+    if (!expanded && !(e.target as Element).closest('.surface-expand')) setExpanded(true);
   });
   const onKey = (e) => { if (e.key === 'Escape' && expanded) setExpanded(false); };
   document.addEventListener('keydown', onKey);

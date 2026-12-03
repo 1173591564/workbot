@@ -8,12 +8,12 @@ export function applyAccurateCV() {
   if (w !== cvWidth) {
     cvWidth = w;
     for (const k in cvHeights) delete cvHeights[k];
-    els.messages.querySelectorAll('.msg.cv').forEach((n) => {
+    els.messages.querySelectorAll<HTMLElement>('.msg.cv').forEach((n) => {
       n.classList.remove('cv');
       n.style.containIntrinsicSize = '';
     });
   }
-  const nodes = els.messages.querySelectorAll('.msg[data-id]');
+  const nodes = els.messages.querySelectorAll<HTMLElement>('.msg[data-id]');
   for (const n of nodes) {
     const h = Math.round(n.getBoundingClientRect().height);
     if (h > 0) cvHeights[n.getAttribute('data-id')] = h;
@@ -31,7 +31,7 @@ export function applyAccurateCV() {
 
 export function updateSendState() {
   const has = els.input.value.trim().length > 0 || state.attachments.some((f) => f.fileId && !f.error);
-  els.btnSend.disabled = state.streaming ? false : !has;
+  (els.btnSend as HTMLButtonElement).disabled = state.streaming ? false : !has;
   els.btnSend.classList.toggle('stop', state.streaming);
   els.btnSend.title = state.streaming ? '停止生成' : '发送';
 }
@@ -73,7 +73,7 @@ export function anchorQuestion(msgEl) {
 export function updateAnchorSpacer() {
   if (!ui.streamAnchor) return;
   const sc = els.scroll;
-  let sp = els.messages.querySelector('.stream-spacer');
+  let sp = els.messages.querySelector<HTMLElement>('.stream-spacer');
   if (!sp) {
     sp = document.createElement('div');
     sp.className = 'stream-spacer';

@@ -53,7 +53,7 @@ function bridge(parentOrigin) {
   const form = document.getElementById('artifact-fields');
   const post = (type, data) => parent.postMessage({ type, ...data }, parentOrigin);
   document.getElementById('artifact-review').addEventListener('click', (event) => {
-    const f = /** @type {HTMLFormElement} */ (form);
+    const f = form as HTMLFormElement;
     if (!event.isTrusted || !HTMLFormElement.prototype.reportValidity.call(f)) return;
     post('artifact-review', { fields: [...new FormData(f)] });
   });

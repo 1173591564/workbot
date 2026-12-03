@@ -108,7 +108,7 @@ export function clearDrafts(surfaceId) {
 /** 草稿叠在快照上的「有效数据」：展示组件和动作参数都按它算 */
 export function effectiveData(snapshot, drafts = read(snapshot.surfaceId)) {
   const data = JSON.parse(JSON.stringify(snapshot.data));
-  for (const [path, draft] of Object.entries(drafts)) setPath(data, path, draft.value);
+  for (const [path, draft] of Object.entries(drafts) as [string, { value: any }][]) setPath(data, path, draft.value);
   return data;
 }
 
@@ -151,5 +151,5 @@ export function resolveConflict(surfaceId, snapshot, path, choice) {
 
 /** 动作请求里要带的草稿列表 */
 export function draftList(drafts) {
-  return Object.entries(drafts).map(([path, d]) => ({ path, value: d.value, baseRev: d.baseRev }));
+  return (Object.entries(drafts) as [string, { value: any; baseRev: number }][]).map(([path, d]) => ({ path, value: d.value, baseRev: d.baseRev }));
 }

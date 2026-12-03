@@ -99,14 +99,17 @@ export function renderAttachments() {
 
 const MAX_UPLOAD = 100 * 1024 * 1024;
 
-export async function addFiles(fileList) {
+export async function addFiles(fileList: FileList | File[]) {
   for (const file of Array.from(fileList)) {
     if (!file) continue;
     if (file.size > MAX_UPLOAD) {
       toast(`「${file.name}」超过 100MB，官方接口收不了`, true);
       continue;
     }
-    const item = { name: file.name, size: file.size, purpose: purposeFor(file.name, file.type), uploading: true };
+    const item: {
+      name: string; size: number; purpose: string; uploading: boolean;
+      fileId?: string; image?: string; imageTooBig?: boolean; error?: string;
+    } = { name: file.name, size: file.size, purpose: purposeFor(file.name, file.type), uploading: true };
     state.attachments.push(item);
     renderAttachments();
     try {
@@ -142,7 +145,7 @@ export async function addFiles(fileList) {
 }
 
 /** 图片等比压到 1600px 内并转 JPEG，避免 base64 撑爆请求体（服务端上限 2MB） */
-export function shrinkImage(file, maxSpan = 1600, quality = 0.86) {
+export function shrinkImage(file: File, maxSpan = 1600, quality = 0.86): Promise<string | null> {
   return new Promise((resolve) => {
     if (!/^image\/(jpeg|png|webp)$/.test(file.type || '')) return resolve(null);
     if (typeof createImageBitmap !== 'function') return resolve(null);
@@ -168,10 +171,10 @@ export function shrinkImage(file, maxSpan = 1600, quality = 0.86) {
   });
 }
 
-export function fileToDataUrl(file) {
+export function fileToDataUrl(file: File): Promise<string | null> {
   return new Promise((resolve) => {
     const r = new FileReader();
-    r.onload = () => resolve(r.result);
+    r.onload = () => resolve(typeof r.result === 'string' ? r.result : null);
     r.onerror = () => resolve(null);
     r.readAsDataURL(file);
   });
@@ -358,7 +361,7 @@ export async function send(regenNodeId = null, artifactResponse = null) {
           // 服务端已经把这句提问写进消息树，前端补上 id 当作分支锚点
           if (evt.id) {
             localUser.id = evt.id;
-            localUser.parentId = evt.parentId || null;
+            (localUser as { parentId?: string | null }).parentId = evt.parentId || null;
             if (userMsg) userMsg.dataset.id = evt.id;
           }
           break;

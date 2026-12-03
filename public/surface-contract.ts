@@ -59,12 +59,11 @@ const SENSITIVE_RE = /密码|口令|验证码|动态码|校验码|令牌|密钥|
 /* 基础工具                                                             */
 /* ------------------------------------------------------------------ */
 
-const isPlainObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+const isPlainObject = (v: unknown): v is Record<string, any> => v !== null && typeof v === 'object' && !Array.isArray(v);
 const clone = (v) => (v === undefined ? v : JSON.parse(JSON.stringify(v)));
-/** @type {(v: unknown, max?: number) => boolean} */
-const literalText = (v, max = LIMITS.propText) => typeof v === 'string' && v.length <= max;
+const literalText = (v: unknown, max: number = LIMITS.propText): boolean => typeof v === 'string' && v.length <= max;
 /** 只有一个 path 键的对象：{"path": "/a"} */
-export const isPathRef = (v) => isPlainObject(v) && Object.keys(v).length === 1 && parsePath(v.path) !== null;
+export const isPathRef = (v: unknown): v is { path: string } => isPlainObject(v) && Object.keys(v).length === 1 && parsePath(v.path) !== null;
 
 /** JSON Pointer → 键数组；非法路径（空键、原型链键）返回 null */
 export function parsePath(path) {
@@ -239,7 +238,7 @@ export function normalizeComponent(raw) {
   if (!isPlainObject(raw)) return null;
   const { id, type } = raw;
   if (typeof id !== 'string' || !ID_RE.test(id) || typeof type !== 'string' || !TYPE_SET.has(type)) return null;
-  const c = { id, type };
+  const c: { id: string; type: string; [k: string]: any } = { id, type };
 
   switch (type) {
     case 'Column':
@@ -544,7 +543,7 @@ export function applyPatch(surface, patch) {
     else if (!byId.has(id)) warnings.push(`要删除的组件不存在：${id}`);
     else byId.delete(id);
   }
-  const merged = [...byId.values()];
+  const merged = [...byId.values()] as { id: string; type: string; children?: string[]; [k: string]: any }[];
   for (const c of merged) {
     if (c.children) c.children = c.children.filter((k) => byId.has(k) && k !== 'root');
   }
@@ -621,7 +620,7 @@ export function mergeDrafts(drafts, snapshot) {
     if (!isPlainObject(draft) || !('value' in draft)) continue;
     const serverRev = snapshot.fieldRev?.[path] || 0;
     const serverValue = getPath(snapshot.data, path);
-    const d = { value: draft.value, baseRev: Number.isInteger(draft.baseRev) ? draft.baseRev : 0 };
+    const d: { value: any; baseRev: number; conflict?: { value: any; rev: number } } = { value: draft.value, baseRev: Number.isInteger(draft.baseRev) ? draft.baseRev : 0 };
     if (serverRev > d.baseRev) {
       if (deepEqual(d.value, serverValue)) continue;
       d.conflict = { value: serverValue === undefined ? null : serverValue, rev: serverRev };
