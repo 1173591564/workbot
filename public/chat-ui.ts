@@ -70,6 +70,11 @@ export function renderSessionList() {
           state.surfaceFlashes.clear();
           stopAllSurfacePolls();
           state.browserPreview = null;
+          // 深度态必须一并重置——否则 deepLocked 泄漏到下一段对话,
+          // 普通新聊天被强制执行分钟级深度任务（对比 newSession 全量清理）
+          state.deepLocked = false;
+          hooks.untrackDeepRun();
+          hooks.syncDeepUI();
           LS.set('sessionId', null);
           renderMessages();   // 统一清理入口——见 newSession 同款注释
         }
@@ -719,6 +724,9 @@ export function applyAnnotations(container, anns, raw, onOpenSource) {
   for (const rawCite of anns || []) {
     const c = normCite(rawCite);
     if (!c) continue;
+    // 非 http(s) 来源不占号——references 面板同口径过滤,
+    // 否则两边编号错一位,正文角标与面板卡片指向不同来源
+    if (!/^https?:\/\//i.test(c.url)) continue;
     if (!seen.has(c.url)) {
       seen.set(c.url, sources.length + 1);
       sources.push(c);

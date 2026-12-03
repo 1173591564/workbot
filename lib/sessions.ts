@@ -52,12 +52,14 @@ export function findNode(session: SessionTree | null | undefined, nodeId: string
 export function pathOf(session: SessionTree | null | undefined, leafId: string | null | undefined = session?.leafId) {
   if (!session) return [];
   const out = [];
+  // Set 环检测取代计数 guard——5000 的硬顶会截断合法长会话,
+  // 而环链数据（导入可带入）在 guard 耗尽前会复制出几千条重复节点放大输出
+  const seen = new Set();
   let cur = findNode(session, leafId);
-  let guard = 0;
-  while (cur && guard < 5000) {
+  while (cur && !seen.has(cur.id)) {
+    seen.add(cur.id);
     out.push(cur);
     cur = cur.parentId ? findNode(session, cur.parentId) : null;
-    guard += 1;
   }
   return out.reverse();
 }
@@ -73,19 +75,47 @@ export function siblingsOf(session, node) {
 /** 从某个节点一路往下走，始终选最新的子节点，得到该分支的末端 */
 export function deepestLeaf(session, nodeId) {
   let cur = findNode(session, nodeId);
-  let guard = 0;
-  while (cur && guard < 5000) {
+  const seen = new Set();
+  while (cur && !seen.has(cur.id)) {
+    seen.add(cur.id);
     const kids = session.nodes
       .filter((n) => n.parentId === cur.id)
       .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
     if (!kids.length) break;
     cur = kids[kids.length - 1];
-    guard += 1;
   }
   return cur ? cur.id : nodeId;
 }
 
 /* ---------------- 会话 CRUD ---------------- */
+
+/** 导入前的树完整性校验：坏树入库后是永久性的不可达/错乱——
+    悬空 parentId 截断历史、环链卡死遍历、悬空 leafId 让会话显示为空。
+    返回错误描述或 null。 */
+export function validateSessionTree(nodes, leafId) {
+  const ids = new Set();
+  for (const n of nodes) {
+    if (ids.has(n.id)) return `节点 id 重复：${n.id}`;
+    ids.add(n.id);
+  }
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+  for (const n of nodes) {
+    if (n.parentId && !ids.has(n.parentId)) return `节点 ${n.id} 的 parentId 指向不存在的节点`;
+  }
+  // 环检测：沿 parent 链回走,Set 判重——环链会让 pathOf 复制放大、
+  // buildDeepPrompt 永久循环
+  for (const n of nodes) {
+    const seen = new Set();
+    let cur: typeof n | null | undefined = n;
+    while (cur) {
+      if (seen.has(cur.id)) return `parent 链成环（经过 ${cur.id}）`;
+      seen.add(cur.id);
+      cur = cur.parentId ? byId.get(cur.parentId) : null;
+    }
+  }
+  if (!leafId || !ids.has(leafId)) return 'leafId 缺失或指向不存在的节点';
+  return null;
+}
 
 /** 批量导入旧安卓端会话：按 id 去重，合并后按 updatedAt 重排。
  *  格式同源（nodes 树 + leafId），只做防御性规范化，不做结构转换。 */
@@ -95,8 +125,11 @@ export function importSessions(incoming) {
   const now = Date.now();
   let imported = 0;
   let skipped = 0;
+  let rejected = 0;
   for (const raw of list) {
     if (!raw || typeof raw.id !== 'string' || have.has(raw.id)) { skipped += 1; continue; }
+    // 会话 id 受路由 [\w-]+ 约束——此外的字符导进来也是永远不可寻址的死数据
+    if (!/^[\w-]+$/.test(raw.id)) { rejected += 1; console.warn(`[import] 拒绝非法会话 id：${raw.id.slice(0, 40)}`); continue; }
     const nodes = (Array.isArray(raw.nodes) ? raw.nodes : [])
       .filter((n) => n && typeof n.id === 'string' && (n.role === 'user' || n.role === 'assistant'))
       .map((n) => ({
@@ -115,6 +148,13 @@ export function importSessions(incoming) {
         createdAt: typeof n.createdAt === 'number' ? n.createdAt : (raw.updatedAt || now),
       }));
     if (!nodes.length) { skipped += 1; continue; }
+    // 树完整性是入库硬门槛——规范化只修形状,修不了悬空引用与环
+    const treeErr = validateSessionTree(nodes, typeof raw.leafId === 'string' ? raw.leafId : null);
+    if (treeErr) {
+      rejected += 1;
+      console.warn(`[import] 拒绝坏树会话 ${raw.id}：${treeErr}`);
+      continue;
+    }
     store.sessions.push({
       id: raw.id,
       title: String(raw.title || '旧对话').slice(0, 80),
@@ -137,7 +177,7 @@ export function importSessions(incoming) {
     });
     evictOverflow();
   }
-  return { imported, skipped };
+  return { imported, skipped, rejected };
 }
 
 /** 全量导出（含节点树）。给 /api/export 与工作台快照一起打包。 */

@@ -70,3 +70,12 @@
 - 转换期教训: `.ts` 文件里 JSDoc `@type` 强转**不生效**,要用原生 `as`;noop-init 家族(`let f = () => {}` 后赋真值)必须显式标注函数类型
 - 运行时零依赖不变: typescript/@types/node 纯 devDep,node 跑的是编译后的 JS
 - 严格度现状 strict=false;棘轮方向是逐目录收紧(lib/ 优先,public/ 的 DOM 密集区最后)
+
+## 全量业务审计耐久结论(2026-12,30+ 修复落地后)
+
+- **脚本岛不是数据保密边界**: `navigate-to` CSP 从未被任何浏览器实现(Chromium 已删),客人与宿主同 realm——`document.defaultView.Event.prototype.preventDefault` 原型污染可稳定绕过导航拦截,`wb.onState` 收到的 data+草稿都可能出网。设计含义: 凡送进脚本岛的数据按"可外泄"对待;动作 fireAction 无用户手势要求,零点击可发草稿到 hermes。架构级修复(按路径最小下发/用户激活证明)未做,见审计报告
+- **导入信任边界已设防**: sessions 树完整性校验(环/悬空/重复 id)+surface 过 normalizeComponent 全契约,坏数据拒绝入库;id 字符集受路由 `[\w-]+` 约束
+- **深度会话线性是服务端契约**: hermesId 绑定会话拒绝非 deep 消息(400);绑定/播种标记延迟到流真正启动才落库——连接级失败重试仍能播种
+- **容量淘汰语义**: 受害者按 updatedAt 升序,deepRuns 中会话受保护(evictionProtected),级联走 onSessionDrop 钩子
+- **流终止状态机**: 无 finish_reason 且无 [DONE] 的干净 EOF = 截断不是完成(hermes/deepseek/动作 SSE 三处同构);hermes finish_reason=error/cancelled 是显式失败非成功
+- **写穿透架构的纪律**: 内存变异必须显式落盘(updateNodeContent 等),flush() 是空函数;嵌套事务毒药语义——内层失败被吞最外层也回滚

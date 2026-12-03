@@ -179,7 +179,9 @@ export async function handleSessions(req, res, { pathname, method }) {
         const removed = truncatePathFrom(id, targetId);
         if (!removed.length) throw new UserError('回退锚点无效', 404);
         // 线程换代: cb-<sid> → cb-<sid>-rN,旧线程封存为只读遗迹
-        const base = s.hermesId.replace(/-r\d+$/, '');
+        // base 由会话 id 确定性生成——从 hermesId 字符串反推会把
+        // 合法会话 id 的尾部（如 demo-r1）误当版本号剥掉,换代失效
+        const base = `cb-${id}`;
         const gen = (s.hermesGen || 0) + 1;
         updateSession(id, { hermesId: `${base}-r${gen}`, hermesGen: gen, forceHermes: true, deepSeedPending: true });
         // 被回退掉的消息上的工作台随之归档（含还在排队的动作）

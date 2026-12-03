@@ -435,7 +435,8 @@ function createScriptIsland(c, ctx) {
       if (!validValue(d.value) || JSON.stringify(d.value ?? null).length > LIMITS.text) return;
       ctx.onDraft(d.path, d.value);
     } else if (d.type === 'action') {
-      if (typeof d.name !== 'string' || !c.actions || !(d.name in c.actions)) return;
+      // hasOwnProperty 而非 in——'constructor' 借原型链就能冒充已声明动作
+      if (typeof d.name !== 'string' || !c.actions || !Object.prototype.hasOwnProperty.call(c.actions, d.name)) return;
       if (ctx.getSnapshot().status !== 'active') return;
       ctx.onAction({ action: d.name, id: c.id, script: true, payload: d.payload });
     } else if (d.type === 'resize') {

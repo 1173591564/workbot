@@ -67,8 +67,11 @@ export function shortUrl(u = '') {
 export function buildDeepPrompt(session, userNode, text, firstDeep) {
   if (!firstDeep && !session.deepSeedPending) return text;
   const path = [];
+  // Set 环检测：导入可带入环链 parentId——无保护回走会永久循环卡死事件循环
+  const seen = new Set();
   let cur = userNode?.parentId ? findNode(session, userNode.parentId) : null;
-  while (cur) {
+  while (cur && !seen.has(cur.id)) {
+    seen.add(cur.id);
     path.unshift(cur);
     cur = cur.parentId ? findNode(session, cur.parentId) : null;
   }
@@ -258,8 +261,17 @@ export async function runDeepTurn({ session, userNode, prompt, browserPreview = 
   // 回退后的第一轮要把逐字稿播种进新线程——必须在清掉 deepSeedPending 之前判断
   const firstDeep = !session.hermesId;
   const seeded = buildDeepPrompt(session, userNode, prompt, firstDeep || !!session.deepSeedPending);
-  if (firstDeep) updateSession(sessionId, { hermesId: `cb-${sessionId}` });
-  if (session.deepSeedPending) updateSession(sessionId, { deepSeedPending: false });
+  const hermesIdForRun = session.hermesId || `cb-${sessionId}`;
+  // 绑定/播种标记只在流真正启动后落库——连接级失败时 hermes 线程根本不存在,
+  // 提前落库会让重试不再播种：新线程从零上下文开局,播种设计在恰恰最需要
+  // 重试的场景失效。流启动=hermes 已接受请求,此时落库才是事实陈述
+  let bindingPersisted = false;
+  const persistBinding = () => {
+    if (bindingPersisted) return;
+    bindingPersisted = true;
+    if (firstDeep) updateSession(sessionId, { hermesId: hermesIdForRun });
+    if (session.deepSeedPending) updateSession(sessionId, { deepSeedPending: false });
+  };
 
   let content = '';
   let reasoning = '';
@@ -268,6 +280,7 @@ export async function runDeepTurn({ session, userNode, prompt, browserPreview = 
   const toolLog = [];   // 前端工具卡的持久化摘要
 
   const emitFn = (evt) => {
+    persistBinding();   // 任何流事件都证明 hermes 已接受请求
     if (evt.type === 'content') {
       content += evt.text;
       run.content = content;
@@ -304,11 +317,12 @@ export async function runDeepTurn({ session, userNode, prompt, browserPreview = 
   try {
     result = await chatDeep({
       text: seeded,
-      hermesSessionId: session.hermesId,
+      hermesSessionId: hermesIdForRun,
       browserPreview,
       signal,
       emit: emitFn,
     });
+    persistBinding();   // 空流边缘：成功完成本身也证明线程存在
     send({ type: 'done', usage: result.usage, finishReason: result.finishReason });
   } catch (err) {
     streamError = err;

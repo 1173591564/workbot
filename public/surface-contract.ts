@@ -670,7 +670,7 @@ export function validateActionRequest(body, surface) {
   // 动作有两个来源：Button（声明 context，服务端重解析）和 Script 脚本岛
   // （声明在 actions 里，没有 context——用户输入走 payload 和草稿，二者都按用户输入对待）
   const buttons = surface.components.filter((c) => c.type === 'Button' && c.action === action);
-  const scripts = surface.components.filter((c) => c.type === 'Script' && c.actions && action in c.actions);
+  const scripts = surface.components.filter((c) => c.type === 'Script' && c.actions && Object.prototype.hasOwnProperty.call(c.actions, action));
   if (!buttons.length && !scripts.length) return fail('这个工作台没有声明该动作');
   let button = null;
   let script = null;

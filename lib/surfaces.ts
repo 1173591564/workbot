@@ -22,7 +22,7 @@
 
 import fs from 'node:fs';
 import crypto from 'node:crypto';
-import { applyPatch, normalizePatch, normalizeSurface, previewValue } from '../public/surface-contract.js';
+import { applyPatch, normalizeComponent, normalizePatch, normalizeSurface, previewValue, validateGraph } from '../public/surface-contract.js';
 import { getDb, putSurface, loadSurfacesFromDb } from './orm/index.js';
 
 const REVISIONS_KEPT = 50;
@@ -303,7 +303,28 @@ export class SurfaceStore {
       if (!isPlainObject(raw) || !SURFACE_ID_RE.test(raw.id) || !isPlainObject(raw.data) ||
           !Array.isArray(raw.components) || !Array.isArray(raw.actions)) continue;
       if (this.cache.has(raw.id)) continue;
+      // 导入绕过创建路径的校验会持久化破坏性 surface：组件环让渲染栈溢出、
+      // null 组件/动作让访问直接抛错、敏感输入绕过凭据收集禁令。
+      // 合法导出本就是 normalizeComponent 的产物——重放校验是恒等变换,不损失合法数据
+      if (raw.actions.some((a) => !isPlainObject(a) || typeof a.state !== 'string')) {
+        console.warn(`[import] 拒绝坏工作台 ${raw.id}：动作条目形状无效`);
+        continue;
+      }
       const s = JSON.parse(JSON.stringify(raw));
+      const normalized = [];
+      let bad = null;
+      for (const c of s.components) {
+        const n = normalizeComponent(c);
+        if (!n) { bad = '组件无效或违反输入组件契约'; break; }
+        normalized.push(n);
+      }
+      if (!bad) {
+        const graph = validateGraph(normalized);
+        if (graph.errors.length) bad = graph.errors[0];
+        else if (!graph.components.length) bad = '组件图无效';
+        else s.components = graph.components;
+      }
+      if (bad) { console.warn(`[import] 拒绝坏工作台 ${raw.id}：${bad}`); continue; }
       for (const a of s.actions) {
         if (a.state === 'running' || a.state === 'queued') {
           a.state = 'unverified';

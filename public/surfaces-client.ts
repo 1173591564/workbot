@@ -209,6 +209,7 @@ export async function readSurfaceStream(res, surfaceId, ctrl) {
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buf = '';
+  let sawActionEnd = false;
   let lastAt = Date.now();
   const watchdog = setInterval(() => {
     if (Date.now() - lastAt > SURFACE_STALL_MS) ctrl.abort();
@@ -233,10 +234,14 @@ export async function readSurfaceStream(res, surfaceId, ctrl) {
           } catch {
             continue;
           }
+          if (evt.type === 'action_end') sawActionEnd = true;
           handleSurfaceEvent(evt, surfaceId);
         }
       }
     }
+    // 干净 EOF 但没见到终态事件——这是代理/移动网络掉线,不是完成：
+    // 抛错走调用方的断线恢复（轮询对账）,否则界面永远卡在执行中
+    if (!sawActionEnd) throw new Error('连接中断：未收到动作终态');
   } finally {
     clearInterval(watchdog);
   }
@@ -303,8 +308,12 @@ export function stopAllSurfacePolls() {
 
 export async function pollSurface(surfaceId) {
   if (state.surfaceRuns.has(surfaceId)) return;   // 流还活着，轮询只是兜底
+  const ownerSession = state.sessionId;
   try {
     const { surface, running } = await api(`/api/surfaces/${surfaceId}`);
+    // 在途期间切了会话/新建会话：旧 surface 的一切后续动作都必须丢弃——
+    // 不得重启轮询、写 flash 或刷新新会话的界面
+    if (state.sessionId !== ownerSession || surface.sessionId !== state.sessionId) return;
     const local = state.surfaces.get(surfaceId);
     const wasBusy = local ? surfaceBusy(local) : false;
     // 断线期间服务端可能已经受理并跑完了动作：本地不知道的动作/版本也算「有变化」

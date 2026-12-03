@@ -52,6 +52,12 @@ function indexToolItems(tools) {
 /** 正文内联链接：markdown 链接 + 裸 URL，按出现顺序去重，各自带上所在行当上下文 */
 export function parseInlineRefs(content) {
   const text = String(content || '');
+  // 代码区不参与引用扫描：围栏块/行内代码里的 URL（安装命令、示例、注释）
+  // 不支撑任何论述,进面板就是数据源污染。等长掩码替换——索引保持稳定,
+  // 上下文提取仍用原文
+  const masked = text
+    .replace(/```[\s\S]*?(?:```|$)/g, (m) => ' '.repeat(m.length))
+    .replace(/`[^`\n]*`/g, (m) => ' '.repeat(m.length));
   const seen = new Map();
   const out = [];
   const push = (url, linkText, index) => {
@@ -81,9 +87,9 @@ export function parseInlineRefs(content) {
   // 图片语法 ![..](..) 不是引用——前面的 ! 会把链接位挤掉一个字符，单独排除。
   const MD = /\[([^\]]*)\]\((https?:[^)\s]+)\)|(^|[\s(（>：:])((?:https?:\/\/)[^\s<)）\]]+)/g;
   let m;
-  while ((m = MD.exec(text))) {
+  while ((m = MD.exec(masked))) {
     if (m[2]) {
-      if (m.index > 0 && text[m.index - 1] === '!') continue;   // 图片，不是引用
+      if (m.index > 0 && masked[m.index - 1] === '!') continue;   // 图片，不是引用
       push(m[2], (m[1] || '').trim(), m.index);
     } else if (m[4]) {
       push(m[4], '', m.index + (m[3] || '').length);

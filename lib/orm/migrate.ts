@@ -9,11 +9,9 @@ import crypto from 'node:crypto';
 import { sessionRow, nodeRow, surfaceRow, actionRow, historyRow } from './rows.js';
 
 function readJson(file) {
-  try {
-    return JSON.parse(fs.readFileSync(file, 'utf8'));
-  } catch {
-    return null;
-  }
+  // 解析失败必须抛出——吞掉返回 null 会让「损坏文件」与「合法空数据」无法区分,
+  // 上游曾因此把损坏的 sessions.json 当空库迁移成功、改名 .migrated 后永不重试
+  return JSON.parse(fs.readFileSync(file, 'utf8'));
 }
 
 function isolate(file, err) {
@@ -168,6 +166,11 @@ function migrateLegacySession(session) {
     if (m.reasoning) node.reasoning = m.reasoning;
     if (m.tools) node.tools = m.tools;
     if (m.model) node.model = m.model;
+    // files/annotations/serverCalls 同样是上下文契约：丢了它们,后续轮次
+    // 附件失忆、引用错乱、模型重复搜索（旧安卓端转换器就保留这些字段）
+    if (m.files) node.files = m.files;
+    if (m.annotations) node.annotations = m.annotations;
+    if (m.serverCalls) node.serverCalls = m.serverCalls;
     nodes.push(node);
     parentId = node.id;
   }
@@ -188,20 +191,32 @@ export function migrateLegacyJson(dataDir, db) {
 
   let nSessions = 0;
   let nSurfaces = 0;
+  // 迁移完成标记：有任何失败都不写——putSession/putSurface 是替换式写入,
+  // 重跑幂等,宁可下次启动重来也不能把失败永久埋掉
+  let migrationClean = true;
   const sessionsFile = path.join(dataDir, 'sessions.json');
   if (fs.existsSync(sessionsFile)) {
     try {
       const data = readJson(sessionsFile);
-      const list = Array.isArray(data?.sessions) ? data.sessions : [];
-      db.transaction(() => {
-        for (const raw of list) {
-          if (!raw || typeof raw.id !== 'string') continue;
-          putSession(db, migrateLegacySession(raw));
+      const list = Array.isArray(data?.sessions) ? data.sessions : null;
+      if (!list) throw new Error('形状不符：顶层缺 sessions 数组');
+      let allOk = true;
+      // 逐会话事务：一条坏记录只影响自己,不回滚整批好好端端的会话
+      for (const raw of list) {
+        if (!raw || typeof raw.id !== 'string') continue;
+        try {
+          db.transaction(() => putSession(db, migrateLegacySession(raw)));
           nSessions += 1;
+        } catch (err) {
+          allOk = false;
+          migrationClean = false;
+          console.warn(`[orm] 会话 ${raw.id} 迁移失败：${err.message}`);
         }
-      });
-      fs.renameSync(sessionsFile, sessionsFile + '.migrated');
+      }
+      if (allOk) fs.renameSync(sessionsFile, sessionsFile + '.migrated');
+      else console.warn('[orm] sessions.json 有部分会话迁移失败——文件保留,下次启动重试');
     } catch (err) {
+      migrationClean = false;
       isolate(sessionsFile, err);
     }
   }
@@ -221,6 +236,7 @@ export function migrateLegacyJson(dataDir, db) {
         nSurfaces += 1;
         done.push(file);
       } catch (err) {
+        migrationClean = false;
         isolate(file, err);
       }
     }
@@ -229,7 +245,9 @@ export function migrateLegacyJson(dataDir, db) {
     }
   }
 
-  db.upsert('meta', { key: 'migrated_json', value: '1' });
+  // 只有干净的迁移才打完成标记——有失败时保留现场,下次启动重试（幂等）
+  if (migrationClean) db.upsert('meta', { key: 'migrated_json', value: '1' });
+  else console.warn('[orm] 迁移有失败项——完成标记未写入,下次启动将重试');
   if (nSessions || nSurfaces) {
     console.log(`[orm] 已从 JSON 迁入 ${nSessions} 个会话、${nSurfaces} 个工作台`);
   }

@@ -107,6 +107,13 @@ export async function handleChat(req, res, { pathname, method }) {
     if (!session) session = createSession({ model });
     if (session.model !== model) updateSession(session.id, { model });
 
+    // 深度会话永久线性是服务端契约不只是 UI 约定：快速消息只进本地树、
+    // hermes 线程看不到——之后的深度回答丢失这部分上下文；parentId/leaf
+    // 开叉同理击穿线性假设。绑定过的会话只接受深度消息与表单回应
+    if (resumed && session.hermesId && !deep && !artifactResponse) {
+      throw new UserError('这个会话已绑定深度任务线程——请开启深度模式继续，或另开新会话', 400);
+    }
+
     // 接在哪条消息下面：编辑旧提问时前端会传被编辑提问的父节点，
     // 这样新提问是「同一父节点的另一个分支」，旧问答仍保留在树里。
     // 注意：编辑第一句时前端传的是 parentId: null（挂根），

@@ -53,6 +53,11 @@ export async function handleFiles(req, res, { pathname, method }) {
       const msg = data.error?.message || text.slice(0, 300) || `HTTP ${r.status}`;
       throw new UserError(`文件解析失败（${r.status}）：${msg}`, r.status === 413 ? 413 : 400);
     }
+    // 上游 200 但形状错误（代理/异常后端）不能当成功——fileId undefined 会让
+    // 客户端静默丢掉附件,纯附件消息无声消失
+    if (typeof data.id !== 'string' || !data.id) {
+      throw new UserError('文件解析服务返回了无效响应（缺文件 id）', 502);
+    }
     return json(res, 200, {
       fileId: data.id,
       filename: data.filename || filename,
