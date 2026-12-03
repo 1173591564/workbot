@@ -45,7 +45,10 @@ export function putSurface(db, surface) {
 }
 
 export function loadSessionsFromDb(db) {
-  const sessions = db.all('sessions');
+  // 必须显式排序：db.all 没有顺序契约，而 MAX_SESSIONS 淘汰假定内存是
+  // 「新的在前」（createSession unshift + 切尾部）。顺序错了淘汰的就是最新会话。
+  const sessions = db.all('sessions')
+    .sort((a, b) => ((b.createdAt || 0) - (a.createdAt || 0)) || String(b.id).localeCompare(String(a.id)));
   const nodes = db.all('nodes');
   const bySession = new Map();
   for (const n of nodes) {

@@ -41,6 +41,18 @@ test('orm file engine: json columns roundtrip', () => {
   assert.equal(n.files[0].name, 'a.png');
 });
 
+test('orm loadSessionsFromDb 按创建时间降序（淘汰语义依赖这个顺序）', () => {
+  // 回归：加载曾经原样用 db.all 的顺序（插入序=旧的在前），
+  // 重启后 MAX_SESSIONS 淘汰切尾部——切掉的是最新会话而不是最旧
+  const db = openFileEngine(join(tmpdir(), `orm-order-${Date.now()}-${Math.random().toString(16).slice(2)}`));
+  // 故意按「最旧先插入」的真实写入顺序进库
+  for (const [id, createdAt] of [['s-old', 100], ['s-mid', 200], ['s-new', 300]]) {
+    db.insert('sessions', { id, title: id, model: 'deepseek-flash', createdAt, updatedAt: createdAt });
+  }
+  const loaded = loadSessionsFromDb(db);
+  assert.deepEqual(loaded.map((s) => s.id), ['s-new', 's-mid', 's-old'], '新的必须在前面——尾部淘汰才切的到最旧会话');
+});
+
 test('orm migrates legacy sessions.json and surfaces/*.json once', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'orm-mig-'));
   await writeFile(join(dir, 'sessions.json'), JSON.stringify({

@@ -113,6 +113,7 @@ export async function chatDeep({ text, hermesSessionId, signal, emit, browserPre
   const timer = setTimeout(() => ctl.abort(), REQUEST_TIMEOUT_MS);
   const onAbort = () => ctl.abort();
   signal?.addEventListener('abort', onAbort, { once: true });
+  if (signal?.aborted) ctl.abort();
 
   let res;
   try {
@@ -175,6 +176,60 @@ export async function chatDeep({ text, hermesSessionId, signal, emit, browserPre
   const decoder = new TextDecoder();
   let buf = '';
 
+  // 终止状态：只有见过 finish_reason 或 [DONE] 才算完整——干净 EOF 可能是
+  // 隧道/代理中途断流；finish_reason 为 error/cancelled 是上游显式失败，不是成功。
+  let sawDone = false;
+  let upstreamError = '';
+  const partial = () => {
+    const shape: { partialContent?: string; partialReasoning?: string } = {};
+    shape.partialContent = content;
+    shape.partialReasoning = reasoning;
+    return shape;
+  };
+  const consumeFrame = (payload) => {
+    let evt;
+    try {
+      evt = JSON.parse(payload);
+    } catch {
+      return;
+    }
+    if (!evt || typeof evt !== 'object') return;
+
+    // 工具进度事件在 chunk 顶层
+    if (evt.tool && evt.status === 'running') {
+      emit({
+        type: 'tool_start',
+        key: evt.toolCallId || evt.tool,
+        tool: evt.tool,
+        label: shortLabel(evt),
+      });
+      return;
+    }
+    if (evt.tool && (evt.status === 'completed' || evt.status === 'failed')) {
+      emit({
+        type: 'tool_result',
+        key: evt.toolCallId || evt.tool,
+        ok: evt.status === 'completed',
+      });
+      return;
+    }
+
+    const delta = evt.choices?.[0]?.delta || {};
+    if (delta.reasoning_content) {
+      reasoning += delta.reasoning_content;
+      emit({ type: 'reasoning', text: delta.reasoning_content });
+    }
+    if (delta.content) {
+      content += delta.content;
+      emit({ type: 'content', text: delta.content });
+    }
+    const fr = evt.choices?.[0]?.finish_reason;
+    if (fr) finishReason = fr;
+    if (evt.usage) usage = evt.usage;
+    // hermes 的失败终态：finish_reason=error/cancelled 且顶层带 error.message——
+    // 这一帧之后仍是 200 + [DONE]，不拦就会被当成正常完成
+    if (evt.error && typeof evt.error.message === 'string') upstreamError = evt.error.message;
+  };
   try {
     for (;;) {
       const { done, value } = await reader.read();
@@ -186,60 +241,41 @@ export async function chatDeep({ text, hermesSessionId, signal, emit, browserPre
         const t = line.trim();
         if (!t.startsWith('data:')) continue;
         const payload = t.slice(5).trim();
-        if (payload === '[DONE]') continue;
-        let evt;
-        try {
-          evt = JSON.parse(payload);
-        } catch {
-          continue;
-        }
-
-        // 工具进度事件在 chunk 顶层
-        if (evt.tool && evt.status === 'running') {
-          emit({
-            type: 'tool_start',
-            key: evt.toolCallId || evt.tool,
-            tool: evt.tool,
-            label: shortLabel(evt),
-          });
-          continue;
-        }
-        if (evt.tool && (evt.status === 'completed' || evt.status === 'failed')) {
-          emit({
-            type: 'tool_result',
-            key: evt.toolCallId || evt.tool,
-            ok: evt.status === 'completed',
-          });
-          continue;
-        }
-
-        const delta = evt.choices?.[0]?.delta || {};
-        if (delta.reasoning_content) {
-          reasoning += delta.reasoning_content;
-          emit({ type: 'reasoning', text: delta.reasoning_content });
-        }
-        if (delta.content) {
-          content += delta.content;
-          emit({ type: 'content', text: delta.content });
-        }
-        const fr = evt.choices?.[0]?.finish_reason;
-        if (fr) finishReason = fr;
-        if (evt.usage) usage = evt.usage;
+        if (!payload) continue;
+        if (payload === '[DONE]') { sawDone = true; continue; }
+        consumeFrame(payload);
       }
     }
+    // EOF 尾包：最后一帧可能完整但没有结尾换行
+    buf += decoder.decode();
+    for (const line of buf.split('\n')) {
+      const t = line.trim();
+      if (!t.startsWith('data:')) continue;
+      const payload = t.slice(5).trim();
+      if (!payload) continue;
+      if (payload === '[DONE]') { sawDone = true; continue; }
+      consumeFrame(payload);
+    }
+
+    if (upstreamError || finishReason === 'error' || finishReason === 'cancelled') {
+      throw Object.assign(new Error(`深度任务失败：${upstreamError || finishReason}`), { upstreamTerminal: true, ...partial() });
+    }
+    if (!finishReason && !sawDone) {
+      throw Object.assign(new Error('流未完成：连接中断（未收到终止帧）'), { incomplete: true, ...partial() });
+    }
   } catch (err) {
+    // 本地异常也要掐死上游流——否则 hermes 继续跑、连接占着
+    try { reader.cancel(); } catch { /* 尽力而为 */ }
     clearTimeout(timer);
     signal?.removeEventListener('abort', onAbort);
-    if (err.name === 'AbortError' || signal?.aborted) {
-      const e: Error & { aborted?: boolean; partialContent?: string; partialReasoning?: string } = new Error('已取消');
-      e.aborted = true;
-      e.partialContent = content;
-      e.partialReasoning = reasoning;
-      throw e;
+    if (err.name === 'AbortError') {
+      // 区分来源：外部 signal 中止才是用户取消；否则是内部超时（10 分钟）
+      if (signal?.aborted) {
+        throw Object.assign(new Error('已取消'), { aborted: true, ...partial() });
+      }
+      throw Object.assign(new HermesError(`深度任务超时（${REQUEST_TIMEOUT_MS / 60000} 分钟）`, 504), partial());
     }
-    err.partialContent = content;
-    err.partialReasoning = reasoning;
-    throw err;
+    throw Object.assign(err, partial());
   }
 
   clearTimeout(timer);

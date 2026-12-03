@@ -95,6 +95,7 @@ export async function runChat({ messages, model = 'deepseek-flash', signal, emit
   const timer = setTimeout(() => ctl.abort(), REQUEST_TIMEOUT_MS);
   const onAbort = () => ctl.abort();
   signal?.addEventListener('abort', onAbort, { once: true });
+  if (signal?.aborted) ctl.abort();
 
   let res;
   try {
@@ -171,7 +172,6 @@ export async function runChat({ messages, model = 'deepseek-flash', signal, emit
       } else if (ev.type === 'step_reasoning_done') {
         emit({ type: 'step_done', step: ev.step ?? 0 });
       }
-      return;
     }
 
     if (!choice) return;
@@ -204,6 +204,10 @@ export async function runChat({ messages, model = 'deepseek-flash', signal, emit
     }
   };
 
+  // 终止状态：干净 EOF 不等于完成——只有见过 finish_reason 或 [DONE] 才算完整。
+  // 代理/隧道/移动网中途断流常常只是 read() 返回 done，什么都不抛。
+  let sawDone = false;
+  const partial = () => ({ partialContent: content, partialReasoning: reasoning });
   try {
     while (true) {
       const { done, value } = await reader.read();
@@ -216,12 +220,19 @@ export async function runChat({ messages, model = 'deepseek-flash', signal, emit
         buffer = buffer.slice(idx + 1);
         if (!line.startsWith('data:')) continue;
         const payload = line.slice(5).trim();
-        if (!payload || payload === '[DONE]') continue;
+        if (!payload) continue;
+        if (payload === '[DONE]') { sawDone = true; continue; }
         let chunk;
         try {
           chunk = JSON.parse(payload);
         } catch {
           continue;
+        }
+        // 兼容网关/代理的流内错误帧：HTTP 200 之后用 error 字段报错
+        if (chunk?.error) {
+          const e: Error & { upstreamError?: boolean } = new Error(chunk.error.message || '上游流内错误');
+          e.upstreamError = true;
+          throw e;
         }
         consume(chunk);
       }
@@ -233,14 +244,36 @@ export async function runChat({ messages, model = 'deepseek-flash', signal, emit
         const t = line.trim();
         if (!t.startsWith('data:')) continue;
         const payload = t.slice(5).trim();
-        if (!payload || payload === '[DONE]') continue;
+        if (!payload) continue;
+        if (payload === '[DONE]') { sawDone = true; continue; }
+        let tail = null;
         try {
-          consume(JSON.parse(payload));
+          tail = JSON.parse(payload);
         } catch {
           /* 忽略半截帧 */
         }
+        if (tail) {
+          if (tail.error) {
+            const e: Error & { upstreamError?: boolean } = new Error(tail.error.message || '上游流内错误');
+            e.upstreamError = true;
+            throw e;
+          }
+          consume(tail);
+        }
       }
     }
+    if (!finishReason && !sawDone) {
+      throw Object.assign(new Error('流未完成：连接中断（未收到终止帧）'), { incomplete: true });
+    }
+  } catch (err) {
+    // 本地异常也要掐死上游流——否则上游继续生成计费，连接挂到自然结束
+    try { reader.cancel(); } catch { /* 尽力而为 */ }
+    if (err.name === 'AbortError') {
+      // 用户取消要留住部分内容（崩溃恢复契约）；内部超时是失败不是取消
+      if (signal?.aborted) throw Object.assign(new Error('已取消'), { aborted: true, ...partial() });
+      throw Object.assign(new UserError(`请求超时（${REQUEST_TIMEOUT_MS / 1000}s）`, 504), partial());
+    }
+    throw Object.assign(err, partial());
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener('abort', onAbort);
