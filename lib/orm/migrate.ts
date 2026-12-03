@@ -210,20 +210,20 @@ export function migrateLegacyJson(dataDir, db) {
   if (fs.existsSync(surfacesDir)) {
     const names = fs.readdirSync(surfacesDir).filter((n) => n.endsWith('.json'));
     const done = [];
-    db.transaction(() => {
-      for (const name of names) {
-        const file = path.join(surfacesDir, name);
-        try {
-          const s = readJson(file);
-          if (!s || typeof s.id !== 'string') continue;
-          putSurface(db, s);
-          nSurfaces += 1;
-          done.push(file);
-        } catch (err) {
-          isolate(file, err);
-        }
+    // 逐文件事务：一个损坏文件只隔离自己，不拖垮整批
+    // （包一层大事务反而会被内层失败毒化成全批回滚）
+    for (const name of names) {
+      const file = path.join(surfacesDir, name);
+      try {
+        const s = readJson(file);
+        if (!s || typeof s.id !== 'string') continue;
+        putSurface(db, s);
+        nSurfaces += 1;
+        done.push(file);
+      } catch (err) {
+        isolate(file, err);
       }
-    });
+    }
     for (const file of done) {
       try { fs.renameSync(file, file + '.migrated'); } catch { /* 迁入库已成功 */ }
     }

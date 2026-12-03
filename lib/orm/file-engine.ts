@@ -52,6 +52,8 @@ export function openFileEngine(dataDir) {
   let txDepth = 0;
   let snapshot = null;
   let dirty = false;
+  // 嵌套事务毒药：见 sqlite-engine 同名机制
+  let txError = null;
 
   function persist() {
     if (txDepth > 0) {
@@ -78,25 +80,40 @@ export function openFileEngine(dataDir) {
     },
 
     transaction(fn) {
-      if (txDepth === 0) snapshot = clone(tables);
+      const outermost = txDepth === 0;
+      if (outermost) { snapshot = clone(tables); txError = null; }
       txDepth += 1;
+      let out;
       try {
-        const out = fn();
-        txDepth -= 1;
-        if (txDepth === 0) {
-          snapshot = null;
-          if (dirty) persist();
-        }
-        return out;
+        out = fn();
       } catch (err) {
         txDepth -= 1;
-        if (txDepth === 0) {
+        if (outermost) {
           tables = snapshot;
           snapshot = null;
           dirty = false;
+          txError = null;
+        } else if (!txError) {
+          txError = err;
         }
         throw err;
       }
+      txDepth -= 1;
+      if (outermost) {
+        const poison = txError;
+        txError = null;
+        if (poison) {
+          tables = snapshot;
+          snapshot = null;
+          dirty = false;
+          throw poison;
+        }
+        snapshot = null;
+        // persist 失败上抛但 txDepth 已归零——机制不残；
+        // 且文件引擎是全量快照写出，下一次写入自然补回
+        if (dirty) persist();
+      }
+      return out;
     },
 
     insert(table, row) {
@@ -104,12 +121,20 @@ export function openFileEngine(dataDir) {
       const pk = pkOf(table);
       const id = encoded[pk];
       if (id == null) throw new Error(`orm: ${table} 缺少主键 ${pk}`);
+      // 与 sqlite 语义对齐：重复主键必须显式走 upsert——
+      // 静默覆盖会把"本以为插入失败"的数据悄悄换掉
+      if (Object.hasOwn(tables[table], id)) throw new Error(`orm: ${table} 主键冲突 ${id}`);
       tables[table][id] = encoded;
       persist();
     },
 
     upsert(table, row) {
-      this.insert(table, row);
+      const encoded = encodeRow(table, row);
+      const pk = pkOf(table);
+      const id = encoded[pk];
+      if (id == null) throw new Error(`orm: ${table} 缺少主键 ${pk}`);
+      tables[table][id] = encoded;
+      persist();
     },
 
     update(table, where, patch) {

@@ -23,6 +23,9 @@ export function openSqliteEngine(dataDir, sqlite) {
   db.exec('PRAGMA synchronous = NORMAL');
 
   let txDepth = 0;
+  // 嵌套事务毒药：内层失败即使被外层 try/catch 吞掉，最外层也不得 COMMIT——
+  // 否则失败内层的半成品写入会被外层一并提交（迁移就踩过这个坑）
+  let txError = null;
 
   function whereSql(where) {
     const keys = Object.keys(where || {});
@@ -43,20 +46,34 @@ export function openSqliteEngine(dataDir, sqlite) {
     },
 
     transaction(fn) {
-      if (txDepth === 0) db.exec('BEGIN');
+      const outermost = txDepth === 0;
+      if (outermost) { db.exec('BEGIN'); txError = null; }
       txDepth += 1;
+      let out;
       try {
-        const out = fn();
-        txDepth -= 1;
-        if (txDepth === 0) db.exec('COMMIT');
-        return out;
+        out = fn();
       } catch (err) {
         txDepth -= 1;
-        if (txDepth === 0) {
+        if (outermost) {
           try { db.exec('ROLLBACK'); } catch { /* ignore */ }
+          txError = null;
+        } else if (!txError) {
+          txError = err;   // 留给最外层——吞了也不能提交
         }
         throw err;
       }
+      txDepth -= 1;
+      if (outermost) {
+        const poison = txError;
+        txError = null;
+        if (poison) {
+          try { db.exec('ROLLBACK'); } catch { /* ignore */ }
+          throw poison;
+        }
+        // 注意：此时 txDepth 已归零——COMMIT 自身失败上抛但不会腐蚀计数器
+        db.exec('COMMIT');
+      }
+      return out;
     },
 
     insert(table, row) {
