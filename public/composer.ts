@@ -188,6 +188,9 @@ export function retrySend() {
   if (!lastSendCtx || state.streaming) return;
   const ctx = lastSendCtx;
   if (ctx.regenNodeId) { send(ctx.regenNodeId); ui.autoRetryCount = 1; return; }
+  // 服务端已确认落库的提问（user 事件回过 id）：重试=在这条提问下重新生成，
+  // 不能再走全新发送——否则树上挂出重复的提问节点链
+  if (ctx.userNodeId) { send(ctx.userNodeId); ui.autoRetryCount = 1; return; }
   els.input.value = ctx.text;
   autosize();
   send();
@@ -238,6 +241,15 @@ export async function send(regenNodeId = null, artifactResponse = null) {
   autosize();
   updateSendState();
 
+  // 深度首轮的乐观锁必须在回声 DOM 创建之前——deep-linear 类在创建时读取，
+  // 否则首轮的编辑/重生成按钮会暴露出来
+  let optimisticLock = false;
+  if (useDeep && !state.deepLocked) {
+    state.deepLocked = true;   // 服务端首轮即绑定 hermesId,乐观先锁;失败会被 openSession 纠正
+    optimisticLock = true;
+    hooks.syncDeepUI();
+  }
+
   let userMsg = null;
   let localUser = { id: null, role: 'user', content: text, files: files.length ? files : undefined };
   lastSendCtx = artifactResponse ? null : { text, regenNodeId: regenNodeId || null };
@@ -272,10 +284,6 @@ export async function send(regenNodeId = null, artifactResponse = null) {
   /** @type {import('../lib/types.js').Usage|null} */
   let usage = null;
 
-  if (useDeep && !state.deepLocked) {
-    state.deepLocked = true;   // 服务端首轮即绑定 hermesId,乐观先锁;失败会被 openSession 纠正
-    hooks.syncDeepUI();
-  }
   state.streaming = true;
   updateSendState();
   els.hintText.textContent = wantsBrowserPreview ? '等待任务结束并返回浏览器截图…'
@@ -363,6 +371,8 @@ export async function send(regenNodeId = null, artifactResponse = null) {
             localUser.id = evt.id;
             (localUser as { parentId?: string | null }).parentId = evt.parentId || null;
             if (userMsg) userMsg.dataset.id = evt.id;
+            // 服务端已确认——此后若失败，重试必须复用这条提问而不是重发
+            if (lastSendCtx) lastSendCtx.userNodeId = evt.id;
           }
           break;
         case 'reasoning':
@@ -452,16 +462,35 @@ export async function send(regenNodeId = null, artifactResponse = null) {
         handle.notice('已停止生成');
       }
     } else {
+      // 深度任务服务端确认过后继续执行——连接断了≠任务死了：
+      // 重试会在服务端制造重复任务，正确语义是转轮询追踪
+      const deepSurvives = useDeep && localUser.id;
+      if (deepSurvives) {
+        handle.notice('连接中断——深度任务在服务器继续执行，完成后自动更新');
+        if (state.sessionId) hooks.trackDeepRun(state.sessionId);
+      }
       // 网络类错误且一个字都没收到：自动重试一次（移动网络/隧道抖动是常态）
-      const retryable = err.name === 'TypeError' || /network|failed to fetch|load failed/i.test(err.message || '');
+      const retryable = !deepSurvives && (err.name === 'TypeError' || /network|failed to fetch|load failed/i.test(err.message || ''));
       if (retryable && !artifactResponse && !wantsBrowserPreview && !content.trim() && ui.autoRetryCount < 1) {
         ui.autoRetryCount += 1;
         handle.notice('网络中断，正在自动重试…');
         // 必须走定时器：finally 先收尾旧流，再启动重试——直接 await 调用会被 finally 踩掉新流状态
-        setTimeout(() => retrySend(), 1500);
+        const retrySession = state.sessionId;
+        setTimeout(() => {
+          // 定时器触发时会话可能已经换了——旧会话的重试不能发到新会话里
+          if (state.sessionId !== retrySession) return;
+          retrySend();
+        }, 1500);
       }
       if (artifactResponse && !localUser.id) toast(`表单回复未确认送达：${err.message}`, true);
-      handle.fail(err.message);
+      // 乐观锁回滚：服务端从未确认这次发送（连提问节点都没落库），会话并没有变深
+      if (optimisticLock && !localUser.id) {
+        state.deepLocked = false;
+        hooks.syncDeepUI();
+        userMsg?.classList.remove('deep-linear');
+        handle.node?.classList.remove('deep-linear');
+      }
+      if (!deepSurvives) handle.fail(err.message);
     }
   } finally {
     state.streaming = false;

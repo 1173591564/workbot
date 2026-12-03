@@ -90,8 +90,11 @@ export async function openSession(id) {
   clearStreamAnchor();
   if (state.streaming) hooks.stopStreaming();
   state.streamToken += 1;   // 让旧会话里在途的流作废
+  const openToken = state.streamToken;
   try {
     const { session, surfaces } = await api(`/api/sessions/${id}`);
+    // 等待期间又开了别的会话——这份迟到的响应不得覆盖更新的状态
+    if (openToken !== state.streamToken) return;
     hooks.untrackDeepRun();
     stopAllSurfacePolls();
     state.sessionId = session.id;
@@ -403,6 +406,11 @@ export function addUserMessage(text, nodeId, files) {
 export function startEdit(nodeId) {
   const m = state.messages.find((x) => x.id === nodeId);
   if (!m) return;
+  // 深度会话是线性线程——编辑在服务端没有语义，入口层直接拦掉
+  if (state.deepLocked) {
+    toast('深度任务线程不支持编辑——直接追问补充即可', true);
+    return;
+  }
   if (ui.editSession) cancelEdit();   // 同时只编辑一条，先恢复上一条
   const msgEl = els.messages.querySelector(`.msg.user[data-id="${cssEscape(nodeId)}"]`);
   const bubble = msgEl?.querySelector('.bubble');
