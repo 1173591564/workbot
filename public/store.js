@@ -18,7 +18,19 @@ export const fmtTime = (ts) => {
 };
 export const fmtNum = (n) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
 
-/** 聊天页填进来的回调，避免模块之间循环依赖 */
+/** 聊天页填进来的回调，避免模块之间循环依赖
+ * @type {{
+ *   applyAccurateCV: () => void,
+ *   refreshSession: (opts?: object) => Promise<any>,
+ *   send: (...args: any[]) => Promise<any>,
+ *   retrySend: () => void,
+ *   stopStreaming: () => void,
+ *   trackDeepRun: (sessionId: string) => void,
+ *   untrackDeepRun: (sessionId: string) => void,
+ *   syncDeepUI: () => void,
+ *   surfaceExpanded: null | ((surfaceId: string, opts?: {restored?: boolean}) => void),
+ * }}
+ */
 export const hooks = {
   applyAccurateCV: () => {},
   refreshSession: async () => {},

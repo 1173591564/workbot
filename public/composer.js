@@ -266,6 +266,7 @@ export async function send(regenNodeId = null, artifactResponse = null) {
   let roundBreak = false;   // 本轮流式块已经遇到过工具调用，下一段正文要另起段落
   let content = '';
   let reasoning = '';
+  /** @type {import('../lib/types.js').Usage|null} */
   let usage = null;
 
   if (useDeep && !state.deepLocked) {
@@ -344,6 +345,7 @@ export async function send(regenNodeId = null, artifactResponse = null) {
       updateAnchorSpacer();
     }
 
+    /** @param {import('../lib/types.js').ServerEvent} evt */
     function handleEvent(evt) {
       switch (evt.type) {
         case 'session':

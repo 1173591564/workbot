@@ -104,7 +104,7 @@ export function setSurfaceFlash(surfaceId, text, err = false) {
 let heightTimer = 0;
 export function scheduleHeightRefresh() {
   clearTimeout(heightTimer);
-  heightTimer = setTimeout(() => {
+  heightTimer = window.setTimeout(() => {
     if (state.messages.length) hooks.applyAccurateCV();
   }, 250);
 }
@@ -242,6 +242,7 @@ export async function readSurfaceStream(res, surfaceId, ctrl) {
   }
 }
 
+/** @param {import('../lib/types.js').ServerEvent} evt */
 export function handleSurfaceEvent(evt, surfaceId) {
   const view = state.surfaceViews.get(surfaceId);
   switch (evt.type) {
