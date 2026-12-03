@@ -660,7 +660,7 @@ export function addAssistantMessage(text = '', reasoning = '', tools = [], model
       });
       renderSourcesTrigger(sourcesSlot, sources, nodeId);
     }
-    if (!state.streaming || (api as { _done?: boolean })._done) prose.querySelector('.caret-blink')?.remove();
+    if (!state.streaming) prose.querySelector('.caret-blink')?.remove();
   }
 
   if (reasoning) {

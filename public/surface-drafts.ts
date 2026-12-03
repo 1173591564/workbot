@@ -23,7 +23,13 @@ function read(surfaceId) {
   try {
     const raw = localStorage.getItem(PREFIX + surfaceId);
     const parsed = raw ? JSON.parse(raw) : null;
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) drafts = parsed;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      // 跨版本/损坏数据边界：条目必须是 { value, baseRev? } 形状，否则丢弃——
+      // 坏条目若进内存会顺着 effectiveData/draftList 流进动作参数
+      for (const [path, d] of Object.entries(parsed)) {
+        if (d && typeof d === 'object' && !Array.isArray(d) && 'value' in d) drafts[path] = d;
+      }
+    }
   } catch {
     /* 读不到就当没有 */
   }

@@ -170,7 +170,7 @@ export class SurfaceStore {
     if (!checked.ok) throw new SurfaceError(422, `补丁无效：${checked.errors.join('；')}`);
     const applied = applyPatch(s, checked.patch);
     if (!applied.ok) throw new SurfaceError(422, `补丁无效：${applied.errors.join('；')}`);
-    const changed = applied.changedPaths.filter((p) => !s.fieldRev[p] || s.fieldRev[p] < s.revision + 1);
+    const changed = applied.changedPaths;
     if (!changed.length && applied.components.length === s.components.length &&
         applied.components.every((c, i) => c.id === s.components[i].id && JSON.stringify(c) === JSON.stringify(s.components[i]))) {
       return { surface: s, changedPaths: [], warnings: checked.warnings };
