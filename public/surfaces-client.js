@@ -31,6 +31,23 @@ export function syncSessionSurfaces(list) {
       next.set(snapshot.surfaceId, prev);
       continue;
     }
+    // 动作终态反射不能系在轮询时序上：ORM 写穿透让动作毫秒级完成，聊天结束的
+    // 会话同步往往比 4s 轮询先看到终态。无论哪条路径先看到「忙→终态」迁移，
+    // 反馈都在这个漏斗里落成 flash——静默对账吃掉完成提示的竞态不存在第二条命。
+    if (prev && !state.surfaceFlashes.has(snapshot.surfaceId)) {
+      const wasBusy = prev.actions.some((a) => a.state === 'queued' || a.state === 'running');
+      const changed = prev.actions.length !== snapshot.actions.length || prev.revision !== snapshot.revision;
+      const last = snapshot.actions.at(-1);
+      if (wasBusy && changed && last) {
+        if (last.state === 'failed' || last.state === 'unverified') {
+          setSurfaceFlash(snapshot.surfaceId, last.error || '待核实', true);
+        } else if (last.state === 'done') {
+          setSurfaceFlash(snapshot.surfaceId, last.resultingRevision
+            ? `已更新到 v${snapshot.revision}`
+            : '已完成，工作台没有变化');
+        }
+      }
+    }
     next.set(snapshot.surfaceId, snapshot);
     mergeSnapshot(snapshot.surfaceId, snapshot);
   }
