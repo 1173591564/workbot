@@ -1,4 +1,6 @@
 /* 会话列表、欢迎页、消息树、引用、工具卡、表单。 */
+import { extractRefs } from './references.js';
+import { openPanel, refreshPanel } from './panel.js';
 import { ARTIFACT_FENCE } from './artifact-contract.js';
 import { createArtifactFrame } from './artifact-form.js';
 import { escapeHtml, renderMarkdown, sanitizeUrl } from './markdown.js';
@@ -191,6 +193,10 @@ export function renderMessages() {
       // 历史消息若不冲刷，openSession 的 scrollToBottom 会在空壳状态下量出错误高度
       const a = addAssistantMessage(m.content, m.reasoning, m.tools, m.model, m.id, m.annotations || null);
       a.finish();
+      // 统一引用入口：annotations(快速)与正文内联链接(深度)都归并成「参考来源 · N」。
+      // 带 annotations 的消息在 flush 里已经挂过一次——这里是幂等重挂,不深究谁先谁后
+      const refs = extractRefs(m);
+      if (refs.length) renderSourcesTrigger(a.node.querySelector('.sources-slot'), refs, m.id);
       const preview = state.browserPreview;
       if (preview && m.id === preview.assistantId) showBrowserPreview(a.node, preview.image);
       if (m.artifactHtml && m === state.messages.at(-1)) showArtifactForm(a.node, m.id, m.artifactHtml);
@@ -201,6 +207,7 @@ export function renderMessages() {
   }
   paintBranches();
   applyAccurateCV();
+  refreshPanel();
 }
 
 export function showArtifactForm(msg, assistantId, html) {
@@ -647,8 +654,10 @@ export function addAssistantMessage(text = '', reasoning = '', tools = [], model
     renderTimer = null;
     prose.innerHTML = renderMarkdown(raw) || '<p class="caret-blink"></p>';
     if (anns && anns.length) {
-      const sources = applyAnnotations(prose, anns, raw, (idx) => openSourcesDrawer(sources, idx));
-      renderSourcesTrigger(sourcesSlot, sources);
+      const sources = applyAnnotations(prose, anns, raw, (idx) => {
+        openPanel('references', { nodeId: nodeId || null, num: idx });
+      });
+      renderSourcesTrigger(sourcesSlot, sources, nodeId);
     }
     if (!state.streaming || api._done) prose.querySelector('.caret-blink')?.remove();
   }
@@ -793,53 +802,14 @@ export function applyAnnotations(container, anns, raw, onOpenSource) {
   return sources;
 }
 
-export function renderSourcesTrigger(slot, sources) {
+export function renderSourcesTrigger(slot, sources, nodeId = null) {
   slot.innerHTML = '';
   if (!sources || !sources.length) return;
   const btn = el('button', 'sources-trigger');
   btn.type = 'button';
   btn.innerHTML = `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M10 13.5a3.6 3.6 0 0 0 5.1 0l2.2-2.2a3.6 3.6 0 0 0-5.1-5.1L11 7.4"/><path d="M14 10.5a3.6 3.6 0 0 0-5.1 0L6.7 12.7a3.6 3.6 0 0 0 5.1 5.1l1.2-1.2"/></svg><span>参考来源 · ${sources.length}</span><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="m9 6 6 6-6 6"/></svg>`;
-  btn.addEventListener('click', () => openSourcesDrawer(sources, null));
+  btn.addEventListener('click', () => openPanel('references', nodeId ? { nodeId } : null));
   slot.append(btn);
-}
-
-export function openSourcesDrawer(sources, highlightNum) {
-  if (!sources || !sources.length) return;
-  els.sourcesCount.textContent = String(sources.length);
-  els.sourcesBody.innerHTML = '';
-  let hitCard = null;
-  sources.forEach((c, idx) => {
-    const num = idx + 1;
-    const safe = safeUrl(c.url);
-    const card = safe ? el('a', 'source-card') : el('div', 'source-card');
-    if (safe) {
-      card.href = safe;
-      card.target = '_blank';
-      card.rel = 'noopener noreferrer';
-    }
-    if (highlightNum === num) {
-      card.classList.add('hit');
-      hitCard = card;
-    }
-    card.append(el('span', 'source-idx', String(num)));
-    const main = el('div', 'source-main');
-    main.append(el('span', 'source-title', c.title || c.url));
-    main.append(el('span', 'source-url', c.url));
-    card.append(main);
-    els.sourcesBody.append(card);
-  });
-  els.sourcesScrim.classList.add('open');
-  els.sourcesDrawer.classList.add('open');
-  els.sourcesDrawer.setAttribute('aria-hidden', 'false');
-  if (hitCard) {
-    requestAnimationFrame(() => hitCard.scrollIntoView({ block: 'nearest', behavior: 'smooth' }));
-  }
-}
-
-export function closeSourcesDrawer() {
-  els.sourcesScrim.classList.remove('open');
-  els.sourcesDrawer.classList.remove('open');
-  els.sourcesDrawer.setAttribute('aria-hidden', 'true');
 }
 
 export function addToolCard(stack, tool = {}) {

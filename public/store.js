@@ -28,6 +28,7 @@ export const hooks = {
   trackDeepRun: () => {},
   untrackDeepRun: () => {},
   syncDeepUI: () => {},
+  surfaceExpanded: null,   // panel.js 装配：工作台展开/收回驱动面板开合
 };
 
 /** 纯 UI 瞬时状态（不进 localStorage） */
@@ -116,9 +117,4 @@ export const els = {
   btnScripts: $('#btnScripts'),
   btnBrowserPreview: $('#btnBrowserPreview'),
   btnJumpLatest: $('#btnJumpLatest'),
-  sourcesScrim: $('#sourcesScrim'),
-  sourcesDrawer: $('#sourcesDrawer'),
-  sourcesCount: $('#sourcesCount'),
-  sourcesBody: $('#sourcesBody'),
-  btnCloseSources: $('#btnCloseSources'),
 };

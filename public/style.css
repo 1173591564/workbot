@@ -1667,32 +1667,14 @@ html[data-theme="dark"] .surface { box-shadow: 0 1px 0 rgba(255, 255, 255, .03);
 .surface-expand.is-on { color: var(--accent); }
 .surface-expand svg { width: 15px; height: 15px; display: block; }
 
-/* 展开后面板头变成标签条：标题本身就是「工作台」标签（浏览器式，
-   底边与条框融合）。为后续更多页型（引用页等）预留的视觉语言——
-   页型注册机制等第二个真实标签进来再长，不提前抽象。 */
+/* 展开后是工作台页型的内容头（版本章/收起钮）——标签身份已经上移到
+   面板外壳的标签条，这里不再扮演浏览器标签 */
 .surface.is-expanded .surface-head {
-  padding: 6px 14px 0;
-  align-items: flex-end;
-  gap: 10px;
-  background: var(--bg);
-  border-bottom: 1px solid var(--line);
   position: sticky;
   top: 0;
   z-index: 2;
-}
-.surface.is-expanded .surface-head-main {
   background: var(--surface);
-  border: 1px solid var(--line);
-  border-bottom: 1px solid var(--surface);
-  border-radius: 9px 9px 0 0;
-  padding: 7px 14px;
-  margin-bottom: -1px;
-  position: relative;
-  z-index: 1;
-  box-shadow: 0 -6px 18px -12px rgba(24, 19, 12, .5);
 }
-.surface.is-expanded .surface-meta { margin-bottom: 7px; }
-.surface.is-expanded .surface-expand { margin-bottom: 5px; }
 
 /* 展开为独立工作面板：聊天在左作控制通道，面板在右作工作台。
    不搬移 DOM（脚本岛 iframe 会重载丢状态），纯定位放大。 */
@@ -1741,7 +1723,7 @@ html[data-theme="dark"] .surface { box-shadow: 0 1px 0 rgba(255, 255, 255, .03);
 }
 .surface.is-expanded {
   position: fixed;
-  top: 0;
+  top: 44px;
   right: 0;
   bottom: 0;
   z-index: 89;
@@ -1755,7 +1737,7 @@ html[data-theme="dark"] .surface { box-shadow: 0 1px 0 rgba(255, 255, 255, .03);
 /* 宽屏是真并排：聊天列让出面板宽度，输入框一直是活的控制通道——
    背板只会挡点击，这种模式下不画。窄屏（手机）面板全屏，输入框天然让位给工作面。 */
 @media (min-width: 701px) {
-  body.has-expanded-surface .main { margin-right: clamp(420px, 55vw, 860px); }
+  body.has-panel-open .main { margin-right: clamp(420px, 55vw, 860px); }
   .surface-backdrop { display: none; }
 }
 @media (max-width: 700px) {
@@ -2007,4 +1989,186 @@ html[data-theme="dark"] .s-btn.v-primary { color: #1a1710; }
 /* 16px：手机浏览器不会因为聚焦输入框而把整页放大 */
 @media (max-width: 620px), (pointer: coarse) {
   .s-input, .s-textarea, .s-select { font-size: 16px; }
+}
+
+/* ============ 侧栏面板外壳：标签条 + 参考引用页 ============
+   条在工作台/引用页之外独立存在——工作台隐藏时条不跟着没。
+   几何纪律：条高 44px，工作台与引用页都顶在条下（top:44px）。 */
+.panel-strip {
+  position: fixed;
+  top: 0;
+  right: 0;
+  z-index: 91;
+  width: clamp(420px, 55vw, 860px);
+  height: 44px;
+  display: flex;
+  align-items: flex-end;
+  padding: 0 12px;
+  background: var(--bg);
+  border-bottom: 1px solid var(--line);
+  box-shadow: -24px 0 70px -20px rgba(24, 19, 12, .35);
+}
+.panel-tabbar {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+}
+.panel-tab {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 220px;
+  padding: 8px 14px;
+  border: 1px solid transparent;
+  border-bottom: none;
+  border-radius: 9px 9px 0 0;
+  background: transparent;
+  color: var(--text-faint);
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+  position: relative;
+  margin-bottom: -1px;
+}
+.panel-tab:hover { color: var(--text); }
+.panel-tab.is-active {
+  background: var(--surface);
+  border-color: var(--line);
+  color: var(--text);
+  z-index: 1;
+  box-shadow: 0 -6px 18px -12px rgba(24, 19, 12, .5);
+}
+/* 活动标签底边与内容区融合——浏览器标签的经典手法 */
+.panel-tab.is-active::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 1px;
+  background: var(--surface);
+}
+.panel-tab-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.panel-tab-badge {
+  flex: 0 0 auto;
+  min-width: 17px;
+  padding: 1px 5px;
+  border-radius: 9px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11px;
+  text-align: center;
+}
+.panel-collapse {
+  margin-left: auto;
+  margin-bottom: 6px;
+  display: flex;
+  align-items: center;
+  padding: 5px 7px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-faint);
+  cursor: pointer;
+}
+.panel-collapse:hover { color: var(--accent); border-color: var(--line); background: var(--surface); }
+
+/* 引用页内容区：与工作台同几何,互斥显示 */
+.panel-refs {
+  position: fixed;
+  top: 44px;
+  right: 0;
+  bottom: 0;
+  z-index: 89;
+  width: clamp(420px, 55vw, 860px);
+  overflow-y: auto;
+  background: var(--surface);
+  border-left: 1px solid var(--line);
+  box-shadow: -24px 0 70px -20px rgba(24, 19, 12, .55);
+  padding: 14px 18px 40px;
+}
+/* 工作台退到引用页后面：display:none 不卸载 iframe,切回即还原 */
+.surface.is-backgrounded { display: none; }
+
+.panel-refs-empty {
+  margin: 30px 10px;
+  color: var(--text-faint);
+  font-size: 13px;
+  text-align: center;
+}
+.refs-group { margin-bottom: 22px; }
+.refs-group-title {
+  margin: 0 0 8px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.refs-card {
+  display: flex;
+  gap: 10px;
+  padding: 10px 12px;
+  margin-bottom: 6px;
+  border: 1px solid var(--line-soft);
+  border-radius: 10px;
+  background: var(--bg);
+  color: inherit;
+  text-decoration: none;
+  transition: border-color .15s;
+}
+.refs-card:hover { border-color: var(--accent); }
+.refs-card.hit {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.refs-num {
+  flex: 0 0 auto;
+  width: 20px;
+  height: 20px;
+  margin-top: 1px;
+  border-radius: 6px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11.5px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.refs-main { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.refs-title {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.refs-host {
+  font-size: 11.5px;
+  color: var(--text-faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.refs-context {
+  font-size: 12px;
+  color: var(--text-dim);
+  line-height: 1.55;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+/* 手机下面板全屏：标签条与引用页都吃满宽度 */
+@media (max-width: 700px) {
+  .panel-strip, .panel-refs { width: 100%; }
 }

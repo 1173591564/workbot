@@ -10,6 +10,7 @@
  *   - 桌面浏览器与安卓 WebView 共用这一份（localStorage 已开启，草稿可用）。
  */
 import { formatValue, getPath, isPathRef, setPath, validValue, LIMITS } from './surface-contract.js';
+import { hooks } from './store.js';
 
 const el = (tag, cls, text) => {
   const n = document.createElement(tag);
@@ -749,13 +750,17 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
   let cvVictim = null;
   const setExpanded = (on, teardown = false) => {
     if (expanded === on) return;
+    // restore 判定要抢在赋值前：重画恢复时模块级 id 已是这个工作台；
+    // 用户点入口卡时它要么为空要么是别的工作台——面板据此决定抢不抢标签
+    const restored = on && expandedSurfaceId === surfaceId;
     expanded = on;
     if (on) expandedSurfaceId = surfaceId;
     else if (!teardown && expandedSurfaceId === surfaceId) expandedSurfaceId = null;
     root.classList.toggle('is-expanded', on);
     expandBtn.classList.toggle('is-on', on);
     expandBtn.title = on ? '收回聊天流（Esc）' : '展开为独立面板（Esc 收回）';
-    document.body.classList.toggle('has-expanded-surface', on);
+    // 聊天列压缩由面板外壳统一负责（has-panel-open）——工作台只是面板的一个页型
+    if (!teardown) hooks.surfaceExpanded?.(on ? surfaceId : null, { restored });
     if (on) {
       let n = root.parentElement;
       while (n && n !== document.body) {
@@ -793,6 +798,8 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
     node: root,
     update,
     setDrafts,
+    setExpanded,
+    isExpanded: () => expanded,
     setProgress(text) {
       progress = text || null;
       if (progress) flash = null;

@@ -20,10 +20,10 @@ import {
   renderWelcome,
   renderMessages,
   cancelEdit,
-  closeSourcesDrawer,
   startEdit,
 } from './chat-ui.js';
 import { addFiles, send, stopStreaming, retrySend, refreshSession } from './composer.js';
+import { initPanel } from './panel.js';
 import {
   fillSettingsForm,
   openSettings,
@@ -46,6 +46,7 @@ hooks.untrackDeepRun = untrackDeepRun;
 hooks.syncDeepUI = syncDeepUI;
 
 async function init() {
+  initPanel();
   // 一次性迁移：旧版本收起后没有任何入口能展开，这里强制恢复为展开并清掉旧状态，
   // 用户之后可以正常用汉堡按钮收起。
   if (LS.get('collapsedMigrated', false) !== true) {
@@ -332,12 +333,9 @@ function bindEvents() {
   $('#btnSettings').addEventListener('click', openSettings);
   $('#btnCloseSettings').addEventListener('click', closeSettings);
   $('#btnSaveSettings').addEventListener('click', saveSettings);
-  els.btnCloseSources.addEventListener('click', closeSourcesDrawer);
-  els.sourcesScrim.addEventListener('click', closeSourcesDrawer);
   // 安卓壳返回键委派：能关 UI 就关 UI，没事可关才退出 app
   window.__handleBack = function () {
     if (!els.settingsModal.hidden) { closeSettings(); return true; }
-    if (els.sourcesDrawer && els.sourcesDrawer.classList.contains('open')) { closeSourcesDrawer(); return true; }
     if (els.app.classList.contains('mobile-open')) { els.app.classList.remove('mobile-open'); return true; }
     if (ui.editSession) { cancelEdit(); return true; }
     return false;
@@ -348,10 +346,6 @@ function bindEvents() {
   });
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
-      if (els.sourcesDrawer.classList.contains('open')) {
-        closeSourcesDrawer();
-        return;
-      }
       if (ui.editSession) {
         cancelEdit();
         return;
