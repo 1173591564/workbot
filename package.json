@@ -10,7 +10,8 @@
     "check": "node scripts/check-css.mjs && node scripts/check-roadmap.mjs",
     "gate": "npm run check && npm run typecheck && npm run build",
     "test": "node scripts/run-tests.mjs",
-    "test:raw": "node --test tests/"
+    "test:raw": "node --test tests/",
+    "selfcheck": "node scripts/selfcheck.mjs"
   },
   "devDependencies": {
     "typescript": "6.0.3",
