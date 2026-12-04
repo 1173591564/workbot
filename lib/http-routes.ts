@@ -19,11 +19,16 @@ import { handleSessions } from './http-sessions.js';
 import { handleSurfaces } from './http-surfaces.js';
 import { handleChat } from './http-chat.js';
 import { buildInfo } from './build-info.js';
+import crypto from 'node:crypto';
 
 export async function handleRequest(req, res, { authToken }) {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
   const { pathname } = url;
   const method = req.method || 'GET';
+  // 每个请求给一个短编号：用户截图里能看到，日志里能 grep 到——「出错了」才有下一步。
+  // 6 位十六进制足够区分「同一分钟内的几条请求」，也短到能念出来。
+  const reqId = crypto.randomBytes(3).toString('hex');
+  res.setHeader('X-Request-Id', reqId);
 
   try {
     /* ---------- 鉴权：所有 /api/* 一律校验 ---------- */
@@ -87,8 +92,9 @@ export async function handleRequest(req, res, { authToken }) {
   } catch (err) {
     if (res.headersSent) {
       // SSE 已经开始，只能补一个错误事件再收尾
+      console.warn(`[req ${reqId}] ${method} ${pathname} → 流中断：${err.message}`);
       try {
-        res.write(`data: ${JSON.stringify({ type: 'error', message: err.message })}\n\n`);
+        res.write(`data: ${JSON.stringify({ type: 'error', message: err.message, requestId: reqId })}\n\n`);
         res.write('data: {"type":"end"}\n\n');
         res.end();
       } catch {
@@ -98,8 +104,14 @@ export async function handleRequest(req, res, { authToken }) {
     }
     const known = err.isUserError || err instanceof SurfaceError;
     const status = known ? err.status || 400 : 500;
-    if (!known) console.error('[server]', err);
-    const body: { error: string; stale?: unknown; snapshot?: unknown } = { error: err.message || '服务器内部错误' };
+    // 已知错误只记一行（不带栈，日志可读）；未知错误要栈，否则只能靠猜
+    const line = `[req ${reqId}] ${method} ${pathname} → ${status} ${err.message}`;
+    if (known) console.warn(line);
+    else console.error(line, err);
+    const body: { error: string; requestId: string; stale?: unknown; snapshot?: unknown } = {
+      error: err.message || '服务器内部错误',
+      requestId: reqId,
+    };
     // 工作台冲突/归档时把最新快照一并带回，前端不用再发一次请求
     if (err.stale) body.stale = err.stale;
     if (err.snapshot) body.snapshot = err.snapshot;

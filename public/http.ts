@@ -33,8 +33,15 @@ export async function api(path: string, opts: RequestInit & { headers?: Record<s
   }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    const err: Error & { status?: number } = new Error(data.error || `HTTP ${res.status}`);
+    // 服务端每个响应都带 X-Request-Id：把它拼进用户看到的文本里，
+    // 「它报错了」就变成「你报的那个编号我在日志里找到了」——排查少一轮来回。
+    const reqId = res.headers.get('x-request-id') || data.requestId || '';
+    const err: Error & { status?: number; requestId?: string } = new Error(
+      `${data.error || `HTTP ${res.status}`}${reqId ? `（编号 ${reqId}）` : ''}`,
+    );
     err.status = res.status;   // 调用方要按状态码分流（404 = 东西没了）
+    err.requestId = reqId || undefined;
+    if (reqId) console.warn('[api]', path, res.status, reqId, data.error || '');
     throw err;
   }
   return data;

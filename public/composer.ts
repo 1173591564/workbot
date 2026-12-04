@@ -404,7 +404,8 @@ export async function send(regenNodeId = null, artifactResponse = null) {
     resStatus = res.status;
     if (!res.ok) {
       const data = await res.json().catch(() => ({}));
-      throw new Error(data.error || `HTTP ${res.status}`);
+      const reqId = res.headers.get('x-request-id') || data.requestId || '';
+      throw new Error(`${data.error || `HTTP ${res.status}`}${reqId ? `（编号 ${reqId}）` : ''}`);
     }
     if (!res.body) throw new Error('浏览器不支持流式读取');
 
@@ -511,7 +512,8 @@ export async function send(regenNodeId = null, artifactResponse = null) {
           browserPreviewImage = evt.image;
           break;
         case 'error':
-          handle.fail(evt.message);
+          // 带上服务端编号：用户报「它报错了」时能直接对上日志里的那一行
+          handle.fail(evt.requestId ? `${evt.message}（编号 ${evt.requestId}）` : evt.message);
           els.hintText.textContent = '生成中断';
           break;
         case 'done':
