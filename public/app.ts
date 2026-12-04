@@ -26,6 +26,7 @@ import {
   startEdit,
 } from './chat-ui.js';
 import { addFiles, send, stopStreaming, retrySend, refreshSession } from './composer.js';
+import { bindBackup } from './backup.js';
 import { initPanel, closePanel } from './panel.js';
 import {
   fillSettingsForm,
@@ -174,6 +175,7 @@ function bindEvents() {
     if (!matchMedia('(pointer: coarse)').matches) els.input.focus();
   }
   bindSessionSearch();
+  bindBackup();
   $('#btnNew').addEventListener('click', newSession);
   $('#btnNewTop')?.addEventListener('click', newSession);
 

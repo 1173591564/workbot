@@ -269,6 +269,19 @@
         <span class="field-hint">决定助手的语气和边界，改动立即生效于新消息。</span>
       </label>
 
+      <div class="field">
+        <span class="field-label">数据备份</span>
+        <div class="backup-row">
+          <button class="btn-ghost small" id="btnExport" type="button">导出全部数据</button>
+          <button class="btn-ghost small" id="btnImport" type="button">从备份导入</button>
+          <input type="file" id="importFile" accept="application/json,.json" hidden>
+        </div>
+        <span class="field-hint">
+          导出的是全部对话与工作台（JSON）。浏览器里直接下载；手机上会复制到剪贴板，粘贴到备忘录保存即可。
+          导入按 id 去重，同一个文件重复导入不会产生重复对话。
+        </span>
+      </div>
+
       <div class="search-status" id="searchStatus"></div>
       <span class="field-hint version-line" id="shellVersion" hidden></span>
       <span class="field-hint version-line" id="serverVersion" hidden></span>

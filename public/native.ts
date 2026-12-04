@@ -19,6 +19,8 @@ interface AndroidBridge {
   copyText?: (text: string) => void;
   getVersionName?: () => string;
   pickFile?: (callbackId: string) => void;
+  /** 后续原生实现：把一段文本写成文件（下载目录）。现在没有，页面会退回剪贴板 */
+  saveText?: (fileName: string, text: string) => boolean;
   takePhoto?: (callbackId: string) => void;
 }
 

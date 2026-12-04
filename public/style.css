@@ -1166,6 +1166,14 @@ html[data-theme="dark"] .send-btn { color: #1a1710; }
   max-height: 340px;
 }
 .input-row { display: flex; gap: 7px; }
+/* 数据备份：两个按钮并排，手机上窄到放不下就换行 */
+.backup-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+.backup-row .btn-ghost.small { flex: 0 1 auto; }
+.backup-row .btn-ghost.small[disabled] { opacity: .5; }
 .input-row input { flex: 1; }
 .btn-ghost.small {
   border: 1px solid var(--line);
