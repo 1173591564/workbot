@@ -18,6 +18,7 @@ import { handleFiles } from './http-files.js';
 import { handleSessions } from './http-sessions.js';
 import { handleSurfaces } from './http-surfaces.js';
 import { handleChat } from './http-chat.js';
+import { buildInfo } from './build-info.js';
 
 export async function handleRequest(req, res, { authToken }) {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
@@ -64,11 +65,16 @@ export async function handleRequest(req, res, { authToken }) {
 
     if (pathname === '/api/health') {
       const cfg = getConfig();
+      const info = buildInfo();
       return json(res, 200, {
         ok: true,
         hasKey: !!cfg.apiKey,
         webSearch: cfg.webSearch,
         node: process.version,
+        // 版本三元组：部署后用 curl 一眼看出线上是不是刚发的那版
+        version: info.version,
+        commit: info.commit,
+        builtAt: info.builtAt,
       });
     }
 

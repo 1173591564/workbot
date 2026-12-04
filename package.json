@@ -1,11 +1,16 @@
 {
   "name": "workbot",
+  "version": "0.1.0",
   "private": true,
   "type": "module",
   "scripts": {
     "build": "tsc",
     "dev": "tsc --watch --preserveWatchOutput",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "check": "node scripts/check-css.mjs",
+    "gate": "npm run check && npm run typecheck && npm run build",
+    "test": "node scripts/run-tests.mjs",
+    "test:raw": "node --test tests/"
   },
   "devDependencies": {
     "typescript": "6.0.3",
