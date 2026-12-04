@@ -83,10 +83,10 @@ tsc --noEmit  →  npm run build  →  node --test tests/（装 chromium，断�
 
 | 项 | 为什么现在 | 做完的样子 | 量级 |
 | --- | --- | --- | --- |
-| 部署自检脚本 `scripts/verify-deploy.mjs`（未落地） | 前端靠 `?v=<mtime>` 破缓存，mtime 同步方式一变手机上就会拿旧模块（README 里已标为限制） | 一条命令检查：`/api/health` 版本、`app.js?v=` 是否与本地一致、静态 MIME、壳契约 globals 是否在 | 2h |
-| `strict` 渐进开启 | `tsconfig` 是 `strict: false` + `checkJs: true`，`any` 满街跑；上一轮我改 `createComponent` 那段就是靠手写 union 绕过 | 先 `noImplicitAny` 观察，再 `strictNullChecks` 收口；分批 + 门禁 | 1–2 天 |
-| 安卓 APK 构建验证 | 上一轮我只能静态审阅 Java（沙箱没 SDK） | 本地/CI 跑 `gradle assembleDebug`，把 APK 装到真机过一遍验收清单 | 半天（依赖环境） |
-| 错误可诊断 | 前端很多 `catch` 只 toast 一句话 | 全局 `window.onerror` 收口 + 错误码，配版本标识一起上报/展示 | 1 天 |
+| 部署自检脚本 | 出问题的第一反应是「重启试试」，但真正常见的原因是环境（令牌、端口、data 目录权限、Node 版本） | **已完成**：`scripts/selfcheck.mjs`（`npm run selfcheck`）只读地查运行时/配置/端口三态/鉴权/局域网地址，`--json` 给 CI | 2h |
+| `strict` 渐进开启 | `tsconfig` 是 `strict: false` + `checkJs: true`，`any` 满街跑 | **部分完成**：5 个零成本严格项已开；`useUnknownInCatchVariables` 收到 0（`lib/errors.ts` / `public/errors.ts`）；`noImplicitAny` 装上**下行棘轮**（`scripts/check-strict.mjs` + `strict-baseline.json`，只许变少），当前 822 处待收 | 1–2 天（持续） |
+| 安卓 APK 构建验证 | 上一轮我只能静态审阅 Java（沙箱没 SDK） | 本地/CI 跑 `gradle assembleDebug`，把 APK 装到真机过一遍验收清单 | 半天（**只能在有 SDK 的机器上做**） |
+| 错误可诊断 | 用户只会说「它报错了」，日志里没有关联字段 | **已完成**：每个响应带 `X-Request-Id`，界面显示「（编号 a1b2c3）」，日志一行 `[req a1b2c3] POST /api/chat → 400 原因`；已知错误不带栈、未知错误带栈 | 1 天 |
 
 ### L2 架构收口（你之前说「只讨论」，但已经有方向可拍）
 
