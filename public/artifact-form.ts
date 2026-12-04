@@ -49,17 +49,58 @@ function safeMarkup(html) {
   return output;
 }
 
+/* 注意：这个函数会被 toString() 塞进 iframe 里执行——不能引用外部变量，
+   也不能出现反引号/模板字符串（外层是模板字符串拼 srcdoc）。 */
 function bridge(parentOrigin) {
   const form = document.getElementById('artifact-fields');
-  const post = (type, data) => parent.postMessage({ type, ...data }, parentOrigin);
+  const post = (type, data) => parent.postMessage(Object.assign({ type: type }, data), parentOrigin);
+  const fields = () => form.querySelectorAll('input,textarea,select') as unknown as any[];
+  // 表单填了什么 → 回传宿主，视图重建（重画/切分支/回前台）后再灌回来
+  const collect = () => {
+    const out = {};
+    for (const n of fields()) {
+      if (!n.name) continue;
+      if (n.type === 'checkbox') out[n.name] = n.checked ? (n.value || 'on') : '';
+      else if (n.type === 'radio') { if (n.checked) out[n.name] = n.value; }
+      else if (n.tagName === 'SELECT' && n.multiple) out[n.name] = [...n.selectedOptions].map((o) => o.value);
+      else out[n.name] = n.value;
+    }
+    return out;
+  };
+  const apply = (values) => {
+    for (const n of fields()) {
+      if (!n.name || !Object.prototype.hasOwnProperty.call(values, n.name)) continue;
+      const v = values[n.name];
+      if (n.type === 'checkbox') n.checked = Array.isArray(v) ? v.includes(n.value || 'on') : !!v && (v === true || v === 'on' || v === n.value);
+      else if (n.type === 'radio') n.checked = v === n.value;
+      else if (n.tagName === 'SELECT' && n.multiple) {
+        const want = Array.isArray(v) ? v : [v];
+        for (const o of n.options) o.selected = want.includes(o.value);
+      } else n.value = typeof v === 'string' ? v : '';
+    }
+  };
+  let timer: any = 0;
+  const push = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => post('artifact-values', { values: collect() }), 150);
+  };
+  form.addEventListener('input', push);
+  form.addEventListener('change', push);
+  window.addEventListener('message', (event) => {
+    const d = event.data;
+    if (d && d.type === 'artifact-values' && d.values && typeof d.values === 'object') apply(d.values);
+  });
   document.getElementById('artifact-review').addEventListener('click', (event) => {
-    const f = form as HTMLFormElement;
-    if (!event.isTrusted || !HTMLFormElement.prototype.reportValidity.call(f)) return;
-    post('artifact-review', { fields: [...new FormData(f)] });
+    if (!event.isTrusted || !HTMLFormElement.prototype.reportValidity.call(form as HTMLFormElement)) return;
+    post('artifact-review', { fields: [...new FormData(form as HTMLFormElement)] });
   });
   new ResizeObserver(([entry]) => post('artifact-height', { height: Math.ceil(entry.contentRect.height) }))
     .observe(document.body);
 }
+
+/* 表单填写值按 assistantId 存：消息区重画会重建 iframe，值不能跟着 DOM 一起没 */
+const valueCache = new Map<string, Record<string, any>>();
+export const clearArtifactValues = (key?: string) => { if (key) valueCache.delete(key); };
 
 let activeFrame;
 window.addEventListener('message', (event) => {
@@ -70,10 +111,12 @@ window.addEventListener('message', (event) => {
     active.frame.height = Math.max(80, Math.min(640, data.height));
   } else if (data?.type === 'artifact-review') {
     active.onReview(validArtifactFields(data.fields) ? data.fields : null);
+  } else if (data?.type === 'artifact-values' && active.key && data.values && typeof data.values === 'object') {
+    valueCache.set(active.key, data.values);
   }
 });
 
-export function createArtifactFrame(html, onReview) {
+export function createArtifactFrame(html, onReview, opts: { key?: string } = {}) {
   const markup = safeMarkup(html);
   if (!markup.querySelector('input,textarea,select')) return null;
   const nonce = Array.from(crypto.getRandomValues(new Uint8Array(16)), (n) => n.toString(16).padStart(2, '0')).join('');
@@ -102,6 +145,14 @@ export function createArtifactFrame(html, onReview) {
     </style>
     <form id="artifact-fields">${markup.innerHTML}<button id="artifact-review" type="button">预览表单回复</button></form>
     <script nonce="${nonce}">(${bridge.toString()})(${JSON.stringify(location.origin)})</script>`;
-  activeFrame = { frame, onReview };
+  const key = opts.key || '';
+  activeFrame = { frame, onReview, key };
+  // 重建后把上次填的值灌回去（等壳自己的 ready 落地再发，否则没人听）
+  if (key) {
+    frame.addEventListener('load', () => {
+      const saved = valueCache.get(key);
+      if (saved) frame.contentWindow?.postMessage({ type: 'artifact-values', values: saved }, '*');
+    });
+  }
   return frame;
 }

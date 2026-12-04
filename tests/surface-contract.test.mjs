@@ -231,7 +231,10 @@ test('validateActionRequest accepts declared actions and refuses stale or forged
 
 test('paths follow JSON Pointer rules and cannot reach the prototype chain', () => {
   assert.deepEqual(parsePath('/a/b~1c/0'), ['a', 'b/c', '0']);
-  for (const bad of ['a', '', '/', '/__proto__/x', '/a/__proto__', '/a/constructor', '//']) {
+  // 裸 ~ 不是合法转义：放行它就等于让「/a~b」和规范写法「/a~0b」指向同一个键
+  // 却是两个字符串身份（fieldRev / drafts / edits 全按字符串比对）
+  assert.deepEqual(parsePath('/a~0b'), ['a~b']);
+  for (const bad of ['a', '', '/', '/__proto__/x', '/a/__proto__', '/a/constructor', '//', '/a~b', '/a~2', '/x/~']) {
     assert.equal(parsePath(bad), null, bad);
   }
   const data = { a: { 'b/c': [{ x: 1 }] } };

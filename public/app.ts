@@ -281,7 +281,9 @@ function bindEvents() {
     window.visualViewport.addEventListener('resize', () => {
       updateTypingLock();
       // 键盘弹收改变可视高度时，把编辑中的气泡重新送回可视区中部
-      const ed = state.editing && document.querySelector('.msg.editing');
+      // 编辑态是 ui.editSession（state.editing 只在点发送那一瞬短暂存在），
+      // 写成 state.editing 的话这段「把编辑中的气泡送回可视区」永远不会跑
+      const ed = ui.editSession && document.querySelector('.msg.editing');
       if (ed) ed.scrollIntoView({ block: 'center' });
     });
     window.visualViewport.addEventListener('scroll', updateTypingLock);

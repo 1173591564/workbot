@@ -68,7 +68,12 @@ export const isPathRef = (v: unknown): v is { path: string } => isPlainObject(v)
 /** JSON Pointer → 键数组；非法路径（空键、原型链键）返回 null */
 export function parsePath(path) {
   if (typeof path !== 'string' || path.length > 200 || !PATH_RE.test(path)) return null;
-  const keys = path.split('/').slice(1).map((s) => s.replace(/~1/g, '/').replace(/~0/g, '~'));
+  const raw = path.split('/').slice(1);
+  // 裸 ~（不是 ~0/~1 的转义）按 RFC 6901 是非法指针。放行它就等于承认
+  // 「/a~b」和规范写法「/a~0b」指向同一个键、却是两个不同的字符串身份——
+  // fieldRev / drafts / edits 全按字符串比对，一字段两身份就是静默的版本错位。
+  if (raw.some((seg) => /~(?![01])/.test(seg))) return null;
+  const keys = raw.map((s) => s.replace(/~1/g, '/').replace(/~0/g, '~'));
   return keys.some((k) => !k || FORBIDDEN_KEYS.has(k)) ? null : keys;
 }
 

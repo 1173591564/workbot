@@ -1947,6 +1947,10 @@ html[data-theme="dark"] .s-choice-opt.is-on { color: #1a1710; }
 .s-conflict-actions { grid-column: 2; display: flex; flex-wrap: wrap; gap: 8px; }
 .s-conflict-actions .s-btn { min-height: 32px; padding: 4px 12px; font-size: 12.5px; }
 
+/* 脚本岛/无主字段的冲突兜底条：输入组件之外没有别的地方能选边 */
+.s-clash-bar { display: flex; flex-direction: column; gap: 8px; padding: 0 16px 10px; }
+.s-clash-bar[hidden] { display: none; }
+
 /* ---------- 按钮 ---------- */
 .s-btn {
   display: inline-flex;

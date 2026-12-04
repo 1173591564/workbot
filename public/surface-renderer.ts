@@ -117,6 +117,9 @@ function createInput(c, ctx) {
         const sig = JSON.stringify(list);
         if (sig === optionSig) return;
         optionSig = sig;
+        // 重建会销毁当前聚焦的那个 radio：记下「哪个 value 聚焦/选中」，重建后还原
+        const focusedValue = radios.find((r) => r === document.activeElement || r.parentElement?.contains(document.activeElement))?.value ?? null;
+        const checkedValue = radios.find((r) => r.checked)?.value ?? null;
         radios = list.map((o) => {
           const opt = el('label', 's-choice-opt');
           const radio = el('input');
@@ -131,7 +134,9 @@ function createInput(c, ctx) {
           return radio;
         });
         group.replaceChildren(...radios.map((r) => r.parentElement));
+        if (checkedValue !== null) for (const r of radios) r.checked = r.value === checkedValue;
         paintChoice();
+        if (focusedValue !== null) radios.find((r) => r.value === focusedValue)?.focus({ preventScroll: true });
       };
       control = group;
       disable = (v) => { for (const r of radios) r.disabled = v; };
@@ -166,11 +171,13 @@ function createInput(c, ctx) {
           optionSig = sig;
           const blank = el('option', '', '（请选择）');
           blank.value = '';
+          const keep = control.value;   // 重建 option 会把选中态打回第一项
           control.replaceChildren(blank, ...list.map((o) => {
             const opt = el('option', '', optionLabel(o));
             opt.value = optionValue(o);
             return opt;
           }));
+          if (keep && [...control.options].some((o) => o.value === keep)) control.value = keep;
         };
         read = () => control.value;
         write = (v) => { control.value = v === null || v === undefined ? '' : String(v); };
@@ -205,9 +212,11 @@ function createInput(c, ctx) {
     const snapshot = ctx.getSnapshot();
     const draft = ctx.getDrafts()[c.bind];
     renderOptions(ctx.getData());
-    // 归档（回退/切分支/会话没了）之后只读：不能再改，也就不可能再产生新的草稿
+    // 归档（回退/切分支/会话没了）之后只读：不能再改，也就不可能再产生新的草稿。
+    // 动作执行期间同样只读——脚本岛早就按这个口径（readonly: isBusy），
+    // 输入组件却只认 archived，于是同一块工作台里一半只读一半可编辑。
     const archived = snapshot.status !== 'active';
-    disable(archived);
+    disable(archived || ctx.isBusy());
     useServer.disabled = keepMine.disabled = archived;
     // 用户正在打字（有草稿）时不要动输入框；没草稿就跟随服务端
     if (!draft || !focused()) write(draft ? draft.value : getPath(snapshot.data, c.bind));
@@ -406,7 +415,11 @@ function createScriptIsland(c, ctx) {
     frame.contentWindow.postMessage({ source: 'wb-host', ...msg }, '*');
   };
   const sendState = () => {
-    if (!frame.isConnected) { liveIslandSyncs.delete(sendState); return; }
+    // 还没挂进文档时什么都别发，但绝不能顺手把自己从登记表删掉：
+    // 视图构造期就会先 syncAll 一次（那时节点还没插入），删掉之后这一代岛
+    // 再也收不到主题同步。摘表只由 dispose 负责。
+    if (!frame.isConnected) return;
+    liveIslandSyncs.add(sendState);
     post({
       type: 'state',
       data: ctx.getData(),
@@ -461,17 +474,35 @@ function createScriptIsland(c, ctx) {
   };
   ctx.registerIsland(handler);
 
-  // 第二次 load = 自导航。第一次是 srcdoc 自己的加载
+  // 第二次 load = 自导航。第一次是 srcdoc 自己的加载。
+  // 第一次 load 同时兜底「ready 消息没送到」：srcdoc 的加载是异步的，但壳的
+  // ready 有可能在宿主挂上 handler 之前就 post 出去（重建视图时尤其容易），
+  // 只等 ready 的岛屿会永远空白、也不执行模型代码。load 之后补一次 exec。
   let loads = 0;
   frame.addEventListener('load', () => {
     loads += 1;
     if (loads > 1) {
       fail('脚本试图离开沙箱，已停用');
       try { frame.removeAttribute('srcdoc'); frame.src = 'about:blank'; } catch { /* ignore */ }
+      return;
     }
+    if (!execSent) {
+      execSent = true;
+      post({ type: 'exec', code: c.code });
+    }
+    sendState();
   });
 
-  return { node: wrap, sync: sendState };
+  /* 卸载：视图重建/销毁时必须把登记表里的引用摘干净——sendState 闭包攥着
+     frame 和整个 ctx（快照、草稿、回调），只靠「下次主题切换时自我清理」
+     等于把每一代重建的岛都留在内存里。 */
+  const dispose = () => {
+    dead = true;
+    liveIslandSyncs.delete(sendState);
+    ctx.unregisterIsland(handler);
+  };
+
+  return { node: wrap, sync: sendState, dispose };
 }
 
 /* ------------------------------------------------------------------ */
@@ -600,6 +631,10 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
   banner.append(icon('lock'), bannerText);
   banner.hidden = true;
   const body = el('div', 'surface-body');
+  // 脚本岛/已被补丁删掉的字段没有输入组件来承载冲突选边——没有这块，
+  // 冲突永远解不掉（服务端一直 409），整个工作台就死在那儿
+  const clashBar = el('div', 's-clash-bar');
+  clashBar.hidden = true;
   const status = el('p', 'surface-status');
   const statusIcon = icon('spinner');
   const statusText = el('span', 'surface-status-text');
@@ -612,13 +647,15 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
   compact.type = 'button';
   const compactText = el('span', 'surface-compact-text');
   compact.append(compactText, icon('expand', 'is-end'));
-  root.append(head, compact, banner, body, status, foot);
+  root.append(head, compact, banner, body, clashBar, status, foot);
 
   let current = snapshot;
   let currentDrafts = drafts;
   let data = withDrafts(snapshot, drafts);
   let signature = null;
   let syncers = [];
+  let disposers = [];   // 脚本岛的卸载钩子（重建/销毁时必须调）
+  let running = false;  // 动作是否正在执行（本视图的即时状态，不等快照回填）
   let progress = null;
   let flash = null;
   let countsSummary = '';
@@ -639,17 +676,20 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
     onDraft,
     onResolve,
     onAction,
-    isBusy: () => busyIn(current) || !!isBusy?.(),
+    isBusy: () => running || busyIn(current) || !!isBusy?.(),
     registerIsland: (h) => islands.add(h),
     unregisterIsland: (h) => islands.delete(h),
   };
 
   function rebuild() {
     const byId = new Map(current.components.map((c) => [c.id, c]));
+    for (const dispose of disposers) { try { dispose(); } catch { /* ignore */ } }
+    disposers = [];
     syncers = [];
     const build = (c) => {
-      const part = createComponent(c, ctx);
+      const part = createComponent(c, ctx) as { node: HTMLElement; container?: HTMLElement; sync?: () => void; dispose?: () => void };
       if (part.sync) syncers.push(part.sync);
+      if (part.dispose) disposers.push(part.dispose);
       if (c.children) {
         const kids = c.children.map((id) => byId.get(id)).filter(Boolean).map(build);
         (part.container || part.node).append(...kids);
@@ -674,7 +714,35 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
     countsSummary = parts.length ? parts.join(' · ') : '查看内容';
   }
 
+  /* 只有脚本岛/无主字段的冲突需要这块兜底：输入组件自己画冲突条 */
+  function renderClashBar() {
+    const owned = new Set(current.components
+      .filter((c) => ['TextField', 'TextArea', 'Select', 'Choice', 'Checkbox'].includes(c.type))
+      .map((c) => c.bind));
+    const orphans = (Object.entries(currentDrafts) as [string, { conflict?: { value: any; rev: number } }][])
+      .filter(([path, d]) => !!d?.conflict && !owned.has(path)) as [string, { conflict: { value: any; rev: number } }][];
+    clashBar.replaceChildren();
+    clashBar.hidden = !orphans.length;
+    if (!orphans.length) return;
+    for (const [path, d] of orphans) {
+      const row = el('div', 's-conflict');
+      const text = el('p', 's-conflict-text',
+        `「${path}」被 Hermes 改过（v${d.conflict.rev}）：${clip(formatValue(d.conflict.value), 120) || '（空）'}。你本地还有一版没提交的改动。`);
+      const acts = el('div', 's-conflict-actions');
+      const useServer = el('button', 's-btn v-secondary', '用 Hermes 的');
+      const keepMine = el('button', 's-btn v-secondary', '保留我的');
+      useServer.type = keepMine.type = 'button';
+      useServer.addEventListener('click', () => ctx.onResolve(path, 'server'));
+      keepMine.addEventListener('click', () => ctx.onResolve(path, 'mine'));
+      if (current.status !== 'active') { useServer.disabled = true; keepMine.disabled = true; }
+      acts.append(useServer, keepMine);
+      row.append(icon('conflict'), text, acts);
+      clashBar.append(row);
+    }
+  }
+
   function renderChrome() {
+    renderClashBar();
     // 内联只是入口卡：正文、交互、冲突选边全部只在展开面板里发生。
     // 有冲突时入口卡给警告——用户点进面板再做决策。
     const clashCount = (Object.values(currentDrafts) as { conflict?: any }[]).filter((d) => d?.conflict).length;
@@ -819,6 +887,14 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
       if (progress) flash = null;
       renderChrome();
     },
+    /** 动作开始/结束：立刻把 busy 推到岛和输入组件，不等服务端快照回填 */
+    setBusy(on) {
+      const next = !!on;
+      if (running === next) return;
+      running = next;
+      syncAll();
+    },
+    isBusy: () => running || busyIn(current) || !!isBusy?.(),
     setFlash(text, err = false) {
       flash = text ? { text, err } : null;
       renderChrome();
@@ -826,6 +902,8 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
     destroy() {
       setExpanded(false, true);
       document.removeEventListener('keydown', onKey);
+      for (const dispose of disposers) { try { dispose(); } catch { /* ignore */ } }
+      disposers = [];
       syncers = [];
       islands.clear();
       window.removeEventListener('message', onMessage);

@@ -120,6 +120,17 @@ function renderInline(text) {
     return `${pre}<a href="${sanitizeUrl(trimmed)}" target="_blank" rel="noopener noreferrer">${trimmed}</a>${tail}`;
   });
 
+  // 到这里为止出现的 < 只可能是我们自己造的标签（用户输入已被 escapeHtml 掉）。
+  // 强调类正则是对整串跑的文字替换，落在属性里就会把 URL/alt 咬出 <em>——
+  // 先把标签整体替换成占位符，跑完再还原。
+  // 占位符用 STX（\u0002）：SOH（\u0001）已被上面的公式占位符占用，
+  // 混用会让公式在还原标签那一步被当成标签吞掉（西文公式直接消失）。
+  const tags = [];
+  s = s.replace(/<\/?(?:a|img)\b[^>]*>/g, (tag) => {
+    tags.push(tag);
+    return `\u0002${tags.length - 1}\u0002`;
+  });
+
   s = s
     .replace(/\*\*\*([^*]+)\*\*\*/g, '<strong><em>$1</em></strong>')
     .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
@@ -128,6 +139,8 @@ function renderInline(text) {
     .replace(/(^|[^\w])_([^_\n]+)_(?!\w)/g, '$1<em>$2</em>')
     .replace(/~~([^~]+)~~/g, '<del>$1</del>')
     .replace(/&lt;br\s*\/?&gt;/gi, '<br>');
+
+  s = s.replace(/\u0002(\d+)\u0002/g, (_, i) => tags[Number(i)] || '');
 
   // 还原行内代码
   s = s.replace(/\u0000(\d+)\u0000/g, (_, i) => codes[Number(i)] || '');

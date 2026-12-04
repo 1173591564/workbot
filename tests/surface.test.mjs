@@ -443,3 +443,27 @@ test('workbench: export includes surfaces and import restores node fields', { ti
   assert.equal(surface.title, '简历编辑');
   assert.equal(surface.revision, 1);
 });
+
+test('workbench: 回退换代后，锚点仍在路径上的旧代际工作台也归档（不再静默执行）', { timeout: 20_000 }, async (t) => {
+  const hermes = await startFakeHermes(t, (entry, i, res) => streamText(res, i === 0 ? OPEN : '第二轮普通回答。'));
+  const bot = await startChatbot(t, { hermesUrl: hermes.url });
+  const { sessionId, surfaceId } = await openWorkbench(bot);
+
+  // 再走一轮深度对话，拿到一个新的用户节点当作回退锚点：
+  // 回退它之后，工作台的锚点（第一轮的回答）仍然在路径上
+  const events = await sseEvents(await bot.chat({ sessionId, message: '再问一句', deep: true }));
+  const anchor = events.find((event) => event.type === 'user').id;
+
+  const rewoundRes = await bot.rewind(sessionId, anchor);
+  assert.equal(rewoundRes.status, 200);
+  const rewound = await rewoundRes.json();
+  assert.deepEqual(rewound.archivedSurfaces, [surfaceId], '旧代际的工作台必须一起归档');
+
+  const { surface } = await bot.surface(surfaceId);
+  assert.equal(surface.status, 'archived');
+  assert.equal(surface.archivedReason, 'generation-rewound');
+
+  const refused = await bot.action(surfaceId, actionBody());
+  assert.equal(refused.status, 409);
+  assert.equal(hermes.requests.length, 2);
+});

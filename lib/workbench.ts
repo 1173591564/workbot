@@ -414,7 +414,7 @@ export async function runDeepTurn({ session, userNode, prompt, browserPreview = 
       } else {
         // 工作台锚在这条回答上：回退/切分支后它跟着这条消息一起失效
         try {
-          const created = await surfaces.create({ sessionId, anchorNodeId: assistantNode.id, surface: parsed });
+          const created = await surfaces.create({ sessionId, anchorNodeId: assistantNode.id, surface: parsed, hermesGen: session.hermesGen || 0 });
           out.surfaceId = created.surface.id;
           out.snapshot = surfaces.snapshot(created.surface.id);
           surfaceHandled = true;

@@ -128,6 +128,18 @@ export function newEventId() {
   return `evt-${[...bytes].map((b) => b.toString(16).padStart(2, '0')).join('')}`;
 }
 
+/**
+ * 断线「不确定期」的那一次动作：请求可能已经落地，也可能根本没发出去。
+ * 不再用「动作条数/版本变了」这种旁证猜自己的动作有没有被受理——快照里的
+ * briefAction 带 eventId，直接按 id 认领；认领不到且锁空着，才断定没落地。
+ */
+const inFlight = new Map<string, { eventId: string; at: number }>();
+
+/** 快照里有没有我这一次动作（可能已从 briefAction 列表里被裁掉，故 up-to-date 侧也算） */
+function settled(surface: any, eventId: string) {
+  return !!surface?.actions?.some((a: any) => a.eventId === eventId);
+}
+
 export async function refreshSessionKeepingScroll() {
   if (!state.sessionId || state.streaming) return;
   const y = els.scroll.scrollTop;
@@ -164,7 +176,9 @@ export async function runSurfaceAction(surfaceId, button) {
 
   state.surfaceFlashes.delete(surfaceId);
   state.surfaceRuns.add(surfaceId);
+  inFlight.set(surfaceId, { eventId: body.eventId, at: Date.now() });
   live()?.setProgress('等待 Hermes 响应…');
+  live()?.setBusy?.(true);
   const ctrl = new AbortController();
   let completed = false;
   try {
@@ -190,6 +204,15 @@ export async function runSurfaceAction(surfaceId, button) {
       startSurfacePoll(surfaceId);
       return;
     }
+    // 200 + JSON = 幂等重放的受理回执（同一 eventId 已受理过），不是 SSE 流。
+    // 当成流去读会 0 字节 EOF，白白报一次「连接中断，动作可能已提交」。
+    if (res.headers.get('content-type')?.includes('application/json')) {
+      const ack = await res.json();
+      if (ack?.surface) applySnapshot(ack.surface);
+      if (surfaceBusy(ack.surface || snapshot)) startSurfacePoll(surfaceId);
+      completed = true;
+      return;
+    }
     await readSurfaceStream(res, surfaceId, ctrl);
     completed = true;
   } catch {
@@ -199,6 +222,11 @@ export async function runSurfaceAction(surfaceId, button) {
   } finally {
     state.surfaceRuns.delete(surfaceId);
     live()?.setProgress(null);
+    live()?.setBusy?.(false);
+    // 认领到就清掉；没认领到先留着，交给轮询判定是「没落地」还是「还没来得及写」
+    const mine = inFlight.get(surfaceId);
+    if (!mine || mine.eventId !== body.eventId) { /* 被后来的一次覆盖了 */ }
+    else if (settled(state.surfaces.get(surfaceId), body.eventId)) inFlight.delete(surfaceId);
     // 动作轮在消息树里留下了自己的节点：拉一次会话把「动作 + 回答」接上
     if (completed) await refreshSessionKeepingScroll();
   }
@@ -316,6 +344,8 @@ export async function pollSurface(surfaceId) {
     if (state.sessionId !== ownerSession || surface.sessionId !== state.sessionId) return;
     const local = state.surfaces.get(surfaceId);
     const wasBusy = local ? surfaceBusy(local) : false;
+    const mine = inFlight.get(surfaceId);
+    const mineLanded = mine ? settled(surface, mine.eventId) : true;
     // 断线期间服务端可能已经受理并跑完了动作：本地不知道的动作/版本也算「有变化」
     const unseen = !local || local.actions.length !== surface.actions.length || local.revision !== surface.revision;
     applySnapshot(surface);
@@ -327,6 +357,14 @@ export async function pollSurface(surfaceId) {
     }
     stopSurfacePoll(surfaceId);
     view?.setProgress(null);
+    // 不确定期结束：服务端没有我这一次 eventId → 请求真的没落地，说清楚，
+    // 让用户自己再点一次（绝不由客户端重发，重发会把同一件事做两遍）
+    if (mine && !mineLanded) {
+      inFlight.delete(surfaceId);
+      toast('上次点击没有送达服务端，可以重新点一次', true);
+      return;
+    }
+    if (mine) inFlight.delete(surfaceId);
     if (!wasBusy && !unseen) return;
     const last = surface.actions.at(-1);
     if (last?.state === 'failed' || last?.state === 'unverified') {

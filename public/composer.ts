@@ -188,6 +188,12 @@ export function retrySend() {
   if (!lastSendCtx || state.streaming) return;
   const ctx = lastSendCtx;
   if (ctx.regenNodeId) { send(ctx.regenNodeId); ui.autoRetryCount = 1; return; }
+  // 表单回复：原样再交一次（同样的 assistantId + fields），不重新拼文本
+  if (ctx.artifactResponse && !ctx.userNodeId) {
+    send(null, ctx.artifactResponse);
+    ui.autoRetryCount = 1;
+    return;
+  }
   // 服务端已确认落库的提问（user 事件回过 id）：重试=在这条提问下重新生成，
   // 不能再走全新发送——否则树上挂出重复的提问节点链
   if (ctx.userNodeId) { send(ctx.userNodeId); ui.autoRetryCount = 1; return; }
@@ -257,7 +263,8 @@ export async function send(regenNodeId = null, artifactResponse = null) {
 
   let userMsg = null;
   let localUser = { id: null, role: 'user', content: text, files: files.length ? files : undefined };
-  lastSendCtx = artifactResponse ? null : { text, regenNodeId: regenNodeId || null, files };
+  // 表单回复也要留 ctx：请求在 user 事件落库前失败时，重试按钮必须真的能重试
+  lastSendCtx = { text, regenNodeId: regenNodeId || null, files, artifactResponse: artifactResponse || null };
   ui.autoRetryCount = 0;
   if (regenNodeId) {
     // 复用原来那条提问，只把它后面的回答收起来（视图层）

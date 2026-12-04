@@ -394,3 +394,35 @@ test('workbench in the browser: a queued action waits for the running turn, and 
   await shot(page, 'surface-archived-mobile.png');
   assert.deepEqual(errors, []);
 });
+
+test('workbench in the browser: inputs go read-only while an action runs, then come back', { skip, timeout: 120_000 }, async (t) => {
+  const held = gate();
+  const hermes = await startFakeHermes(t, async (entry, i, res) => {
+    if (i === 0) return streamText(res, reply(RESUME));
+    if (i === 1) await held.opened;
+    return streamText(res, patch({ '/resume/p1': '第一段：重写 1' }));
+  });
+  const bot = await startChatbot(t, { hermesUrl: hermes.url });
+  const { page } = await openPage(t, bot);
+  await page.click('#btnDeep');
+  await page.fill('#input', '帮我改简历');
+  await page.click('#btnSend');
+  await expandSurface(page);
+
+  // 动作卡在执行中：输入组件必须跟脚本岛同一口径（只读），
+  // 否则同一块工作台一半锁死一半还能改，草稿和补丁继续互相踩
+  await page.click('button[data-action="rewrite_selected"]');
+  await page.waitForFunction(
+    (sel) => document.querySelector(sel)?.disabled === true,
+    `${field('/resume/p1')} textarea`,
+    { timeout: 30_000 },
+  );
+  held.release();
+  await status(page, '已更新到 v2');
+  await page.waitForFunction(
+    (sel) => document.querySelector(sel)?.disabled === false,
+    `${field('/resume/p1')} textarea`,
+    { timeout: 30_000 },
+  );
+  assert.equal(await page.isEnabled(`${field('/resume/p1')} textarea`), true);
+});

@@ -15,7 +15,7 @@ import { createRequire } from 'node:module';
 import { once } from 'node:events';
 import http from 'node:http';
 import { test } from 'node:test';
-import { TOKEN, startChatbot, startFakeHermes, streamText } from './helpers.mjs';
+import { TOKEN, startChatbot, startFakeHermes, streamText, waitFor } from './helpers.mjs';
 
 const require = createRequire(import.meta.url);
 let chromium = null;
@@ -284,4 +284,39 @@ test('script island: self-navigation cannot exfiltrate surface data', { timeout:
   await frame.locator('#probe').waitFor({ timeout: 15_000 });
   await page.waitForTimeout(800);
   assert.equal(hits.length, 0, `自导航不该把数据带出设备：${hits.join(',')}`);
+});
+
+/* 回归：「脚本岛字段的冲突没有选边入口」——输入组件才会画冲突条，
+   脚本 edits 的路径被服务端补丁改过之后，草稿一直停在冲突态、动作一直 409，
+   整个工作台就此死锁。冲突兜底条必须能把这一版草稿解掉。 */
+test('script island: a conflict on a script-owned path is resolvable (no deadlock)', { timeout: 60_000, skip }, async (t) => {
+  // 第 0 轮交工作台；之后每一轮都把 /weights/salary 改成 9（模拟服务端/另一台设备的更新）
+  const hermes = await startFakeHermes(t, (entry, i, res) => streamText(res, i === 0
+    ? reply(COMPARATOR)
+    : patchReply({ '/weights/salary': 9 })));
+  const bot = await startChatbot(t, { hermesUrl: hermes.url });
+  const { page, frame } = await openComparator(t, bot);
+
+  // 脚本里拖滑块 → 本地草稿（脚本 edits 的路径，没有任何输入组件承载它）
+  const slider = frame.locator('input[data-weight="salary"]');
+  await slider.fill('8');
+  await page.waitForFunction(() => document.querySelector('.surface-meta')?.textContent.includes('未提交'), null, { timeout: 15_000 });
+
+  // 点动作 → Hermes 回来把同一个路径改成 9：草稿与补丁相撞
+  await frame.locator('#research').click();
+  await page.waitForSelector('.s-clash-bar .s-conflict:not([hidden])', { timeout: 30_000 });
+  assert.match(await page.textContent('.s-clash-bar .s-conflict-text'), /\/weights\/salary/);
+
+  // 选「保留我的」：冲突消失、草稿仍在（以前这里没有任何按钮，点一辈子都解不掉）
+  await page.click('.s-clash-bar .s-conflict .s-conflict-actions button:nth-child(2)');
+  await page.waitForFunction(() => document.querySelector('.s-clash-bar')?.hidden === true, null, { timeout: 15_000 });
+  assert.match(await page.textContent('.surface-meta'), /未提交/);
+
+  // 冲突解开之后动作能落地：不再被 409「请先确认冲突」拦住
+  const before = hermes.requests.length;
+  await frame.locator('#research').click();
+  await waitFor(() => hermes.requests.length > before, {
+    timeout: 30_000,
+    what: '第二次动作抵达 hermes（解开冲突后不该再被 409 挡住）',
+  });
 });

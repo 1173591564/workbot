@@ -135,7 +135,7 @@ export class SurfaceStore {
   }
 
   /** 深轮回答里带出完整工作台时创建 */
-  async create({ sessionId, anchorNodeId, surface }) {
+  async create({ sessionId, anchorNodeId, surface, hermesGen = null }: { sessionId: string; anchorNodeId: string; surface: any; hermesGen?: number | null }) {
     const checked = normalizeSurface(surface);
     if (!checked.ok) throw new SurfaceError(422, `工作台无效：${checked.errors.join('；')}`);
     const id = newId('sf');
@@ -147,6 +147,9 @@ export class SurfaceStore {
       revision: 1,
       createdAt: nowIso(),
       updatedAt: nowIso(),
+      // 属于哪一代 hermes 线程：回退会换代（cb-<sid> → cb-<sid>-rN），
+      // 旧代际的工作台不能在新代际上继续执行
+      hermesGen: Number.isInteger(hermesGen) ? hermesGen : null,
       components: checked.surface.components,
       data: checked.surface.data,
       fieldRev: {},
@@ -256,11 +259,16 @@ export class SurfaceStore {
    * 回退 / 分支切换后：锚点不在当前路径上的工作台归档。
    * 返回被归档的工作台 id 列表。
    */
-  archiveDetached(sessionId, onPath) {
+  archiveDetached(sessionId, onPath, generation = null) {
     const ids = [];
     for (const s of this.bySession(sessionId)) {
-      if (s.status === 'active' && !onPath.has(s.anchorNodeId)) {
-        this.#archive(s, 'anchor-rewound', '工作台已随回退归档');
+      if (s.status !== 'active') continue;
+      // 锚点掉了 / 或者它是回退前那一代的（线程换了代，旧工作台不能接着执行）
+      const detached = !onPath.has(s.anchorNodeId);
+      const staleGen = generation !== null && (s.hermesGen ?? 0) !== generation;
+      if (detached || staleGen) {
+        this.#archive(s, detached ? 'anchor-rewound' : 'generation-rewound',
+          detached ? '工作台已随回退归档' : '工作台属于回退前的代际，已归档');
         ids.push(s.id);
       }
     }

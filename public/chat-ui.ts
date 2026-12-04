@@ -2,7 +2,7 @@
 import { extractRefs } from './references.js';
 import { openPanel, refreshPanel } from './panel.js';
 import { ARTIFACT_FENCE } from './artifact-contract.js';
-import { createArtifactFrame } from './artifact-form.js';
+import { clearArtifactValues, createArtifactFrame } from './artifact-form.js';
 import { escapeHtml, renderMarkdown, sanitizeUrl } from './markdown.js';
 import { state, els, LS, $, el, fmtNum, hooks, ui } from './store.js';
 import { api, toast } from './http.js';
@@ -252,6 +252,7 @@ export function showArtifactForm(msg, assistantId, html) {
     confirm.onclick = (event) => {
       if (!event.isTrusted || !current()) return;
       confirm.disabled = true;
+      clearArtifactValues(assistantId);   // 已经发出去了，别在下次重画时把旧值灌回来
       hooks.send(null, { assistantId, fields });
     };
     const actions = el('div', 'artifact-actions');
@@ -261,7 +262,7 @@ export function showArtifactForm(msg, assistantId, html) {
     review.hidden = false;
     review.scrollIntoView({ block: 'nearest' });
     confirm.focus({ preventScroll: true });
-  });
+  }, { key: assistantId });
   card.append(el('strong', '', '交互表单'),
     el('p', 'artifact-note', '由 Hermes 生成。不要在这里填写密码、验证码或令牌；确认后，回复会进入聊天历史。'));
   if (frame) card.append(frame, status, review);

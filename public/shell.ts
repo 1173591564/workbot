@@ -2,6 +2,7 @@
 import { state, els, LS } from './store.js';
 import { api, toast } from './http.js';
 import { pollSurface, stopAllSurfacePolls, syncSessionSurfaces } from './surfaces-client.js';
+import { getDrafts } from './surface-drafts.js';
 import { scrollToBottom } from './layout.js';
 import { loadSessions, renderWelcome, renderMessages } from './chat-ui.js';
 import { refreshSession, stopStreaming } from './composer.js';
@@ -181,11 +182,27 @@ document.addEventListener('visibilitychange', async () => {
     // 重新 push 进服务器真相,消息树多出一条不存在的回答
     state.streamToken += 1;
     if (state.streaming) stopStreaming();
-    state.messages = session.messages || [];
+    const next = session.messages || [];
+    // 回前台不等于用户想回到最新：正在往上翻的时候整树重画 + 强制滚底
+    // 等于把阅读位置抢走。先判「内容真的变了没有」，再判「刚才在不在底部」。
+    const changed = JSON.stringify(next) !== JSON.stringify(state.messages);
+    const wasAtBottom = els.scroll.scrollTop + els.scroll.clientHeight >= els.scroll.scrollHeight - 8;
+    const keepY = els.scroll.scrollTop;
+    const ownerStream = state.streamToken;
+    state.messages = next;
     state.branches = session.branches || {};
     syncSessionSurfaces(surfaces);
-    renderMessages();
-    scrollToBottom(true);
+    if (changed) {
+      renderMessages();
+      if (wasAtBottom) scrollToBottom(true);
+      else els.scroll.scrollTop = keepY;
+    } else {
+      // 消息没变、工作台快照可能变了：只把新快照灌进已经挂着的视图
+      for (const [surfaceId, view] of state.surfaceViews) {
+        const snap = state.surfaces.get(surfaceId);
+        if (snap && state.streamToken === ownerStream) view.update(snap, getDrafts(surfaceId));
+      }
+    }
     els.hintText.textContent = '内容由 AI 生成，请注意核实';
     loadSessions();
   } catch { /* 网络还没恢复,下次进前台再对账 */ }

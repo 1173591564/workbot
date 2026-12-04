@@ -197,7 +197,7 @@ export async function handleSessions(req, res, { pathname, method }) {
         const gen = (s.hermesGen || 0) + 1;
         updateSession(id, { hermesId: `${base}-r${gen}`, hermesGen: gen, forceHermes: true, deepSeedPending: true });
         // 被回退掉的消息上的工作台随之归档（含还在排队的动作）
-        const archivedSurfaces = surfaces.archiveDetached(id, new Set(pathOf(getSession(id)).map((n) => n.id)));
+        const archivedSurfaces = surfaces.archiveDetached(id, new Set(pathOf(getSession(id)).map((n) => n.id)), gen);
         return { removed, hermesId: `${base}-r${gen}`, archivedSurfaces };
       });
       return json(res, 200, { ok: true, removed: result.removed.length, hermesId: result.hermesId, archivedSurfaces: result.archivedSurfaces });
