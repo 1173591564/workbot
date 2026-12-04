@@ -217,12 +217,67 @@ button { cursor: pointer; background: none; border: 0; padding: 0; }
 .session-item:hover { background: var(--surface-2); color: var(--text); }
 .session-item.active { background: var(--accent-soft); color: var(--text); }
 .session-item.active .s-title { font-weight: 500; }
-.session-item .s-title {
+.session-item .s-main {
   flex: 1;
+  min-width: 0;          /* 不写这条，ellipsis 在 flex 子项里不生效 */
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.session-item .s-title {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.session-item .s-snippet {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.session-item.active .s-snippet { color: var(--text-dim); }
+
+/* 侧栏搜索 */
+.session-search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 10px 6px;
+  padding: 0 8px;
+  height: 30px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  color: var(--text-faint);
+  background: transparent;
+  transition: border-color .14s, color .14s;
+}
+.session-search:focus-within { border-color: var(--accent); color: var(--text-dim); }
+.session-search svg { flex: 0 0 auto; }
+.session-search input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+}
+.session-search input::placeholder { color: var(--text-faint); }
+/* Safari 自带清除按钮会和我们那个打架 */
+.session-search input::-webkit-search-cancel-button { display: none; }
+.session-search .s-clear {
+  flex: 0 0 auto;
+  color: var(--text-faint);
+  font-size: 15px;
+  line-height: 1;
+  padding: 0 2px;
+  border-radius: 3px;
+}
+.session-search .s-clear[hidden] { display: none; }
+.session-search .s-clear:hover { color: var(--text); }
 .session-item .s-badge {
   font-family: var(--mono);
   font-size: 9.5px;

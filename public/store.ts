@@ -51,6 +51,7 @@ export const ui = {
 export const state = {
   config: null,
   sessions: [],
+  sessionQuery: '',   // 侧栏搜索词；空串=不搜，列表是全部
   sessionId: null,
   messages: [],
   model: 'deepseek-flash',
@@ -103,6 +104,8 @@ export const els = {
   sidebar: $('#sidebar'),
   scrim: $('#scrim'),
   sessionList: $('#sessionList'),
+  sessionSearch: $<HTMLInputElement>('#sessionSearch'),
+  sessionSearchClear: $('#sessionSearchClear'),
   messages: $('#messages'),
   scroll: $('#scroll'),
   input: $<HTMLTextAreaElement>('#input'),

@@ -207,8 +207,17 @@ export function exportSessions() {
   return JSON.parse(JSON.stringify(store.sessions));
 }
 
-export function listSessions() {
-  return [...store.sessions]
+/**
+ * 会话列表。带 query 时做搜索：标题命中优先，其次当前分支上的正文命中，
+ * 命中处给出 snippet（前后各带一点上下文）——手机上只有一个列表，不给上下文
+ * 等于让人凭标题猜，翻进去才发现不是。
+ *
+ * 搜索范围是**当前分支**：别的分支上的内容对用户是不可见的，搜出来点进去又是另一条，
+ * 只会让人以为搜错了。
+ */
+export function listSessions(query = '') {
+  const q = String(query || '').trim().toLowerCase();
+  const rows = [...store.sessions]
     .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
     .map((s) => ({
       id: s.id,
@@ -220,6 +229,42 @@ export function listSessions() {
       branchCount: branchPointCount(s),
       hermesId: s.hermesId || null,
     }));
+  if (!q) return rows;
+
+  const out: (typeof rows[number] & { snippet?: string; hit?: 'title' | 'content' })[] = [];
+  for (const s of store.sessions) {
+    const title = String(s.title || '');
+    if (title.toLowerCase().includes(q)) {
+      out.push({ ...rows.find((r) => r.id === s.id)!, hit: 'title' });
+      continue;
+    }
+    const node = pathOf(s).find((n) => String(n.content || '').toLowerCase().includes(q));
+    if (!node) continue;
+    out.push({ ...rows.find((r) => r.id === s.id)!, snippet: snippetAround(String(node.content || ''), q) });
+  }
+  // 排序与列表一致：最近更新在前
+  return out.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+}
+
+/** 命中位置前后各截一段（按码点切，别把 emoji 劈成两半） */
+function snippetAround(text, lowerQuery, width = 34) {
+  const chars = [...text];
+  const lower = [...text.toLowerCase()];
+  const needle = [...lowerQuery];
+  let at = -1;
+  for (let i = 0; i + needle.length <= lower.length; i += 1) {
+    let hit = true;
+    for (let k = 0; k < needle.length; k += 1) {
+      if (lower[i + k] !== needle[k]) { hit = false; break; }
+    }
+    if (hit) { at = i; break; }
+  }
+  if (at < 0) return chars.slice(0, width * 2).join('');
+  const start = Math.max(0, at - width);
+  const end = Math.min(chars.length, at + needle.length + width);
+  const head = start > 0 ? '…' : '';
+  const tail = end < chars.length ? '…' : '';
+  return `${head}${chars.slice(start, end).join('')}${tail}`;
 }
 
 /** 有多少个「有多个版本」的节点，用于列表上标注 */

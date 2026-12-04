@@ -22,9 +22,12 @@ import {
   clearStreamAnchor,
 } from './layout.js';
 
-export async function loadSessions() {
+export async function loadSessions(query = state.sessionQuery) {
   try {
-    const { sessions } = await api('/api/sessions');
+    const url = query ? `/api/sessions?q=${encodeURIComponent(query)}` : '/api/sessions';
+    const { sessions } = await api(url);
+    // 输入框在请求飞行途中又被改了 → 这份结果已经过期，丢掉
+    if (query !== state.sessionQuery) return;
     state.sessions = sessions;
     renderSessionList();
   } catch (err) {
@@ -32,12 +35,60 @@ export async function loadSessions() {
   }
 }
 
+/** 退出搜索态（新建对话、或从别处主动清） */
+export function clearSessionSearch() {
+  if (!state.sessionQuery && !els.sessionSearch?.value) return;
+  state.sessionQuery = '';
+  if (els.sessionSearch) els.sessionSearch.value = '';
+  if (els.sessionSearchClear) els.sessionSearchClear.hidden = true;
+}
+
+/** 侧栏搜索：边打字边搜，250ms 防抖；只发当前输入对应的那一次请求 */
+let searchTimer = 0;
+export function bindSessionSearch() {
+  const input = els.sessionSearch;
+  if (!input) return;
+  const onInput = () => {
+    const q = input.value.trim();
+    const changed = q !== state.sessionQuery;
+    state.sessionQuery = q;
+    els.sessionSearchClear.hidden = !q;
+    if (!changed) return;
+    window.clearTimeout(searchTimer);
+    searchTimer = window.setTimeout(() => void loadSessions(q), 250);
+  };
+  input.addEventListener('input', onInput);
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      // 别让这次 Esc 冒泡到 app.ts 的全局处理：那边会顺手把手机端抽屉关上，
+      // 结果「清一下搜索」变成了「退出搜索并把侧栏藏起来」
+      e.stopPropagation();
+      input.value = '';
+      state.sessionQuery = '';
+      els.sessionSearchClear.hidden = true;
+      void loadSessions('');
+      input.blur();
+    }
+    if (e.key === 'Enter') e.preventDefault();
+  });
+  els.sessionSearchClear.addEventListener('click', () => {
+    input.value = '';
+    state.sessionQuery = '';
+    els.sessionSearchClear.hidden = true;
+    void loadSessions('');
+    input.focus();
+  });
+}
+
 /* ============ 5. 会话列表 ============ */
 
 export function renderSessionList() {
   els.sessionList.innerHTML = '';
   if (!state.sessions.length) {
-    els.sessionList.append(el('div', 'session-empty', '还没有对话记录\n点上面「开启新对话」开始'));
+    els.sessionList.append(el('div', 'session-empty',
+      state.sessionQuery
+        ? `没有匹配「${state.sessionQuery}」的对话\n换个词试试，或按 Esc 清除`
+        : '还没有对话记录\n点上面「开启新对话」开始'));
     return;
   }
   const groups = { 今天: [], 更早: [] };
@@ -51,7 +102,12 @@ export function renderSessionList() {
     for (const s of list) {
       const item = el('div', `session-item${s.id === state.sessionId ? ' active' : ''}`);
       item.dataset.id = s.id;
-      item.append(el('span', 's-title', s.title || '新对话'));
+      // 正文命中时标题下面再挂一行摘要，所以标题/摘要要包成一块竖排，
+      // 不然它们会被 .session-item 的横排 flex 摆成同一行
+      const main = el('div', 's-main');
+      main.append(el('span', 's-title', s.title || '新对话'));
+      if (s.snippet) main.append(el('span', 's-snippet', s.snippet));
+      item.append(main);
       if (s.model === 'deepseek-v4-pro') item.append(el('span', 's-badge', 'Pro'));
       if (s.hermesId) item.append(el('span', 's-badge deep', '深度'));
       const del = el('button', 's-del');

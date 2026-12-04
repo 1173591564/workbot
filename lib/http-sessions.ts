@@ -35,7 +35,14 @@ onSessionDrop((sessionId) => surfaces.removeSession(sessionId));
 export async function handleSessions(req, res, { pathname, method }) {
   /* ---------- 会话 CRUD ---------- */
   if (pathname === '/api/sessions' && method === 'GET') {
-    return json(res, 200, { sessions: listSessions() });
+    // q：会话搜索（标题 + 当前分支正文）。空/超长一律当没查，避免把查询串当正则之类的东西用
+    let q = '';
+    try {
+      q = (new URL(req.url, 'http://localhost').searchParams.get('q') || '').trim().slice(0, 80);
+    } catch {
+      q = '';
+    }
+    return json(res, 200, { sessions: listSessions(q), query: q });
   }
 
   if (pathname === '/api/export' && method === 'GET') {

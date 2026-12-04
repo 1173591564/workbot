@@ -16,6 +16,8 @@ import {
 } from './layout.js';
 import {
   loadSessions,
+  bindSessionSearch,
+  clearSessionSearch,
   renderSessionList,
   openSession,
   renderWelcome,
@@ -147,6 +149,11 @@ function bindEvents() {
   /* 新建对话 */
   function newSession() {
     if (state.streaming) stopStreaming();
+    // 搜索态下新建会话：过滤条件还在的话新会话不满足就被藏起来，
+    // 用户会以为没建成——先清搜索词，再把全量列表拉回来（state.sessions 里
+    // 现在装的还是上一次搜索结果）
+    clearSessionSearch();
+    void loadSessions('');
     untrackDeepRun();
     stopAllSurfacePolls();
     state.streamToken += 1;
@@ -166,6 +173,7 @@ function bindEvents() {
     els.app.classList.remove('mobile-open');
     if (!matchMedia('(pointer: coarse)').matches) els.input.focus();
   }
+  bindSessionSearch();
   $('#btnNew').addEventListener('click', newSession);
   $('#btnNewTop')?.addEventListener('click', newSession);
 
