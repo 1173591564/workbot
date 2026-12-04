@@ -87,6 +87,14 @@
 
   <!-- ================= 主区 ================= -->
   <main class="main">
+    <div class="remote-notice" id="remoteNotice" hidden role="status">
+      <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M20 12a8 8 0 1 1-2.6-5.9M20 4v4h-4"/>
+      </svg>
+      <span id="remoteNoticeText">另一台设备更新了这条对话</span>
+      <button class="remote-notice-apply" id="remoteNoticeApply" type="button">查看</button>
+      <button class="remote-notice-close" id="remoteNoticeClose" type="button" aria-label="忽略">&times;</button>
+    </div>
     <header class="topbar">
       <button class="btn-ghost icon-btn menu-btn" id="btnMenu" aria-label="菜单">
         <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">

@@ -29,6 +29,8 @@ export const hooks: {
   untrackDeepRun: () => void;
   syncDeepUI: () => void;
   surfaceExpanded: null | ((surfaceId: string, opts?: { restored?: boolean }) => void);
+  /** 会话列表刷新后重设「已看过」的基线（多设备提示用，见 session-watch.ts） */
+  sessionBaseline: () => void;
 } = {
   applyAccurateCV: () => {},
   refreshSession: async () => {},
@@ -39,6 +41,7 @@ export const hooks: {
   untrackDeepRun: () => {},
   syncDeepUI: () => {},
   surfaceExpanded: null,   // panel.js 装配：工作台展开/收回驱动面板开合
+  sessionBaseline: () => {},
 };
 
 /** 纯 UI 瞬时状态（不进 localStorage） */
@@ -106,6 +109,10 @@ export const els = {
   sessionList: $('#sessionList'),
   sessionSearch: $<HTMLInputElement>('#sessionSearch'),
   sessionSearchClear: $('#sessionSearchClear'),
+  remoteNotice: $('#remoteNotice'),
+  remoteNoticeText: $('#remoteNoticeText'),
+  remoteNoticeApply: $<HTMLButtonElement>('#remoteNoticeApply'),
+  remoteNoticeClose: $<HTMLButtonElement>('#remoteNoticeClose'),
   attachMenu: $('#attachMenu'),
   attachMenuCamera: $<HTMLButtonElement>('#attachMenuCamera'),
   attachMenuFile: $<HTMLButtonElement>('#attachMenuFile'),

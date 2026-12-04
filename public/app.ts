@@ -27,6 +27,7 @@ import {
 } from './chat-ui.js';
 import { addFiles, attachMenuOpen, closeAttach, openAttach, send, stopStreaming, retrySend, refreshSession, takePhoto } from './composer.js';
 import { bindBackup } from './backup.js';
+import { applyRemoteUpdate, markSessionSynced, startSessionWatch, stopSessionWatch } from './session-watch.js';
 import { initPanel, closePanel } from './panel.js';
 import {
   fillSettingsForm,
@@ -187,6 +188,13 @@ function bindEvents() {
   }
   bindSessionSearch();
   bindBackup();
+  // 多设备：空闲时用会话列表当哨兵，发现别处改过就摆提示条（不自动重画）
+  hooks.sessionBaseline = markSessionSynced;
+  startSessionWatch();
+  els.remoteNoticeApply?.addEventListener('click', () => void applyRemoteUpdate());
+  els.remoteNoticeClose?.addEventListener('click', () => {
+    markSessionSynced();     // 忽略 = 以当前服务器状态为准，别再弹同一次
+  });
   $('#btnNew').addEventListener('click', newSession);
   $('#btnNewTop')?.addEventListener('click', newSession);
 

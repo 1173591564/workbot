@@ -331,6 +331,51 @@ button { cursor: pointer; background: none; border: 0; padding: 0; }
 /* ---------- 主区 ---------- */
 .main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: relative; }
 
+/* 别的设备动过这条对话：只是提示，不自动重画（用户可能正在读上面的内容） */
+.remote-notice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 12px 0;
+  padding: 8px 10px 8px 12px;
+  border: 1px solid var(--accent-line, var(--line));
+  border-radius: var(--r-md, 9px);
+  background: var(--accent-soft);
+  color: var(--text);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.remote-notice[hidden] { display: none; }
+.remote-notice > svg { flex: 0 0 auto; color: var(--accent); }
+.remote-notice > span { flex: 1; min-width: 0; }
+.remote-notice-apply {
+  flex: 0 0 auto;
+  border: 1px solid var(--accent);
+  border-radius: 99px;
+  background: var(--surface);
+  color: var(--accent);
+  font: inherit;
+  font-size: 12.5px;
+  padding: 4px 12px;
+  cursor: pointer;
+}
+.remote-notice-apply:hover { background: var(--accent); color: #fff; }
+.remote-notice-close {
+  flex: 0 0 auto;
+  border: none;
+  background: transparent;
+  color: var(--text-faint);
+  font-size: 16px;
+  line-height: 1;
+  padding: 2px 4px;
+  cursor: pointer;
+}
+.remote-notice-close:hover { color: var(--text); }
+@media (pointer: coarse) {
+  .remote-notice-apply { min-height: 32px; padding: 4px 14px; }
+  .remote-notice-close { min-width: 32px; min-height: 32px; }
+}
+
 .topbar {
   height: 48px;
   flex: 0 0 48px;

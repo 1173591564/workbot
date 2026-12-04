@@ -517,7 +517,7 @@ export async function send(regenNodeId = null, artifactResponse = null) {
           break;
         case 'title':
           els.chatTitle.textContent = evt.title;
-          loadSessions();
+          loadSessions(state.sessionQuery, { baseline: true });
           break;
         case 'end':
           if (evt.assistantId) endAssistantId = evt.assistantId;
@@ -667,6 +667,8 @@ export async function refreshSession({ minCount = 0 } = {}) {
     state.branches = session.branches || {};
     syncSessionSurfaces(surfaces);
     renderMessages();
+    // 这一份已经是我们自己拉到的真相：重设基线，别把自己的改动报成「另一台设备」
+    hooks.sessionBaseline();
   } catch {
     /* 静默：拉不到就维持现状 */
   }

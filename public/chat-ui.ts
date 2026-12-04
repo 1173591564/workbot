@@ -22,7 +22,7 @@ import {
   clearStreamAnchor,
 } from './layout.js';
 
-export async function loadSessions(query = state.sessionQuery) {
+export async function loadSessions(query = state.sessionQuery, { baseline = false } = {}) {
   try {
     const url = query ? `/api/sessions?q=${encodeURIComponent(query)}` : '/api/sessions';
     const { sessions } = await api(url);
@@ -30,6 +30,9 @@ export async function loadSessions(query = state.sessionQuery) {
     if (query !== state.sessionQuery) return;
     state.sessions = sessions;
     renderSessionList();
+    // 我们自己刚做完一轮动作：把当前状态当作「已看过」，否则下一拍会把
+    // 自己的改动误报成「另一台设备更新了」
+    if (baseline) hooks.sessionBaseline?.();
   } catch (err) {
     console.warn(err);
   }
@@ -174,6 +177,8 @@ export async function openSession(id) {
     renderMessages();
     renderSessionList();
     scrollToBottom(true);
+    // 刚切到这个会话：以服务端当前状态为基线，别把「切会话」当外部更新
+    hooks.sessionBaseline();
     // 断连恢复: 这个会话的深度任务还在跑——开始追踪,跑完自动更新
     if (session.deepRunning) {
       const secs = Math.floor((Date.now() - session.deepRunning.startedAt) / 1000);
