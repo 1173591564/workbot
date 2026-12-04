@@ -18,10 +18,11 @@ import type { ChatNode, ChatSession, SessionTree } from './types.js';
 import crypto from 'node:crypto';
 import { getDb, putSession, loadSessionsFromDb } from './orm/index.js';
 import { persistSessionHead, persistNode, upsertNode, dropNodes, dropSessionRows } from './orm/rows.js';
+import type { Db } from './orm/db.js';
 
 const MAX_SESSIONS = 200;
 
-let store = { sessions: [] };
+let store: { sessions: SessionTree[] } = { sessions: [] };
 
 function load() {
   try {
@@ -32,7 +33,7 @@ function load() {
   }
 }
 
-function write(fn) {
+function write(fn: (db: Db) => void): void {
   const db = getDb();
   db.transaction(() => fn(db));
 }
@@ -66,22 +67,22 @@ export function pathOf(session: SessionTree | null | undefined, leafId: string |
 }
 
 /** 同一父节点下、角色相同的兄弟（含自己），按创建时间排序 */
-export function siblingsOf(session, node) {
+export function siblingsOf(session: SessionTree, node: ChatNode | null): ChatNode[] {
   if (!session || !node) return [];
   return session.nodes
-    .filter((n) => (n.parentId || null) === (node.parentId || null) && n.role === node.role)
-    .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+    .filter((n: ChatNode) => (n.parentId || null) === (node.parentId || null) && n.role === node.role)
+    .sort((a: ChatNode, b: ChatNode) => (a.createdAt || 0) - (b.createdAt || 0));
 }
 
 /** 从某个节点一路往下走，始终选最新的子节点，得到该分支的末端 */
-export function deepestLeaf(session, nodeId) {
+export function deepestLeaf(session: SessionTree, nodeId: string): string {
   let cur = findNode(session, nodeId);
   const seen = new Set();
   while (cur && !seen.has(cur.id)) {
     seen.add(cur.id);
     const kids = session.nodes
-      .filter((n) => n.parentId === cur.id)
-      .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+      .filter((n: ChatNode) => n.parentId === cur.id)
+      .sort((a: ChatNode, b: ChatNode) => (a.createdAt || 0) - (b.createdAt || 0));
     if (!kids.length) break;
     cur = kids[kids.length - 1];
   }
@@ -93,13 +94,13 @@ export function deepestLeaf(session, nodeId) {
 /** 导入前的树完整性校验：坏树入库后是永久性的不可达/错乱——
     悬空 parentId 截断历史、环链卡死遍历、悬空 leafId 让会话显示为空。
     返回错误描述或 null。 */
-export function validateSessionTree(nodes, leafId) {
+export function validateSessionTree(nodes: Partial<ChatNode>[], leafId: string | null): string | null {
   const ids = new Set();
   for (const n of nodes) {
     if (ids.has(n.id)) return `节点 id 重复：${n.id}`;
     ids.add(n.id);
   }
-  const byId = new Map(nodes.map((n) => [n.id, n]));
+  const byId = new Map(nodes.map((n: Partial<ChatNode>) => [n.id, n]));
   for (const n of nodes) {
     if (n.parentId && !ids.has(n.parentId)) return `节点 ${n.id} 的 parentId 指向不存在的节点`;
   }
@@ -129,7 +130,7 @@ export function validateSessionTree(nodes, leafId) {
 
 /** 批量导入旧安卓端会话：按 id 去重，合并后按 updatedAt 重排。
  *  格式同源（nodes 树 + leafId），只做防御性规范化，不做结构转换。 */
-export function importSessions(incoming) {
+export function importSessions(incoming: unknown): { imported: number; skipped: number; rejected: number } {
   const list = Array.isArray(incoming) ? incoming : [];
   const have = new Set(store.sessions.map((s) => s.id));
   // 节点主键全局唯一（nodes 表 PK 是 id 不是 (sessionId,id)）——
@@ -146,8 +147,8 @@ export function importSessions(incoming) {
     // 会话 id 受路由 [\w-]+ 约束——此外的字符导进来也是永远不可寻址的死数据
     if (!/^[\w-]+$/.test(raw.id)) { rejected += 1; console.warn(`[import] 拒绝非法会话 id：${raw.id.slice(0, 40)}`); continue; }
     const nodes = (Array.isArray(raw.nodes) ? raw.nodes : [])
-      .filter((n) => n && typeof n.id === 'string' && (n.role === 'user' || n.role === 'assistant'))
-      .map((n) => ({
+      .filter((n: any) => n && typeof n.id === 'string' && (n.role === 'user' || n.role === 'assistant'))
+      .map((n: any) => ({
         id: n.id,
         parentId: typeof n.parentId === 'string' ? n.parentId : null,
         role: n.role,
@@ -170,7 +171,7 @@ export function importSessions(incoming) {
       console.warn(`[import] 拒绝坏树会话 ${raw.id}：${treeErr}`);
       continue;
     }
-    if (nodes.some((n) => usedNodeIds.has(n.id))) {
+    if (nodes.some((n: ChatNode) => usedNodeIds.has(n.id))) {
       rejected += 1;
       console.warn(`[import] 拒绝节点 id 跨会话碰撞 ${raw.id}`);
       continue;
@@ -248,7 +249,7 @@ export function listSessions(query = '') {
 }
 
 /** 命中位置前后各截一段（按码点切，别把 emoji 劈成两半） */
-function snippetAround(text, lowerQuery, width = 34) {
+function snippetAround(text: string, lowerQuery: string, width = 34): string {
   const chars = [...text];
   const lower = [...text.toLowerCase()];
   const needle = [...lowerQuery];
@@ -269,7 +270,7 @@ function snippetAround(text, lowerQuery, width = 34) {
 }
 
 /** 有多少个「有多个版本」的节点，用于列表上标注 */
-function branchPointCount(session) {
+function branchPointCount(session: SessionTree): number {
   const seen = new Map();
   for (const n of session.nodes) {
     const key = `${n.parentId || 'root'}:${n.role}`;
@@ -280,19 +281,19 @@ function branchPointCount(session) {
   return n;
 }
 
-export function getSession(id) {
+export function getSession(id: string): SessionTree | null {
   return store.sessions.find((s) => s.id === id) || null;
 }
 
 export function createSession({ title = '新对话', model = 'deepseek-flash' }: { title?: string; model?: string } = {}) {
   const now = Date.now();
-  const session = {
+  const session: SessionTree = {
     id: crypto.randomUUID(),
     title,
     model,
     createdAt: now,
     updatedAt: now,
-    nodes: [],
+    nodes: [] as ChatNode[],
     leafId: null,
   };
   store.sessions.unshift(session);
@@ -331,7 +332,7 @@ export function updateNodeContent(sessionId: string, nodeId: string, content: st
   return n;
 }
 
-export function deleteSession(id) {
+export function deleteSession(id: string): boolean {
   const before = store.sessions.length;
   store.sessions = store.sessions.filter((s) => s.id !== id);
   if (store.sessions.length !== before) write((db) => dropSessionRows(db, id));
@@ -422,7 +423,7 @@ function evictOverflow() {
  * 返回被删节点列表;target 不存在/不在当前分支时返回空数组。
  * 深度会话线性无分叉,实现就按线性处理;叶子修到断点处。
  */
-export function truncatePathFrom(sessionId, nodeId) {
+export function truncatePathFrom(sessionId: string, nodeId: string): ChatNode[] {
   const s = getSession(sessionId);
   if (!s) return [];
   const path = pathOf(s);
@@ -441,8 +442,8 @@ export function truncatePathFrom(sessionId, nodeId) {
       }
     }
   }
-  const removed = s.nodes.filter((n) => doomed.has(n.id));
-  s.nodes = s.nodes.filter((n) => !doomed.has(n.id));
+  const removed = s.nodes.filter((n: ChatNode) => doomed.has(n.id));
+  s.nodes = s.nodes.filter((n: ChatNode) => !doomed.has(n.id));
   const survivors = path.slice(0, idx);
   s.leafId = survivors.length ? survivors[survivors.length - 1].id : null;
   s.updatedAt = Date.now();
@@ -454,7 +455,7 @@ export function truncatePathFrom(sessionId, nodeId) {
 }
 
 /** 把「当前看的位置」挪到某个节点 */
-export function setLeaf(sessionId, nodeId) {
+export function setLeaf(sessionId: string, nodeId: string | null): SessionTree | null {
   const s = getSession(sessionId);
   if (!s) return null;
   if (nodeId && !findNode(s, nodeId)) return null;
@@ -479,7 +480,7 @@ export function setLeaf(sessionId, nodeId) {
  *   - 其它文件：{type:'file', file_id}，让官方去解析。
  *
  */
-export function userContent(text = '', files = []) {
+export function userContent(text = '', files: any[] = []) {
   if (!files || !files.length) return text;
   const parts = [];
   const notes = [];      // 没带原图、又不是文档的附件，用一句话说明
@@ -516,7 +517,7 @@ function todayLine() {
   }）。回答涉及时效性的问题（如"今天""最新""近期"）时，以此日期为准。`;
 }
 
-export function toApiMessages(session, systemPrompt, upToId) {
+export function toApiMessages(session: SessionTree, systemPrompt: string | null, upToId?: string | null) {
   const out = [];
   // 模型不知道"今天"是几号，必须客户端注入——否则问时效性问题它按训练数据里的旧日期答
   out.push({ role: 'system', content: todayLine() });

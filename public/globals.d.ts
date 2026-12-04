@@ -10,3 +10,7 @@ interface Window {
   /* 安卓壳 onPause 落盘：MainActivity 的 js 桥调用 window.__flushStorage() */
   __flushStorage?: () => void;
 }
+
+/* 测试用的全局开关（真机上不存在） */
+declare var __SURFACE_STALL_MS: number | undefined;
+declare var __SESSION_WATCH_MS: number | undefined;

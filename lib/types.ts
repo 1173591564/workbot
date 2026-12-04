@@ -148,6 +148,7 @@ export interface SurfaceAction {
   sourceComponentId?: string | null;
   context?: object | null;
   payloadPreview?: string | null;
+  payload?: unknown;   // 脚本岛提交的自由形状输入（服务端不校验形状）
   drafts?: object | null;
   baseRevision?: number | null;
   state: 'queued' | 'running' | 'done' | 'failed' | 'interrupted';

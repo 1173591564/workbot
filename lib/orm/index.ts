@@ -10,6 +10,7 @@
  */
 import { createRequire } from 'node:module';
 import { paths } from '../config.js';
+import type { Db } from './db.js';
 import { openFileEngine } from './file-engine.js';
 import { openSqliteEngine } from './sqlite-engine.js';
 import { runMigrations } from './migrations.js';
@@ -28,25 +29,26 @@ function trySqlite() {
   }
 }
 
-let engine = null;
+let engine: Db | null = null;
 
-export function getDb() {
+export function getDb(): Db {
   if (engine) return engine;
   const sqlite = trySqlite();
   engine = sqlite
     ? openSqliteEngine(paths.DATA_DIR, sqlite)
     : openFileEngine(paths.DATA_DIR);
-  runMigrations(engine);
-  migrateLegacyJson(paths.DATA_DIR, engine);
-  return engine;
+  const opened = engine;
+  runMigrations(opened);
+  migrateLegacyJson(paths.DATA_DIR, opened);
+  return opened;
 }
 
-export function dbKind() {
+export function dbKind(): string {
   return getDb().kind;
 }
 
 /** 跨会话树 / 工作台的同一事务。fn 必须同步。 */
-export function inTx(fn) {
+export function inTx<T>(fn: () => T): T {
   return getDb().transaction(fn);
 }
 

@@ -24,6 +24,10 @@ import fs from 'node:fs';
 import crypto from 'node:crypto';
 import { applyPatch, inputPaths, normalizeComponent, normalizePatch, normalizeSurface, previewValue, validateGraph } from '../public/surface-contract.js';
 import { getDb, putSurface, loadSurfacesFromDb } from './orm/index.js';
+import type { Surface, SurfaceAction } from './types.js';
+
+/** 库里那一份工作台：比对外形状多动作历史与版本轨迹 */
+export type StoredSurface = Surface & { hermesGen?: number | null; actions: SurfaceAction[]; history: object[] };
 
 const REVISIONS_KEPT = 50;
 const ACTION_STATES = new Set(['queued', 'running', 'done', 'failed', 'unverified']);
@@ -32,9 +36,10 @@ export const SURFACE_ID_RE = /^sf-[0-9a-f]{16}$/;
 export const ACTION_ID_RE = /^sa-[0-9a-f]{16}$/;
 export const UNVERIFIED_NOTE = '待核实：执行过程中服务重启，结果未知；请人工确认后手动重试。';
 
-const newId = (prefix) => `${prefix}-${crypto.randomBytes(8).toString('hex')}`;
+const newId = (prefix: string): string => `${prefix}-${crypto.randomBytes(8).toString('hex')}`;
 const nowIso = () => new Date().toISOString();
-const isPlainObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+const isPlainObject = (v: unknown): v is Record<string, any> =>
+  v !== null && typeof v === 'object' && !Array.isArray(v);
 
 export class SurfaceError extends Error {
   status: number;
@@ -47,7 +52,7 @@ export class SurfaceError extends Error {
 }
 
 /** 动作摘要：给客户端看的字段（不含参数原文） */
-export function briefAction(a) {
+export function briefAction(a: SurfaceAction) {
   return {
     id: a.id,
     eventId: a.eventId,
@@ -61,13 +66,13 @@ export function briefAction(a) {
 }
 
 export class SurfaceStore {
-  cache: Map<string, import('./types.js').Surface & { actions?: import('./types.js').SurfaceAction[]; history?: object[] }>;
+  cache: Map<string, StoredSurface>;
   constructor(_dataDir: string) {
-    this.cache = new Map();
+    this.cache = new Map<string, StoredSurface>();
   }
 
-  async init() {
-    const recovered = [];
+  async init(): Promise<{ surfaceId: string; actionId: string }[]> {
+    const recovered: { surfaceId: string; actionId: string }[] = [];
     for (const s of loadSurfacesFromDb(getDb())) {
       if (!SURFACE_ID_RE.test(s.id)) continue;
       this.cache.set(s.id, s);
@@ -87,12 +92,12 @@ export class SurfaceStore {
     return recovered;
   }
 
-  #save(surface) {
+  #save(surface: StoredSurface): void {
     surface.updatedAt = nowIso();
     putSurface(getDb(), surface);
   }
 
-  #must(id) {
+  #must(id: string): StoredSurface {
     if (typeof id !== 'string' || !SURFACE_ID_RE.test(id)) throw new SurfaceError(404, '工作台不存在');
     const s = this.cache.get(id);
     if (!s) throw new SurfaceError(404, '工作台不存在');
@@ -100,7 +105,7 @@ export class SurfaceStore {
   }
 
   /** 给客户端的快照：动作只给摘要，参数与草稿原文不外发 */
-  snapshot(id) {
+  snapshot(id: string) {
     const s = this.#must(id);
     return {
       surfaceId: s.id,
@@ -118,15 +123,15 @@ export class SurfaceStore {
     };
   }
 
-  get(id) { return this.#must(id); }
-  has(id) { return typeof id === 'string' && SURFACE_ID_RE.test(id) && this.cache.has(id); }
+  get(id: string): StoredSurface { return this.#must(id); }
+  has(id: string): boolean { return typeof id === 'string' && SURFACE_ID_RE.test(id) && this.cache.has(id); }
   all() { return [...this.cache.values()]; }
 
-  bySession(sessionId) {
+  bySession(sessionId: string): StoredSurface[] {
     return [...this.cache.values()].filter((s) => s.sessionId === sessionId);
   }
 
-  findAction(eventId) {
+  findAction(eventId: string): { surface: StoredSurface; action: SurfaceAction } | null {
     for (const s of this.cache.values()) {
       const a = s.actions.find((x) => x.eventId === eventId);
       if (a) return { surface: s, action: a };
@@ -155,7 +160,7 @@ export class SurfaceStore {
       fieldRev: {},
       history: [{ revision: 1, at: nowIso(), origin: 'created' }],
       status: 'active' as const,
-      actions: [],
+      actions: [] as SurfaceAction[],
     };
     this.cache.set(id, s);
     await this.#save(s);
@@ -166,7 +171,7 @@ export class SurfaceStore {
    * 应用模型交付的补丁。至少改动一个字段版本号，否则视为空补丁（不落库）。
    * 只给「值真的变了」的路径记新版本，这样没被模型碰过的字段不会让用户的草稿过期。
    */
-  async applyModelPatch(id, rawPatch) {
+  async applyModelPatch(id: string, rawPatch: unknown): Promise<{ surface: StoredSurface; changedPaths: string[]; warnings: string[] }> {
     const s = this.#must(id);
     if (s.status !== 'active') throw new SurfaceError(409, '工作台已归档，不能再修改');
     const checked = normalizePatch(rawPatch, s);
@@ -200,7 +205,7 @@ export class SurfaceStore {
   /* ---------------------------- 动作 ---------------------------- */
 
   /** 接受动作：校验、落库。幂等（同一 eventId 只建一次），返回 { action, duplicate } */
-  async acceptAction(id, validated) {
+  async acceptAction(id: string, validated: any): Promise<{ action: SurfaceAction; duplicate: boolean }> {
     const s = this.#must(id);
     const existing = s.actions.find((a) => a.eventId === validated.eventId);
     if (existing) return { action: existing, duplicate: true };
@@ -214,7 +219,7 @@ export class SurfaceStore {
       // payload 与草稿同理：用户输入的原文不落库，只留摘要，执行时已经拼进提示词
       ...(validated.payload !== undefined ? { payloadPreview: previewValue(validated.payload) } : {}),
       // 草稿原文不落库：动作记录只留 200 字摘要，重启后也用不着重放
-      drafts: validated.drafts.map((d) => ({ path: d.path, preview: previewValue(d.value) })),
+      drafts: validated.drafts.map((d: { path: string; value: unknown }) => ({ path: d.path, preview: previewValue(d.value) })),
       baseRevision: validated.baseRevision,
       state: 'queued' as const,
       createdAt: nowIso(),
@@ -224,7 +229,7 @@ export class SurfaceStore {
     return { action, duplicate: false };
   }
 
-  action(id, actionId) {
+  action(id: string, actionId: string): { surface: StoredSurface; action: SurfaceAction } {
     const s = this.#must(id);
     if (typeof actionId !== 'string' || !ACTION_ID_RE.test(actionId)) throw new SurfaceError(404, '动作不存在');
     const a = s.actions.find((x) => x.id === actionId);
@@ -232,24 +237,24 @@ export class SurfaceStore {
     return { surface: s, action: a };
   }
 
-  async #updateAction(id, actionId, patch) {
+  async #updateAction(id: string, actionId: string, patch: Partial<SurfaceAction>): Promise<SurfaceAction> {
     const { surface, action } = this.action(id, actionId);
     Object.assign(action, patch);
     await this.#save(surface);
     return action;
   }
 
-  markActionRunning(id, actionId, userNodeId) {
+  markActionRunning(id: string, actionId: string, userNodeId?: string | null) {
     return this.#updateAction(id, actionId, { state: 'running', startedAt: nowIso(), userNodeId });
   }
 
-  markActionDone(id, actionId, { assistantNodeId, resultingRevision, patchSummary }) {
+  markActionDone(id: string, actionId: string, { assistantNodeId, resultingRevision, patchSummary }: { assistantNodeId?: string | null; resultingRevision?: number | null; patchSummary?: { changedPaths?: string[]; warnings?: string[] } | null }) {
     return this.#updateAction(id, actionId, {
       state: 'done', finishedAt: nowIso(), assistantNodeId, resultingRevision, patchSummary,
     });
   }
 
-  markActionFailed(id, actionId, error) {
+  markActionFailed(id: string, actionId: string, error: string) {
     return this.#updateAction(id, actionId, { state: 'failed', finishedAt: nowIso(), error });
   }
 
@@ -259,7 +264,7 @@ export class SurfaceStore {
    * 回退 / 分支切换后：锚点不在当前路径上的工作台归档。
    * 返回被归档的工作台 id 列表。
    */
-  archiveDetached(sessionId, onPath, generation = null) {
+  archiveDetached(sessionId: string, onPath: Set<string>, generation: number | null = null): string[] {
     const ids = [];
     for (const s of this.bySession(sessionId)) {
       if (s.status !== 'active') continue;
@@ -276,14 +281,14 @@ export class SurfaceStore {
   }
 
   /** 单独归档一个工作台（会话没了等场景） */
-  async archive(id, reason) {
+  async archive(id: string, reason: string): Promise<boolean> {
     const s = this.#must(id);
     if (s.status !== 'active') return false;
     this.#archive(s, reason, '工作台已归档');
     return true;
   }
 
-  #archive(s, reason, note) {
+  #archive(s: StoredSurface, reason: string, note: string): void {
     s.status = 'archived';
     s.archivedReason = reason;
     s.archivedAt = nowIso();
@@ -298,7 +303,7 @@ export class SurfaceStore {
   }
 
   /** 删除会话时一并删除 */
-  removeSession(sessionId) {
+  removeSession(sessionId: string): void {
     const db = getDb();
     for (const s of this.bySession(sessionId)) {
       this.cache.delete(s.id);
@@ -313,7 +318,7 @@ export class SurfaceStore {
     return [...this.cache.values()].map((s) => JSON.parse(JSON.stringify(s)));
   }
 
-  importAll(list) {
+  importAll(list: unknown): number {
     if (!Array.isArray(list)) return 0;
     let n = 0;
     for (const raw of list) {
@@ -357,6 +362,6 @@ export class SurfaceStore {
 }
 
 /** data 目录不存在时不要让读取抛错 */
-export function ensureDir(dir) {
+export function ensureDir(dir: string): void {
   fs.mkdirSync(dir, { recursive: true });
 }

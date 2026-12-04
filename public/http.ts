@@ -50,7 +50,7 @@ export async function api(path: string, opts: RequestInit & { headers?: Record<s
 let toastTimer = 0;
 let toastHideTimer = 0;
 
-export function toast(msg, isErr = false) {
+export function toast(msg: string, isErr = false) {
   els.toast.textContent = msg;
   els.toast.className = `toast show${isErr ? ' err' : ''}`;
   els.toast.hidden = false;
@@ -68,7 +68,7 @@ export function currentTheme() {
   return document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
 }
 
-export function applyTheme(theme) {
+export function applyTheme(theme: unknown) {
   const t = theme === 'dark' ? 'dark' : 'light';
   document.documentElement.dataset.theme = t;
   LS.set('theme', t);

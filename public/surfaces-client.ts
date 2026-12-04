@@ -20,12 +20,29 @@ import { api, authHeaders, showAuthGate, toast } from './http.js';
    渲染快照、保管本地草稿、把用户点按钮的动作发出去。
    草稿与快照的合并规则在 surface-drafts.js / surface-contract.js。 */
 
-export const surfaceFor = (nodeId) => [...state.surfaces.values()].find((s) => s.anchorNodeId === nodeId);
-export const surfaceBusy = (snapshot) => snapshot.actions.some((a) => a.state === 'queued' || a.state === 'running');
+/** 服务端工作台快照（会话详情、动作结果、轮询对账都是这一份形状） */
+export interface SurfaceSnapshot {
+  surfaceId: string;
+  sessionId?: string;
+  anchorNodeId?: string;
+  title: string;
+  revision: number;
+  status: 'active' | 'archived';
+  archivedReason?: string | null;
+  createdAt?: string;
+  updatedAt?: string;
+  components: { id: string; type?: string; [k: string]: any }[];
+  data: any;
+  fieldRev: Record<string, number>;
+  actions: { name?: string; state: string; error?: string | null; resultingRevision?: number | null }[];
+}
+
+export const surfaceFor = (nodeId: string | null) => [...state.surfaces.values()].find((s) => s.anchorNodeId === nodeId);
+export const surfaceBusy = (snapshot: SurfaceSnapshot) => snapshot.actions.some((a) => a.state === 'queued' || a.state === 'running');
 
 /** 会话详情里的工作台快照 → 本地状态；草稿按三方规则合进去（冲突不覆盖，只标记） */
-export function syncSessionSurfaces(list) {
-  const next = new Map();
+export function syncSessionSurfaces(list: SurfaceSnapshot[] | null | undefined) {
+  const next = new Map<string, SurfaceSnapshot>();
   for (const snapshot of list || []) {
     const prev = state.surfaces.get(snapshot.surfaceId);
     if (prev && prev.revision > snapshot.revision) {
@@ -36,7 +53,7 @@ export function syncSessionSurfaces(list) {
     // 会话同步往往比 4s 轮询先看到终态。无论哪条路径先看到「忙→终态」迁移，
     // 反馈都在这个漏斗里落成 flash——静默对账吃掉完成提示的竞态不存在第二条命。
     if (prev && !state.surfaceFlashes.has(snapshot.surfaceId)) {
-      const wasBusy = prev.actions.some((a) => a.state === 'queued' || a.state === 'running');
+      const wasBusy = prev.actions.some((a: { state: string }) => a.state === 'queued' || a.state === 'running');
       const changed = prev.actions.length !== snapshot.actions.length || prev.revision !== snapshot.revision;
       const last = snapshot.actions.at(-1);
       if (wasBusy && changed && last) {
@@ -56,7 +73,7 @@ export function syncSessionSurfaces(list) {
 }
 
 /** 任何途径拿到的新快照（动作结果、轮询对账、流式结束）都走这里：版本不回退 */
-export function applySnapshot(snapshot) {
+export function applySnapshot(snapshot: SurfaceSnapshot) {
   if (!snapshot?.surfaceId) return;
   if (snapshot.sessionId && state.sessionId && snapshot.sessionId !== state.sessionId) return;
   const prev = state.surfaces.get(snapshot.surfaceId);
@@ -69,7 +86,7 @@ export function applySnapshot(snapshot) {
   scheduleHeightRefresh();
 }
 
-export function mountSurface(msgNode, snapshot) {
+export function mountSurface(msgNode: HTMLElement, snapshot: SurfaceSnapshot) {
   const surfaceId = snapshot.surfaceId;
   const current = () => state.surfaces.get(surfaceId) || snapshot;
   const view = createSurfaceView({
@@ -96,7 +113,7 @@ export function mountSurface(msgNode, snapshot) {
 }
 
 /** 动作结果提示写进模块状态：renderMessages() 会销毁视图，提示不能跟着 DOM 一起没 */
-export function setSurfaceFlash(surfaceId, text, err = false) {
+export function setSurfaceFlash(surfaceId: string, text: string, err = false) {
   state.surfaceFlashes.set(surfaceId, { text, err });
   state.surfaceViews.get(surfaceId)?.setFlash(text, err);
 }
@@ -111,7 +128,7 @@ export function scheduleHeightRefresh() {
 }
 
 const toasted = new Set();
-export function toastOnce(key, msg, isErr = false) {
+export function toastOnce(key: string, msg: string, isErr = false) {
   if (toasted.has(key)) return;
   toasted.add(key);
   toast(msg, isErr);
@@ -155,7 +172,7 @@ export async function refreshSessionKeepingScroll() {
  *   - 过期/归档：409，带回最新快照和冲突字段，用户确认后再点。
  * 断网不重发——eventId 幂等由服务端兜底，客户端只轮询对账。
  */
-export async function runSurfaceAction(surfaceId, button) {
+export async function runSurfaceAction(surfaceId: string, button: any) {
   const snapshot = state.surfaces.get(surfaceId);
   // 视图每次现取：动作执行期间消息区可能重画（聊天轮结束、轮询对账），旧视图已经 detached
   const live = () => state.surfaceViews.get(surfaceId);
@@ -233,7 +250,7 @@ export async function runSurfaceAction(surfaceId, button) {
   }
 }
 
-export async function readSurfaceStream(res, surfaceId, ctrl) {
+export async function readSurfaceStream(res: Response, surfaceId: string, ctrl: AbortController) {
   if (!res.body) throw new Error('浏览器不支持流式读取');
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
@@ -277,7 +294,7 @@ export async function readSurfaceStream(res, surfaceId, ctrl) {
 }
 
 /** @param {import('../lib/types.js').ServerEvent} evt */
-export function handleSurfaceEvent(evt, surfaceId) {
+export function handleSurfaceEvent(evt: any, surfaceId: string) {
   const view = state.surfaceViews.get(surfaceId);
   switch (evt.type) {
     case 'action':
@@ -320,12 +337,12 @@ export function handleSurfaceEvent(evt, surfaceId) {
 }
 
 /* 断线/排队恢复：动作的权威状态在服务端，客户端只轮询对账 */
-export function startSurfacePoll(surfaceId) {
+export function startSurfacePoll(surfaceId: string) {
   if (state.surfacePolls.has(surfaceId)) return;
   state.surfacePolls.set(surfaceId, setInterval(() => pollSurface(surfaceId), 4000));
 }
 
-export function stopSurfacePoll(surfaceId) {
+export function stopSurfacePoll(surfaceId: string) {
   const timer = state.surfacePolls.get(surfaceId);
   if (timer) clearInterval(timer);
   state.surfacePolls.delete(surfaceId);
@@ -335,7 +352,7 @@ export function stopAllSurfacePolls() {
   for (const surfaceId of [...state.surfacePolls.keys()]) stopSurfacePoll(surfaceId);
 }
 
-export async function pollSurface(surfaceId) {
+export async function pollSurface(surfaceId: string) {
   if (state.surfaceRuns.has(surfaceId)) return;   // 流还活着，轮询只是兜底
   const ownerSession = state.sessionId;
   try {

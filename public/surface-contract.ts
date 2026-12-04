@@ -36,6 +36,27 @@ export const LIMITS = Object.freeze({
   payloadBytes: 4_000, // 脚本动作的 payload 序列化体积
 });
 
+/**
+ * 落库工作台在协议层的最小形状：服务端 Surface 与客户端快照都有这几项。
+ * components 是模型产出的动态 JSON，除 id/type 外不钉死。
+ */
+export interface SurfaceLike {
+  data: any;
+  fieldRev?: Record<string, number>;
+  components: {
+    id: string;
+    type?: string;
+    bind?: string;
+    action?: string;
+    context?: Record<string, unknown>;
+    actions?: Record<string, unknown>;
+    edits?: string[];
+    [k: string]: any;
+  }[];
+}
+/** 一个路径上的未提交草稿（baseRev 是草稿基于的字段版本） */
+export interface SurfaceDraft { value: any; baseRev: number; conflict?: { value: any; rev: number } }
+
 export const COMPONENT_TYPES = Object.freeze([
   'Column', 'Row', 'Card',
   'Heading', 'Text', 'Badge', 'Divider', 'Table',
@@ -61,13 +82,13 @@ const SENSITIVE_RE = /密码|口令|验证码|动态码|校验码|令牌|密钥|
 /* ------------------------------------------------------------------ */
 
 const isPlainObject = (v: unknown): v is Record<string, any> => v !== null && typeof v === 'object' && !Array.isArray(v);
-const clone = (v) => (v === undefined ? v : JSON.parse(JSON.stringify(v)));
+const clone = <T>(v: T): T => (v === undefined ? v : JSON.parse(JSON.stringify(v)));
 const literalText = (v: unknown, max: number = LIMITS.propText): boolean => typeof v === 'string' && v.length <= max;
 /** 只有一个 path 键的对象：{"path": "/a"} */
 export const isPathRef = (v: unknown): v is { path: string } => isPlainObject(v) && Object.keys(v).length === 1 && parsePath(v.path) !== null;
 
 /** JSON Pointer → 键数组；非法路径（空键、原型链键）返回 null */
-export function parsePath(path) {
+export function parsePath(path: unknown): string[] | null {
   if (typeof path !== 'string' || path.length > 200 || !PATH_RE.test(path)) return null;
   const raw = path.split('/').slice(1);
   // 裸 ~（不是 ~0/~1 的转义）按 RFC 6901 是非法指针。放行它就等于承认
@@ -78,7 +99,7 @@ export function parsePath(path) {
   return keys.some((k) => !k || FORBIDDEN_KEYS.has(k)) ? null : keys;
 }
 
-export function getPath(data, path) {
+export function getPath(data: any, path: unknown): any {
   const keys = parsePath(path);
   if (!keys) return undefined;
   let cur = data;
@@ -91,7 +112,7 @@ export function getPath(data, path) {
 }
 
 /** 写入已存在的容器；父级不存在或数组下标越界返回 false（不创建中间层，避免模型凭空造结构） */
-export function setPath(data, path, value) {
+export function setPath(data: any, path: unknown, value: unknown): boolean {
   const keys = parsePath(path);
   if (!keys || !keys.length) return false;
   let cur = data;
@@ -109,7 +130,7 @@ export function setPath(data, path, value) {
 }
 
 /** 路径不存在且父级存在时补一个默认值；返回是否新建 */
-export function ensurePath(data, path, value) {
+export function ensurePath(data: any, path: unknown, value: unknown): boolean {
   if (getPath(data, path) !== undefined) return false;
   const keys = parsePath(path);
   if (!keys || !keys.length) return false;
@@ -125,31 +146,38 @@ export function ensurePath(data, path, value) {
   return true;
 }
 
-export function deepEqual(a, b) {
+export function deepEqual(a: unknown, b: unknown): boolean {
   if (a === b) return true;
   if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false;
   if (Array.isArray(a) !== Array.isArray(b)) return false;
-  if (Array.isArray(a)) return a.length === b.length && a.every((v, i) => deepEqual(v, b[i]));
-  const ka = Object.keys(a);
-  const kb = Object.keys(b);
-  return ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && deepEqual(a[k], b[k]));
+  if (Array.isArray(a)) {
+    const arrA = a as unknown[];
+    const arrB = b as unknown[];
+    return arrA.length === arrB.length && arrA.every((v, i) => deepEqual(v, arrB[i]));
+  }
+  const objA = a as Record<string, unknown>;
+  const objB = b as Record<string, unknown>;
+  const ka = Object.keys(objA);
+  const kb = Object.keys(objB);
+  return ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(objB, k) && deepEqual(objA[k], objB[k]));
 }
 
 /** data 里的值：字符串 / 有限数字 / 布尔 / null / 数组 / 对象；限制体积与深度 */
-export function validValue(v, depth = 0) {
+export function validValue(v: unknown, depth = 0): boolean {
   if (v === null) return true;
   const t = typeof v;
-  if (t === 'string') return v.length <= LIMITS.text;
+  if (t === 'string') return (v as string).length <= LIMITS.text;
   if (t === 'boolean') return true;
   if (t === 'number') return Number.isFinite(v);
   if (t !== 'object' || depth >= LIMITS.dataDepth) return false;
   if (Array.isArray(v)) return v.length <= LIMITS.dataArray && v.every((x) => validValue(x, depth + 1));
-  const keys = Object.keys(v);
-  return keys.length <= LIMITS.dataKeys && keys.every((k) => !FORBIDDEN_KEYS.has(k) && validValue(v[k], depth + 1));
+  const obj = v as Record<string, unknown>;
+  const keys = Object.keys(obj);
+  return keys.length <= LIMITS.dataKeys && keys.every((k) => !FORBIDDEN_KEYS.has(k) && validValue(obj[k], depth + 1));
 }
 
 /** 展示用：把任意 JSON 值转成纯文本 */
-export function formatValue(v) {
+export function formatValue(v: unknown): string {
   if (v === null || v === undefined) return '';
   if (typeof v === 'string') return v;
   if (typeof v === 'number' || typeof v === 'boolean') return String(v);
@@ -165,7 +193,7 @@ export function formatValue(v) {
  * 返回 { json, content }（content 已去掉围栏）；没有围栏返回 null；
  * 围栏有问题（多个 / 不是 JSON / 超长）时返回 { json: null, content, error }——围栏照样摘掉，不把坏 JSON 甩给用户。
  */
-export function splitSurface(content) {
+export function splitSurface(content: string): { json: string | null; content: string; error?: string } {
   let open;
   const found = [];
   for (const marker of content.matchAll(/^ {0,3}(`{3,}|~{3,})([^\r\n]*)/gm)) {
@@ -201,7 +229,7 @@ export function splitSurface(content) {
 /* 组件                                                                 */
 /* ------------------------------------------------------------------ */
 
-function normalizeOptions(v) {
+function normalizeOptions(v: unknown): { path: string } | { value: string; label: string }[] | null {
   if (isPathRef(v)) return { path: v.path };
   if (!Array.isArray(v) || !v.length || v.length > LIMITS.options) return null;
   const seen = new Set();
@@ -214,12 +242,12 @@ function normalizeOptions(v) {
   return out;
 }
 
-function normalizeContext(v) {
+function normalizeContext(v: unknown): Record<string, unknown> | null | undefined {
   if (v === undefined) return undefined;
   if (!isPlainObject(v)) return null;
   const keys = Object.keys(v);
   if (keys.length > LIMITS.contextKeys) return null;
-  const out = {};
+  const out: Record<string, unknown> = {};
   for (const k of keys) {
     if (!KEY_RE.test(k)) return null;
     const val = v[k];
@@ -230,17 +258,18 @@ function normalizeContext(v) {
   return out;
 }
 
-const isSensitive = (c) => SENSITIVE_RE.test([c.label, c.placeholder, c.hint].filter(Boolean).join(' '));
-const textOrPath = (v) => literalText(v) || isPathRef(v);
+const isSensitive = (c: { label?: unknown; placeholder?: unknown; hint?: unknown; [k: string]: unknown }) =>
+  SENSITIVE_RE.test([c.label, c.placeholder, c.hint].filter(Boolean).join(' '));
+const textOrPath = (v: unknown) => literalText(v) || isPathRef(v);
 
-function childIds(raw) {
+function childIds(raw: { children?: unknown }): string[] | null {
   if (!Array.isArray(raw.children)) return null;
-  const list = [...new Set(raw.children.filter((x) => typeof x === 'string' && ID_RE.test(x)))];
+  const list = [...new Set((raw.children as unknown[]).filter((x) => typeof x === 'string' && ID_RE.test(x) as boolean))] as string[];
   return list.length ? list.slice(0, LIMITS.components) : null;
 }
 
 /** 校验并规范化单个组件；非法返回 null（调用方决定丢弃还是报错） */
-export function normalizeComponent(raw) {
+export function normalizeComponent(raw: unknown): { id: string; type: string; [k: string]: any } | null {
   if (!isPlainObject(raw)) return null;
   const { id, type } = raw;
   if (typeof id !== 'string' || !ID_RE.test(id) || typeof type !== 'string' || !TYPE_SET.has(type)) return null;
@@ -346,7 +375,7 @@ export function normalizeComponent(raw) {
       // edits 是这个脚本允许写草稿的路径白名单：和输入组件的 bind 同等地位。
       // 没声明的路径，脚本写了服务端也不认——防止脚本凭空捏造模型看到的内容
       if (!Array.isArray(raw.edits) || raw.edits.length > LIMITS.scriptEdits) return null;
-      const edits = [];
+      const edits: string[] = [];
       for (const p of raw.edits) {
         if (typeof p !== 'string' || !parsePath(p) || edits.includes(p)) return null;
         // 凭据路径不许进草稿，和输入组件的敏感词规则同源
@@ -360,7 +389,7 @@ export function normalizeComponent(raw) {
          校验规则与 edits 同源——连凭据路径的规则也一样。 */
       if (raw.reads !== undefined) {
         if (!Array.isArray(raw.reads) || raw.reads.length > LIMITS.scriptReads) return null;
-        const reads = [];
+        const reads: string[] = [];
         for (const p of raw.reads) {
           if (typeof p !== 'string' || !parsePath(p) || reads.includes(p)) return null;
           // 凭据外观的路径不进白名单，但**不因此整份工作台作废**：
@@ -375,10 +404,10 @@ export function normalizeComponent(raw) {
         if (!isPlainObject(raw.actions)) return null;
         const entries = Object.entries(raw.actions);
         if (entries.length > LIMITS.scriptActions) return null;
-        const acts = {};
+        const acts: Record<string, { label: string }> = {};
         for (const [name, spec] of entries) {
           if (!ACTION_RE.test(name) || !isPlainObject(spec) || !literalText(spec.label, 200)) return null;
-          acts[name] = { label: spec.label };
+          acts[name] = { label: String(spec.label) };
         }
         if (entries.length) c.actions = acts;
       }
@@ -390,8 +419,8 @@ export function normalizeComponent(raw) {
 }
 
 /** 组件引用的全部数据路径（展示、选项、表格、动作参数） */
-export function refPaths(c) {
-  const out = [];
+export function refPaths(c: { text?: unknown; rows?: unknown; options?: unknown; context?: Record<string, unknown>; [k: string]: unknown }): string[] {
+  const out: string[] = [];
   if (isPathRef(c.text)) out.push(c.text.path);
   if (isPathRef(c.rows)) out.push(c.rows.path);
   if (isPathRef(c.options)) out.push(c.options.path);
@@ -404,7 +433,7 @@ export function refPaths(c) {
  * **安全默认：没声明 reads 就等于只读自己 edits 的那几条**——不能「不写就全给」。
  * 老工作台靠渲染层的兼容窗口（归档态照旧全量）兜，不靠这里放松。
  */
-export function scriptReadPaths(c) {
+export function scriptReadPaths(c: { reads?: string[]; edits?: string[] }): string[] {
   const reads = Array.isArray(c.reads) ? c.reads : null;
   if (reads && reads.length) return [...new Set([...reads, ...(c.edits || [])])];
   return [...new Set(c.edits || [])];
@@ -415,14 +444,14 @@ export function scriptReadPaths(c) {
  * 宿主发给岛的是切片后的对象，不是整份快照——岛连「另一张表长什么样」都看不见。
  * 路径不存在就跳过（不造空壳），否则岛会渲染出一堆空行还以为是数据没了。
  */
-export function sliceData(data, paths) {
-  const out = {};
+export function sliceData(data: unknown, paths: string[] | null | undefined): Record<string, any> {
+  const out: Record<string, any> = {};
   if (!data || typeof data !== 'object') return out;
   for (const path of paths || []) {
     const keys = parsePath(path);
     if (!keys || !keys.length) continue;
-    let src = data;
-    let dst = out;
+    let src: any = data;
+    let dst: any = out;
     let alive = true;
     for (let i = 0; i < keys.length; i += 1) {
       const k = keys[i];
@@ -443,7 +472,7 @@ export function sliceData(data, paths) {
 }
 
 /** data 本来就是 JSON（落库/传输都过它），克隆走同一条路最省事也最不会带出原型 */
-function cloneJson(v) {
+function cloneJson(v: unknown): unknown {
   try {
     return v === undefined ? undefined : JSON.parse(JSON.stringify(v));
   } catch {
@@ -452,25 +481,29 @@ function cloneJson(v) {
 }
 
 /** 可编辑路径 —— 输入组件的 bind ∪ 脚本岛声明的 edits，也就是「字段」 */
-export function inputPaths(components: Array<{ type: string; bind?: string; edits?: string[] }>): Set<string> {
+export function inputPaths(components: Array<{ type?: string; bind?: string; edits?: string[] }>): Set<string> {
   const out = new Set<string>();
   for (const c of components) {
-    if (INPUT_TYPES.has(c.type)) out.add(c.bind);
-    if (c.type === 'Script') for (const p of c.edits) out.add(p);
+    if (INPUT_TYPES.has(c.type) && c.bind) out.add(c.bind);
+    if (c.type === 'Script') for (const p of c.edits || []) out.add(p);
   }
   return out;
 }
 
-const defaultFor = (type) => (type === 'Checkbox' ? false : type === 'Select' || type === 'Choice' ? null : '');
+const defaultFor = (type: unknown) => (type === 'Checkbox' ? false : type === 'Select' || type === 'Choice' ? null : '');
 
 /**
  * 从 root 出发整理组件树：丢弃悬空引用、重复引用、环、超深节点和不可达节点。
  * 会就地修正 children；返回 { components, errors, warnings }。
  */
-export function validateGraph(list) {
-  const errors = [];
-  const warnings = [];
-  const byId = new Map();
+export function validateGraph(list: { id: string; type?: string; children?: string[]; [k: string]: any }[]): {
+  components: { id: string; type?: string; children?: string[]; [k: string]: any }[];
+  errors: string[];
+  warnings: string[];
+} {
+  const errors: string[] = [];
+  const warnings: string[] = [];
+  const byId = new Map<string, { id: string; children?: string[]; [k: string]: any }>();
   for (const c of list) {
     if (byId.has(c.id)) {
       errors.push(`组件 id 重复：${c.id}`);
@@ -482,11 +515,11 @@ export function validateGraph(list) {
     errors.push('缺少 id 为 root 的组件');
     return { components: [], errors, warnings };
   }
-  const parent = new Map([['root', null]]);
-  const depth = new Map([['root', 1]]);
-  const queue = ['root'];
+  const parent = new Map<string | null, string | null>([['root', null]]);
+  const depth = new Map<string, number>([['root', 1]]);
+  const queue: string[] = ['root'];
   while (queue.length) {
-    const id = queue.shift();
+    const id = queue.shift() as string;
     const c = byId.get(id);
     const kept = [];
     for (const k of c.children || []) {
@@ -494,11 +527,11 @@ export function validateGraph(list) {
         warnings.push(`组件 ${id} 引用了不存在的 ${k}`);
       } else if (parent.has(k)) {
         warnings.push(k === 'root' ? 'root 不能作为子组件' : `组件 ${k} 被重复引用`);
-      } else if (depth.get(id) + 1 > LIMITS.depth) {
+      } else if ((depth.get(id) as number) + 1 > LIMITS.depth) {
         warnings.push(`组件 ${k} 超过最大嵌套深度`);
       } else {
         parent.set(k, id);
-        depth.set(k, depth.get(id) + 1);
+        depth.set(k, (depth.get(id) as number) + 1);
         kept.push(k);
         queue.push(k);
       }
@@ -511,7 +544,7 @@ export function validateGraph(list) {
 }
 
 /** 补齐输入绑定缺失的默认值；返回新建的路径 */
-function ensureBindings(components, data, warnings) {
+function ensureBindings(components: { id: string; type?: string; bind?: string; edits?: string[] }[], data: any, warnings: string[]): string[] {
   const created = [];
   for (const c of components) {
     if (INPUT_TYPES.has(c.type) && ensurePath(data, c.bind, defaultFor(c.type))) created.push(c.bind);
@@ -530,9 +563,9 @@ function ensureBindings(components, data, warnings) {
  * 校验模型交付的完整工作台。尽量修复（丢弃无效组件、断开坏引用），修不动才算失败。
  * 返回 { ok, surface: { title, components, data }, errors, warnings }。
  */
-export function normalizeSurface(input) {
-  const errors = [];
-  const warnings = [];
+export function normalizeSurface(input: unknown) {
+  const errors: string[] = [];
+  const warnings: string[] = [];
   if (!isPlainObject(input)) return { ok: false, errors: ['工作台必须是 JSON 对象'], warnings };
   if (input.patch !== undefined) return { ok: false, errors: ['首轮工作台不能是补丁'], warnings };
   if (!Array.isArray(input.components) || !input.components.length) return { ok: false, errors: ['components 不能为空'], warnings };
@@ -575,12 +608,15 @@ export function normalizeSurface(input) {
  * 返回 { ok, components, data, appliedPaths, changedPaths, errors, warnings }：
  *   appliedPaths 是成功写入的路径，changedPaths 是值真的变了的路径（落库时只给这些路径记新版本）。
  */
-export function applyPatch(surface, patch) {
-  const errors = [];
-  const warnings = [];
+export function applyPatch(
+  surface: { data: any; components: { id: string; type?: string; [k: string]: any }[] },
+  patch: { data?: Record<string, unknown>; components?: unknown[]; remove?: string[] },
+) {
+  const errors: string[] = [];
+  const warnings: string[] = [];
   const data = clone(surface.data);
-  const applied = [];
-  const changed = [];
+  const applied: string[] = [];
+  const changed: string[] = [];
 
   const entries = Object.entries(patch.data || {});
   if (entries.length > LIMITS.patchPaths) return { ok: false, errors: ['补丁改动的路径太多'], warnings };
@@ -649,9 +685,9 @@ export function applyPatch(surface, patch) {
  * 校验模型交付的补丁（不修改 surface）。
  * 返回 { ok, patch, errors, warnings }。
  */
-export function normalizePatch(input, surface) {
-  const errors = [];
-  const warnings = [];
+export function normalizePatch(input: unknown, surface: { data: any; components: { id: string; type?: string; [k: string]: any }[] }) {
+  const errors: string[] = [];
+  const warnings: string[] = [];
   const raw = isPlainObject(input) ? input.patch : null;
   if (!isPlainObject(raw)) return { ok: false, errors: ['补丁必须是 {"patch": {...}}'], warnings };
   if (raw.data !== undefined && !isPlainObject(raw.data)) errors.push('patch.data 必须是对象');
@@ -659,13 +695,14 @@ export function normalizePatch(input, surface) {
   if (raw.remove !== undefined && !Array.isArray(raw.remove)) errors.push('patch.remove 必须是数组');
   if (errors.length) return { ok: false, errors, warnings };
 
-  const patch = { data: raw.data || {}, components: raw.components || [], remove: raw.remove || [] };
+  const patch: { data: Record<string, unknown>; components: unknown[]; remove: string[] } =
+    { data: (raw.data as Record<string, unknown>) || {}, components: raw.components || [], remove: raw.remove || [] };
   const dry = applyPatch(surface, patch);
   if (!dry.ok) return { ok: false, errors: dry.errors, warnings: [...warnings, ...dry.warnings] };
 
   // 干跑通过后，把「被忽略的条目」从正式补丁里剔掉，保证落库内容与干跑结果一致
   const applied = new Set(dry.appliedPaths);
-  const data = {};
+  const data: Record<string, unknown> = {};
   for (const [path, value] of Object.entries(patch.data)) {
     if (applied.has(path)) data[path] = value;
   }
@@ -688,9 +725,9 @@ export function normalizePatch(input, surface) {
  *   - 服务端改过、且和草稿不同 → 冲突，两边都留着
  * 返回 { drafts, conflicts }。
  */
-export function mergeDrafts(drafts, snapshot) {
-  const next = {};
-  const conflicts = [];
+export function mergeDrafts(drafts: Record<string, any> | null | undefined, snapshot: SurfaceLike) {
+  const next: Record<string, SurfaceDraft> = {};
+  const conflicts: string[] = [];
   for (const [path, draft] of Object.entries(drafts || {})) {
     if (!isPlainObject(draft) || !('value' in draft)) continue;
     const serverRev = snapshot.fieldRev?.[path] || 0;
@@ -707,7 +744,7 @@ export function mergeDrafts(drafts, snapshot) {
 }
 
 /** 用户处理冲突：'server' 丢掉草稿用服务端的；'mine' 保留草稿并把 baseRev 推到最新 */
-export function resolveDraft(drafts, snapshot, path, choice) {
+export function resolveDraft(drafts: Record<string, SurfaceDraft> | null | undefined, snapshot: SurfaceLike, path: string, choice: 'server' | 'mine') {
   const next = { ...(drafts || {}) };
   if (!next[path]) return next;
   if (choice === 'server') delete next[path];
@@ -716,15 +753,15 @@ export function resolveDraft(drafts, snapshot, path, choice) {
 }
 
 /** 按组件声明解析动作参数：{ path } 取数据里的值，其余用字面量 */
-export function resolveContext(context, data) {
-  const out = {};
+export function resolveContext(context: Record<string, unknown> | null | undefined, data: any): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
   for (const [k, spec] of Object.entries(context || {})) {
     out[k] = isPathRef(spec) ? (getPath(data, spec.path) ?? null) : spec;
   }
   return out;
 }
 
-export const previewValue = (v) => (typeof v === 'string' ? v : JSON.stringify(v) ?? '').slice(0, 200);
+export const previewValue = (v: unknown) => (typeof v === 'string' ? v : JSON.stringify(v) ?? '').slice(0, 200);
 
 /**
  * 校验动作请求。
@@ -734,7 +771,7 @@ export const previewValue = (v) => (typeof v === 'string' ? v : JSON.stringify(v
  *   - 草稿按字段 baseRev 判过期；路径参数按 baseRevision 判过期。
  * 返回 { ok, action, stale, errors }。stale 非空表示有字段在客户端上次看到之后被服务端改过。
  */
-export function validateActionRequest(body, surface) {
+export function validateActionRequest(body: unknown, surface: SurfaceLike) {
   const fail = (msg: string): { ok: false; errors: string[]; stale: never[] } => ({ ok: false, errors: [msg], stale: [] });
   if (!isPlainObject(body)) return fail('请求体必须是 JSON 对象');
   const { eventId, baseRevision, action, sourceComponentId, context, drafts } = body;
@@ -758,8 +795,8 @@ export function validateActionRequest(body, surface) {
     script = button ? null : scripts[0] || null;
   }
 
-  const declared = button?.context || {};
-  const clientContext = context === undefined ? {} : context;
+  const declared: Record<string, unknown> = button?.context || {};
+  const clientContext: Record<string, unknown> = context === undefined ? {} : (context as Record<string, unknown>);
   if (!isPlainObject(clientContext)) return fail('context 必须是对象');
   for (const k of Object.keys(clientContext)) if (!(k in declared)) return fail(`context 含未声明的参数：${k}`);
 
@@ -774,16 +811,16 @@ export function validateActionRequest(body, surface) {
   }
 
   // 草稿的合法路径：输入组件的 bind ∪ 脚本岛声明的 edits
-  const bound = new Map();
+  const bound = new Map<string, SurfaceLike['components'][number]>();
   for (const c of surface.components) if (INPUT_TYPES.has(c.type) && !bound.has(c.bind)) bound.set(c.bind, c);
-  const scriptEdits = new Set();
+  const scriptEdits = new Set<string>();
   for (const c of surface.components) if (c.type === 'Script') for (const p of c.edits) scriptEdits.add(p);
-  const stale = [];
-  const draftList = [];
+  const stale: string[] = [];
+  const draftList: { path: string; value: any; baseRev: number }[] = [];
   if (drafts !== undefined) {
     if (!Array.isArray(drafts) || drafts.length > LIMITS.drafts) return fail('drafts 无效');
-    const seen = new Set();
-    for (const d of drafts) {
+    const seen = new Set<string>();
+    for (const d of drafts as Record<string, any>[]) {
       if (!isPlainObject(d) || typeof d.path !== 'string' || !parsePath(d.path) || !validValue(d.value) ||
           !Number.isInteger(d.baseRev) || d.baseRev < 0 || seen.has(d.path)) return fail('drafts 条目无效');
       seen.add(d.path);
@@ -807,7 +844,7 @@ export function validateActionRequest(body, surface) {
   const effective = clone(surface.data);
   for (const d of draftList) setPath(effective, d.path, clone(d.value));
 
-  const resolved = {};
+  const resolved: Record<string, unknown> = {};
   for (const [k, spec] of Object.entries(declared)) {
     if (isPathRef(spec)) {
       const value = getPath(effective, spec.path) ?? null;
@@ -821,7 +858,7 @@ export function validateActionRequest(body, surface) {
 
   return {
     ok: true,
-    errors: [],
+    errors: [] as string[],
     stale: [...new Set(stale)],
     action: {
       eventId,

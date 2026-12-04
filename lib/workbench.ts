@@ -3,7 +3,8 @@
  * HTTP 路由仍在 server.js。
  */
 import { errorMessage, isAbortError } from './errors.js';
-import type { ChatSession, ChatNode, ServerEvent, Surface } from './types.js';
+import type { ServerResponse } from 'node:http';
+import type { ChatSession, ChatNode, ServerEvent, SessionTree, Surface, SurfaceAction } from './types.js';
 import { evictionProtected, addNode, setLeaf, getSession, updateSession, updateNodeContent, flush, findNode } from './sessions.js';
 import { chatDeep } from './hermes.js';
 import { SurfaceStore } from './surfaces.js';
@@ -16,20 +17,51 @@ import { SURFACE_HINT_PATCH } from './surface-hints.js';
 // 关键语义: 深度执行与客户端连接解耦——手机锁屏/断网只是观众离席,
 // server 作为 hermes 的客户端继续把流吃完并落库,用户回来能追上进度。
 // 聊天轮与工作台动作轮共用这把锁: 同一会话同一时刻只有一个 hermes 回合。
-export const deepRuns = new Map();
+/** 一把深度锁：占锁时记下是谁、在跑什么，断线恢复靠它镜像进度 */
+export interface DeepRun {
+  startedAt: number;
+  sessionId?: string;
+  surfaceId?: string;
+  actionId?: string;
+  content?: string;
+  reasoning?: string;
+  tools?: { tool: string; label: string; status: string }[];
+  [k: string]: any;
+}
+/** 排队中的工作台动作 */
+export interface QueuedAction {
+  surfaceId: string;
+  actionId: string;
+  drafts?: { path: string; value: unknown }[];
+  [k: string]: any;
+}
+/** 随动作提交的草稿（路径 + 值） */
+type DraftEntry = { path: string; value: unknown };
+/** 流事件（hermes 转发 + 我们的收尾标记） */
+interface TurnEvent {
+  type: string;
+  text?: string;
+  key?: string;
+  tool?: string;
+  label?: string;
+  ok?: boolean;
+  [k: string]: any;
+}
+
+export const deepRuns = new Map<string, DeepRun>();
 // 工作台动作排队表: sessionId -> [{ surfaceId, actionId, drafts }]（锁被占用时先落库再排队）
-export const surfaceQueue = new Map();
+export const surfaceQueue = new Map<string, QueuedAction[]>();
 
 /** 占锁。同一会话同时只能有一个 run；返回这把锁的引用，释放时必须对上。 */
-export function beginDeepRun(sessionId, extra = {}) {
+export function beginDeepRun(sessionId: string, extra: Partial<DeepRun> = {}): DeepRun {
   evictionProtected.add(sessionId);
-  const lock = { startedAt: Date.now(), ...extra };
+  const lock: DeepRun = { startedAt: Date.now(), ...extra };
   deepRuns.set(sessionId, lock);
   return lock;
 }
 
 /** 沿用调用方已经占的锁，没有则新建。 */
-export function attachDeepRun(sessionId, extra = {}) {
+export function attachDeepRun(sessionId: string, extra: Partial<DeepRun> = {}): DeepRun {
   const existing = deepRuns.get(sessionId);
   if (existing) {
     Object.assign(existing, extra);
@@ -39,20 +71,20 @@ export function attachDeepRun(sessionId, extra = {}) {
 }
 
 /** 只释放自己占的那把锁。队列接手后会换成新对象，旧引用对不上——绝不能误删。 */
-export function releaseDeepRun(sessionId, lock) {
+export function releaseDeepRun(sessionId: string, lock: DeepRun | null): boolean {
   if (!lock || deepRuns.get(sessionId) !== lock) return false;
   deepRuns.delete(sessionId);
   evictionProtected.delete(sessionId);
   return true;
 }
 
-export function finishDeepRun(sessionId, lock) {
+export function finishDeepRun(sessionId: string, lock: DeepRun | null): void {
   if (releaseDeepRun(sessionId, lock)) void pumpSurfaceQueue(sessionId);
 }
 
 export const surfaces = new SurfaceStore(paths.DATA_DIR);
 
-export function shortUrl(u = '') {
+export function shortUrl(u = ''): string {
   try {
     const x = new URL(u);
     return x.hostname + (x.pathname.length > 1 ? x.pathname.slice(0, 28) : '');
@@ -65,7 +97,7 @@ export function shortUrl(u = '') {
  * 深度模式首轮提示词：若会话里已有快速模式的问答历史，
  * 压缩成背景块置顶——hermes 线程只看得到深度消息,不带背景它会失忆。
  */
-export function buildDeepPrompt(session, userNode, text, firstDeep) {
+export function buildDeepPrompt(session: SessionTree, userNode: ChatNode | null, text: string, firstDeep: boolean): string {
   if (!firstDeep && !session.deepSeedPending) return text;
   const path = [];
   // Set 环检测：导入可带入环链 parentId——无保护回走会永久循环卡死事件循环
@@ -115,8 +147,10 @@ export function describeCall(call: { action?: { type?: string; queries?: string[
 
 /* ---------------- 工作台动作：提示词与执行 ---------------- */
 
-const isPlainObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
-const parseJson = (text) => {
+/** 窄化到「普通对象」，调用点拿到的是可索引的 Record，不用每处再 as 一次 */
+const isPlainObject = (v: unknown): v is Record<string, any> =>
+  v !== null && typeof v === 'object' && !Array.isArray(v);
+const parseJson = (text: string): unknown => {
   try {
     return JSON.parse(text);
   } catch {
@@ -125,8 +159,8 @@ const parseJson = (text) => {
 };
 
 /** 给模型看的当前状态：长字符串只留开头，避免每轮动作都把整份数据塞进提示词 */
-function stateView(data, limit = 800) {
-  const shrink = (v) => {
+function stateView(data: unknown, limit = 800): string {
+  const shrink = (v: unknown): unknown => {
     if (typeof v === 'string') return v.length > limit ? `${v.slice(0, limit)}…（共 ${v.length} 字）` : v;
     if (Array.isArray(v)) return v.map(shrink);
     if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, shrink(x)]));
@@ -141,8 +175,8 @@ function stateView(data, limit = 800) {
 }
 
 /** 组件清单：模型靠它知道有哪些路径可以打补丁 */
-function componentOutline(components) {
-  return components.map((c) => {
+function componentOutline(components: any[]): string {
+  return components.map((c: any) => {
     const bits = [c.id, c.type];
     if (c.label) bits.push(`「${c.label}」`);
     if (c.bind) bits.push(`bind=${c.bind}`);
@@ -160,22 +194,22 @@ function componentOutline(components) {
   }).join('\n');
 }
 
-const clipText = (v, max) => {
+const clipText = (v: unknown, max: number): string => {
   const s = typeof v === 'string' ? v : JSON.stringify(v);
   return s.length > max ? `${s.slice(0, max)}…（共 ${s.length} 字）` : s;
 };
 
 /** 动作轮发给 hermes 的完整提示词：动作 + 参数 + 草稿 + 当前状态 + 组件清单 + 补丁规则 */
 /** 动作来源可能是按钮，也可能是脚本岛——标签的取法不一样 */
-function actionLabel(surface, action) {
-  const c = surface.components.find((x) => x.id === action.sourceComponentId);
+function actionLabel(surface: Surface, action: SurfaceAction): string {
+  const c = surface.components.find((x: { id: string }) => x.id === action.sourceComponentId);
   if (!c) return action.name;
   if (c.type === 'Button') return c.label;
   if (c.type === 'Script' && c.actions?.[action.name]) return c.actions[action.name].label;
   return action.name;
 }
 
-export function buildActionPrompt(surface, action, drafts = []) {
+export function buildActionPrompt(surface: Surface, action: SurfaceAction, drafts: DraftEntry[] = []): string {
   const head = [
     `[工作台动作] 工作台 ${surface.id}（版本 r${surface.revision}，标题「${surface.title || '未命名'}」）`,
     `动作：${action.name}（「${actionLabel(surface, action)}」）`,
@@ -198,14 +232,20 @@ export function buildActionPrompt(surface, action, drafts = []) {
 }
 
 /** 写进消息树的动作节点：给人看的简版，完整参数在工作台的动作记录里 */
-export function describeAction(surface, action) {
+export function describeAction(surface: Surface, action: SurfaceAction): string {
   // 聊天树里只留一句人话：参数与草稿摘要已经持久化在工作台的动作记录里，
   // 这里再塞原始 JSON 对用户只是噪音。前缀是前端识别「操作痕迹」的标记。
   return `[工作台动作] ${actionLabel(surface, action)}`;
 }
 
 /** 工作台当前有没有正在跑的动作（断线恢复用：进度镜像在 deepRuns 里） */
-export function surfaceRunning(surfaceId) {
+export function surfaceRunning(surfaceId: string): {
+  actionId?: string;
+  startedAt?: number;
+  content: string;
+  reasoning: string;
+  tools: { tool: string; label: string; status: string }[];
+} | null {
   const surface = surfaces.get(surfaceId);
   const run = deepRuns.get(surface.sessionId);
   if (!run || run.surfaceId !== surfaceId) return null;
@@ -218,7 +258,7 @@ export function surfaceRunning(surfaceId) {
   };
 }
 
-export function openSse(res) {
+export function openSse(res: ServerResponse) {
   res.writeHead(200, {
     'Content-Type': 'text/event-stream; charset=utf-8',
     'Cache-Control': 'no-cache, no-transform',
@@ -250,7 +290,7 @@ export function openSse(res) {
  *   - surface 给定时是动作轮：只接受补丁；否则是聊天轮：可以新开一个工作台
  */
 export async function runDeepTurn({ session, userNode, prompt, browserPreview = false, send = () => {}, signal, surface = null }: {
-  session: ChatSession;
+  session: SessionTree;
   userNode: ChatNode | null;
   prompt: string;
   browserPreview?: boolean;
@@ -281,11 +321,11 @@ export async function runDeepTurn({ session, userNode, prompt, browserPreview = 
 
   let content = '';
   let reasoning = '';
-  let streamError = null;
+  let streamError: { message?: string; aborted?: boolean; patch?: any } | null = null;
   let result = null;
-  const toolLog = [];   // 前端工具卡的持久化摘要
+  const toolLog: { key: string; tool: string; label: string; status: string; ts: number; ms?: number }[] = [];   // 前端工具卡的持久化摘要
 
-  const emitFn = (evt) => {
+  const emitFn = (evt: any) => {
     persistBinding();   // 任何流事件都证明 hermes 已接受请求
     if (evt.type === 'content') {
       content += evt.text;
@@ -340,12 +380,12 @@ export async function runDeepTurn({ session, userNode, prompt, browserPreview = 
     reasoning,
     toolLog,
     streamError,
-    assistantNode: null,
+    assistantNode: null as ChatNode | null,
     visible: '',
-    artifactHtml: undefined,
-    surfaceId: undefined,
-    snapshot: undefined,
-    surfaceResult: null,   // 动作轮：{ ok, changedPaths, warnings } 或 { ok:false, error }
+    artifactHtml: undefined as string | undefined,
+    surfaceId: undefined as string | undefined,
+    snapshot: undefined as any,   // 客户端形状的快照（surfaces.snapshot()），不是库里的 Surface
+    surfaceResult: null as any,   // 动作轮：{ ok, changedPaths, warnings } 或 { ok:false, error }
   };
 
   // 助手回答挂到刚才那条提问下面，并把「当前分支」移到新回答。
@@ -464,7 +504,14 @@ export async function runDeepTurn({ session, userNode, prompt, browserPreview = 
 }
 
 /** 执行一个已落库的工作台动作：动作节点 → hermes 回合 → 补丁 → 动作状态 */
-export async function runSurfaceAction(session, surface, action, drafts, send, payload) {
+export async function runSurfaceAction(
+  session: SessionTree,
+  surface: Surface,
+  action: SurfaceAction,
+  drafts: DraftEntry[],
+  send: (event: any) => void,
+  payload: unknown,
+) {
   const userNode = addNode(session.id, {
     parentId: session.leafId || null,
     role: 'user',
@@ -527,7 +574,7 @@ export async function runSurfaceAction(session, surface, action, drafts, send, p
 }
 
 /** 锁空出来之后接着跑排队的动作（没人盯着也跑：客户端靠轮询对账） */
-export async function pumpSurfaceQueue(sessionId) {
+export async function pumpSurfaceQueue(sessionId: string): Promise<void> {
   const queue = surfaceQueue.get(sessionId);
   if (!queue?.length || deepRuns.has(sessionId)) return;
   const next = queue.shift();

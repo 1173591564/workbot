@@ -111,8 +111,8 @@ export async function applyRemoteUpdate() {
 export function startSessionWatch() {
   stopSessionWatch();
   // 测试与排查用：手动跑一次哨兵（不依赖定时器，断言更稳）
-  (window as any).__sessionWatchTick = () => void tick();
-  timer = window.setInterval(() => void tick(), intervalMs());
+  (window as any).__sessionWatchTick = (): void => void tick();
+  timer = window.setInterval(() => { void tick(); }, intervalMs());
   window.addEventListener('online', onWake);
   document.addEventListener('visibilitychange', onWake);
 }

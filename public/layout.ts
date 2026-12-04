@@ -15,7 +15,7 @@ export function isNarrowViewport(): boolean {
   return typeof matchMedia === 'function' ? matchMedia(NARROW_QUERY).matches : false;
 }
 
-const cvHeights = {};
+const cvHeights: Record<string, number> = {};
 let cvWidth = 0;
 export function applyAccurateCV() {
   const w = els.messages.clientWidth;
@@ -30,10 +30,11 @@ export function applyAccurateCV() {
   const nodes = els.messages.querySelectorAll<HTMLElement>('.msg[data-id]');
   for (const n of nodes) {
     const h = Math.round(n.getBoundingClientRect().height);
-    if (h > 0) cvHeights[n.getAttribute('data-id')] = h;
+    const id = n.getAttribute('data-id') as string;
+    if (h > 0) cvHeights[id] = h;
   }
   for (const n of nodes) {
-    const h = cvHeights[n.getAttribute('data-id')];
+    const h = cvHeights[n.getAttribute('data-id') as string];
     if (h > 0) {
       n.classList.add('cv');
       n.style.containIntrinsicSize = 'auto ' + h + 'px';
@@ -74,7 +75,7 @@ export function syncJumpLatest() {
    改为：发送时一次性把提问滚到顶部，回答在下方生长，滚动位置完全不动。
    尾部补位（spacer）保证提问「够得着」顶部：随着回答变长补位缩小，
    总高度恒等于「提问置顶所需的最小高度」，不产生多余空白。 */
-export function anchorQuestion(msgEl) {
+export function anchorQuestion(msgEl: HTMLElement | null) {
   if (!msgEl) return;
   // 先清掉上轮残留补位再测量——它还夹在消息中间，会污染 target
   els.messages.querySelector('.stream-spacer')?.remove();

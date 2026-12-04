@@ -2,7 +2,7 @@
 import { errorMessage, errorName, isAbortError } from './errors.js';
 import { ARTIFACT_FENCE, formatArtifactResponse } from './artifact-contract.js';
 import { SURFACE_FENCE } from './surface-contract.js';
-import { state, els, LS, el, fmtNum, hooks, ui } from './store.js';
+import { state, els, LS, el, fmtNum, hooks, ui, type Attachment } from './store.js';
 import { api, authHeaders, showAuthGate, toast } from './http.js';
 import { capturePhoto, inShell } from './native.js';
 import {
@@ -43,13 +43,13 @@ const PURPOSE_MAP = [
   { re: /\.(png|jpe?g|webp|gif|bmp|tiff?)$/i, purpose: 'text_recognition' },
 ];
 
-export function purposeFor(name, type) {
+export function purposeFor(name: string, type: string | undefined) {
   for (const { re, purpose } of PURPOSE_MAP) if (re.test(name)) return purpose;
   if (/^image\//.test(type || '')) return 'text_recognition';
   return 'text_recognition';
 }
 
-export function fmtSize(n) {
+export function fmtSize(n: number | null | undefined) {
   if (!n && n !== 0) return '';
   if (n < 1024) return `${n}B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(0)}KB`;
@@ -57,7 +57,7 @@ export function fmtSize(n) {
 }
 
 /** 上传一个文件：把原始字节发给后端，后端转发到官方 /files */
-export async function uploadFile(file) {
+export async function uploadFile(file: File) {
   const purpose = purposeFor(file.name, file.type);
   const res = await fetch('/api/files', {
     method: 'POST',
@@ -250,7 +250,20 @@ export function fileToDataUrl(file: File): Promise<string | null> {
 
 /* ============ 7. 发送 / 流式接收 ============ */
 
-let lastSendCtx = null;
+/**
+ * 上次发送的上下文，重试按钮靠它把「同一条提问」再交一次：
+ * userNodeId 有值说明服务端已落库，重试等于在这条提问下面重新生成。
+ */
+interface SendCtx {
+  text: string;
+  regenNodeId: string | null;
+  files: Attachment[];
+  artifactResponse: { assistantId?: string; fields: [string, string][] } | null;
+  userNodeId?: string | null;
+}
+interface UsageInfo { prompt_tokens?: number; completion_tokens?: number; reasoning_tokens?: number }
+
+let lastSendCtx: SendCtx | null = null;
 
 export function retrySend() {
   if (!lastSendCtx || state.streaming) return;
@@ -276,7 +289,7 @@ export function retrySend() {
   ui.autoRetryCount = 1;
 }
 
-export async function send(regenNodeId = null, artifactResponse = null) {
+export async function send(regenNodeId: string | null = null, artifactResponse: SendCtx['artifactResponse'] = null) {
   if (state.streaming) {
     stopStreaming();
     return;
@@ -329,8 +342,9 @@ export async function send(regenNodeId = null, artifactResponse = null) {
     hooks.syncDeepUI();
   }
 
-  let userMsg = null;
-  let localUser = { id: null, role: 'user', content: text, files: files.length ? files : undefined };
+  let userMsg: HTMLElement | null = null;
+  let localUser: { id: string | null; parentId?: string | null; role: 'user'; content: string; files?: Attachment[] } =
+    { id: null, role: 'user', content: text, files: files.length ? files : undefined };
   // 表单回复也要留 ctx：请求在 user 事件落库前失败时，重试按钮必须真的能重试
   lastSendCtx = { text, regenNodeId: regenNodeId || null, files, artifactResponse: artifactResponse || null };
   ui.autoRetryCount = 0;
@@ -353,22 +367,22 @@ export async function send(regenNodeId = null, artifactResponse = null) {
     : userMsg;
 
   const handle = addAssistantMessage('', '', [], state.model);
-  const toolsSeen = [];
+  const toolsSeen: { tool?: string; label?: string; status?: string; ms?: number; error?: string; items?: unknown; page?: unknown }[] = [];
 
-  let currentTool = null;
+  let currentTool: { card: HTMLElement; head: HTMLElement; body: HTMLElement } | null = null;
   let citeList = null;
   let wasAborted = false;
   let roundBreak = false;   // 本轮流式块已经遇到过工具调用，下一段正文要另起段落
   let content = '';
   let reasoning = '';
   /** @type {import('../lib/types.js').Usage|null} */
-  let usage = null;
+  let usage: UsageInfo | null = null;
 
   state.streaming = true;
   updateSendState();
   els.hintText.textContent = wantsBrowserPreview ? '等待任务结束并返回浏览器截图…'
     : useDeep ? '深度任务执行中（可锁屏等待）…' : '正在生成…';
-  anchorQuestion(anchorEl);
+  anchorQuestion(anchorEl as HTMLElement | null);
 
   const ctrl = new AbortController();
   state.abortCtrl = ctrl;
@@ -440,7 +454,7 @@ export async function send(regenNodeId = null, artifactResponse = null) {
     }
 
     /** @param {import('../lib/types.js').ServerEvent} evt */
-    function handleEvent(evt) {
+    function handleEvent(evt: any) {
       switch (evt.type) {
         case 'session':
           if (!state.sessionId) {
@@ -602,7 +616,7 @@ export async function send(regenNodeId = null, artifactResponse = null) {
     if (!staleSession) hooks.sessionBaseline();
 
     if (!staleSession && content.trim()) {
-      const id = endAssistantId || null;
+      const id: string | null = endAssistantId || null;
       state.messages.push({
         id,
         parentId: localUser.id || null,

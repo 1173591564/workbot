@@ -266,7 +266,7 @@ function syncVisibility() {
 /* ---------- 状态机 ---------- */
 
 /** 让指定工作台占住面板内容区:同刻只能一个展开,其余收回(收放都不毁 DOM) */
-function expandWorkbench(surfaceId) {
+function expandWorkbench(surfaceId: string) {
   const target = state.surfaceViews.get(surfaceId);
   if (!target) return false;
   switching = true;
@@ -281,7 +281,8 @@ function expandWorkbench(surfaceId) {
   return true;
 }
 
-export function openPanel(tab = 'references', focus = null) {
+/** focus: 打开后要聚焦的对象——工作台 tab 名，或 { nodeId, num } 里的某条引用 */
+export function openPanel(tab: string = 'references', focus: any = null) {
   ensureDom();
   const wasOpen = state.panel.open;
   captureOpener();
@@ -351,7 +352,7 @@ function finishClose(hadFocus: boolean, opener: HTMLElement | null) {
   if (hadFocus && opener?.isConnected) opener.focus({ preventScroll: true });
 }
 
-export function activateTab(tab, focus = null) {
+export function activateTab(tab: string, focus: any = null) {
   if (!state.panel.open) { openPanel(tab, focus); return; }
   state.panel.tab = tab;
   if (focus) state.panel.focus = focus;

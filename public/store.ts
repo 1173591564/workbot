@@ -8,7 +8,7 @@ export const el = <K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, 
   return n;
 };
 export const uid = () => Math.random().toString(36).slice(2, 10);
-export const fmtTime = (ts) => {
+export const fmtTime = (ts: number | string) => {
   const d = new Date(ts);
   const now = new Date();
   const sameDay = d.toDateString() === now.toDateString();
@@ -16,7 +16,7 @@ export const fmtTime = (ts) => {
     ? `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
     : `${d.getMonth() + 1}/${d.getDate()}`;
 };
-export const fmtNum = (n) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
+export const fmtNum = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
 
 /** 聊天页填进来的回调，避免模块之间循环依赖 */
 export const hooks: {
@@ -66,26 +66,26 @@ export interface Attachment {
 }
 
 export const state = {
-  config: null,
-  sessions: [],
+  config: null as any,
+  sessions: [] as any[],
   sessionQuery: '',   // 侧栏搜索词；空串=不搜，列表是全部
-  sessionId: null,
-  messages: [],
+  sessionId: null as string | null,
+  messages: [] as any[],
   model: 'deepseek-flash',
   streaming: false,
   streamToken: 0,      // 每发起/放弃一条流就 +1，用来判定「这条流是否还属于当前视图」
-  abortCtrl: null,
+  abortCtrl: null as AbortController | null,
   useSearch: true,
   thinking: false,
   branches: {} as Record<string, { index: number; count: number; ids: string[] }>,   // nodeId → { index, count, ids }
-  editing: null,       // { nodeId, parentId } 正在编辑的旧提问
+  editing: null as null | { nodeId: string; parentId: string | null },   // 正在编辑的旧提问
   attachments: [] as Attachment[],   // 待发送的附件（已上传到官方 Files API）
   deepMode: false,     // 下一条消息是否走深度（hermes agent 后端）
   scriptsMode: localStorage.getItem('ds.scripts') !== '0',  // 深度任务是否允许生成交互应用（脚本岛）
   deepLocked: false,   // 当前会话已绑定 hermes——永久线性深度,不可切回
-  deepPoll: null,      // 断连恢复轮询的 timer
-  browserPreview: null,
-  surfaces: new Map(),      // surfaceId → 服务端快照（权威状态）
+  deepPoll: null as number | null,   // 断连恢复轮询的 timer
+  browserPreview: null as null | { assistantId: string; image: string },
+  surfaces: new Map<string, any>(),   // surfaceId → 服务端快照（权威状态）
   surfaceViews: new Map(),  // surfaceId → 当前挂载的视图
   surfacePolls: new Map(),  // surfaceId → 动作轮询 timer
   surfaceRuns: new Set(),   // 正在流式执行动作的 surfaceId
@@ -101,7 +101,7 @@ export const state = {
 };
 
 export const LS = {
-  get(k, d) {
+  get<T>(k: string, d: T): T {
     try {
       const v = localStorage.getItem(`ds.${k}`);
       return v === null ? d : JSON.parse(v);
@@ -109,7 +109,7 @@ export const LS = {
       return d;
     }
   },
-  set(k, v) {
+  set(k: string, v: unknown) {
     try {
       localStorage.setItem(`ds.${k}`, JSON.stringify(v));
     } catch {

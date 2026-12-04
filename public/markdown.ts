@@ -3,7 +3,7 @@
 /* ============ 1. Markdown 渲染 ============ */
 
 const ESCAPE_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' };
-export const escapeHtml = (s) => String(s).replace(/[&<>"]/g, (c) => ESCAPE_MAP[c]);
+export const escapeHtml = (s: unknown) => String(s).replace(/[&<>"]/g, (c) => ESCAPE_MAP[c as keyof typeof ESCAPE_MAP]);
 
 /* --- 代码高亮（轻量 tokenizer，支持 js/ts/py/json/html/css/bash 等常见语言） --- */
 const KEYWORDS = new Set(
@@ -22,7 +22,7 @@ const KEYWORDS = new Set(
 const HIGHLIGHT_RE =
   /(\/\/[^\n]*|#[^\n]*|\/\*[\s\S]*?\*\/|<!--[\s\S]*?-->|--[^\n]*)|("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\$]|\\.)*`)|(\b\d+(?:\.\d+)?(?:e[+-]?\d+)?\b)|([A-Za-z_$][\w$]*)/g;
 
-function highlight(code, lang = '') {
+function highlight(code: string, lang = '') {
   const l = String(lang || '').toLowerCase();
   const isMarkup = /html|xml|svg/.test(l);
   const isCss = /css|scss|less/.test(l);
@@ -65,15 +65,15 @@ const SOH = String.fromCharCode(1);
 // 而已落库内容每次重开会话都重新渲染——那就是持久化前端 DoS
 let quoteDepth = 0;
 const hasTemml = typeof temml !== 'undefined' && temml && typeof temml.renderToString === 'function';
-function mml(tex, display) {
+function mml(tex: string, display: unknown) {
   if (!hasTemml) return null;
   try { return temml.renderToString(tex, { displayMode: !!display }); }
   catch (e) { return null; }
 }
 
 /* --- 行内元素 --- */
-function renderInline(text) {
-  const codes = [];
+function renderInline(text: unknown): string {
+  const codes: string[] = [];
   // 先把行内代码挖出来，避免里面的 * 被当成强调
   let s = String(text).replace(/`([^`\n]+)`/g, (_, c) => {
     codes.push(`<code>${escapeHtml(c)}</code>`);
@@ -81,7 +81,7 @@ function renderInline(text) {
   });
 
   // 数学公式也先挖出来占位，避免 * ^ _ 被当成强调
-  const maths = [];
+  const maths: { raw: string; tex: string; d: boolean }[] = [];
   const grabMath = (re: RegExp, d?: number) => {
     s = s.replace(re, (m, tex) => {
       maths.push({ raw: m, tex, d: !!d });
@@ -125,7 +125,7 @@ function renderInline(text) {
   // 先把标签整体替换成占位符，跑完再还原。
   // 占位符用 STX（\u0002）：SOH（\u0001）已被上面的公式占位符占用，
   // 混用会让公式在还原标签那一步被当成标签吞掉（西文公式直接消失）。
-  const tags = [];
+  const tags: string[] = [];
   s = s.replace(/<\/?(?:a|img)\b[^>]*>/g, (tag) => {
     tags.push(tag);
     return `\u0002${tags.length - 1}\u0002`;
@@ -169,13 +169,13 @@ export function sanitizeUrl(url = '') {
 }
 
 /* --- 块级解析 --- */
-export function renderMarkdown(src = '') {
+export function renderMarkdown(src: unknown = ''): string {
   const lines = String(src).replace(/\r\n?/g, '\n').split('\n');
   const html = [];
   let i = 0;
 
-  const isFence = (l) => /^\s*(```|~~~)(.*)$/.exec(l);
-  const isBlank = (l) => !l.trim();
+  const isFence = (l: string) => /^\s*(```|~~~)(.*)$/.exec(l);
+  const isBlank = (l: string) => !l.trim();
 
   while (i < lines.length) {
     const line = lines[i];
@@ -270,7 +270,7 @@ export function renderMarkdown(src = '') {
 
     /* 表格 */
     if (/\|/.test(line) && i + 1 < lines.length && /^\s*\|?[\s:-]*-[\s|:-]*$/.test(lines[i + 1]) && /-/.test(lines[i + 1])) {
-      const parseRow = (l) =>
+      const parseRow = (l: string) =>
         l
           .trim()
           .replace(/^\|/, '')
@@ -340,10 +340,10 @@ export function renderMarkdown(src = '') {
   return html.join('');
 }
 
-function buildList(items) {
+function buildList(items: { ordered?: boolean; indent: number; text: unknown }[]) {
   // 按缩进构建嵌套列表
   let out = '';
-  const stack = [];
+  const stack: { indent: number; tag: string }[] = [];
   for (const it of items) {
     const tag = it.ordered ? 'ol' : 'ul';
     if (!stack.length) {

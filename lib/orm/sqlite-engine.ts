@@ -4,6 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { TABLES, encodeRow, decodeRow, columnNames } from './schema.js';
+import type { Db } from './db.js';
 
 function ident(name) {
   if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) throw new Error(`orm: 非法标识符 ${name}`);
@@ -38,7 +39,7 @@ export function openSqliteEngine(dataDir, sqlite) {
   }
 
   const engine = {
-    kind: 'sqlite',
+    kind: 'sqlite' as const,
     file,
 
     exec(sql) {

@@ -56,7 +56,7 @@ async function init() {
   initPanel();
   // 一次性迁移：旧版本收起后没有任何入口能展开，这里强制恢复为展开并清掉旧状态，
   // 用户之后可以正常用汉堡按钮收起。
-  if (LS.get('collapsedMigrated', false) !== true) {
+  if (LS.get<boolean>('collapsedMigrated', false) !== true) {
     LS.set('collapsed', false);
     LS.set('collapsedMigrated', true);
   }
@@ -268,7 +268,7 @@ function bindEvents() {
 
   /* 侧栏折叠 / 展开 */
   /** expanded: true 展开 / false 收起 / 不传则切换 */
-  function toggleSidebar(expanded?) {
+  function toggleSidebar(expanded?: boolean) {
     if (isNarrowViewport()) {
       els.app.classList.toggle('mobile-open', expanded === undefined ? undefined : expanded);
       return;
@@ -323,7 +323,7 @@ function bindEvents() {
 
   // 边缘手势：中部右滑拉出侧栏；侧栏开着时任何位置左滑收起。
   // 起势让开左缘 40px（系统返回手势区）；落在可横向滚动元素上（代码块）不抢。
-  let edgeSwipe = null;
+  let edgeSwipe: { x: number; id: number; close?: boolean } | null = null;
   document.addEventListener('touchstart', (e) => {
     edgeSwipe = null;
     if (e.touches.length !== 1) return;

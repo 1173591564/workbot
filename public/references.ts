@@ -14,7 +14,17 @@
 
 const HTTP_URL = /^https?:\/\//i;
 
-export function normCite(a) {
+/** 一张引用卡片：面板与正文角标共用，number 与 annotations 首次出现顺序对齐 */
+export interface RefCard {
+  url: string;
+  title?: string;
+  snippet?: string;
+  context?: string;
+  num?: number;
+  [k: string]: any;
+}
+
+export function normCite(a: any): RefCard | null {
   if (!a) return null;
   const c = a.url_citation || a;
   if (!c || !c.url) return null;
@@ -27,7 +37,7 @@ export function normCite(a) {
 }
 
 /* 引用上下文里的 markdown 记号不是内容：`**` `###` `>` 这些留在卡片上就是噪音 */
-export function stripMarkdownNoise(text) {
+export function stripMarkdownNoise(text: unknown): string {
   return String(text || '')
     .replace(/[*_`#]+/g, '')
     .replace(/^\s*>+\s*/gm, '')
@@ -36,8 +46,8 @@ export function stripMarkdownNoise(text) {
 }
 
 /** 从工具结果里按 url 索引 snippet/标题——搜索快照是模型写答案前看到的原文摘要 */
-function indexToolItems(tools) {
-  const byUrl = new Map();
+function indexToolItems(tools: any[] | null | undefined): Map<string, { title: string; snippet: string }> {
+  const byUrl = new Map<string, { title: string; snippet: string }>();
   for (const t of tools || []) {
     for (const item of t.items || []) {
       if (!item?.url || !HTTP_URL.test(item.url)) continue;
@@ -50,7 +60,7 @@ function indexToolItems(tools) {
 }
 
 /** 正文内联链接：markdown 链接 + 裸 URL，按出现顺序去重，各自带上所在行当上下文 */
-export function parseInlineRefs(content) {
+export function parseInlineRefs(content: unknown): RefCard[] {
   const text = String(content || '');
   // 代码区不参与引用扫描：围栏块/行内代码里的 URL（安装命令、示例、注释）
   // 不支撑任何论述,进面板就是数据源污染。等长掩码替换——索引保持稳定,
@@ -58,9 +68,9 @@ export function parseInlineRefs(content) {
   const masked = text
     .replace(/```[\s\S]*?(?:```|$)/g, (m) => ' '.repeat(m.length))
     .replace(/`[^`\n]*`/g, (m) => ' '.repeat(m.length));
-  const seen = new Map();
-  const out = [];
-  const push = (url, linkText, index) => {
+  const seen = new Map<string, number>();
+  const out: RefCard[] = [];
+  const push = (url: string, linkText: string, index: number) => {
     const clean = url.replace(/[.,;:!?，。；：！？、）)\]]+$/, '');
     if (!HTTP_URL.test(clean) || seen.has(clean)) return;
     // 上下文：所在行去掉 markdown 噪音，截到 120 字——它是「这条来源支撑什么」的直接证据
@@ -102,7 +112,7 @@ export function parseInlineRefs(content) {
  * 单条助手消息 → 引用卡片列表。
  * annotations 在场时它是权威（位置化、模型原生）；不在场退到正文内联链接。
  */
-export function extractRefs(node) {
+export function extractRefs(node: any): RefCard[] {
   if (!node || node.role !== 'assistant') return [];
   const enrich = indexToolItems(node.tools);
   const anns = Array.isArray(node.annotations) ? node.annotations : null;
@@ -141,8 +151,8 @@ export function extractRefs(node) {
 }
 
 /** 整个会话的引用：按消息顺序分组,每组带消息定位信息（面板分节用） */
-export function extractSessionRefs(messages) {
-  const groups = [];
+export function extractSessionRefs(messages: any[] | null | undefined): { nodeId: string; refs: RefCard[] }[] {
+  const groups: { nodeId: string; refs: RefCard[] }[] = [];
   for (const node of messages || []) {
     const refs = extractRefs(node);
     if (refs.length) groups.push({ nodeId: node.id, refs });
@@ -151,6 +161,6 @@ export function extractSessionRefs(messages) {
 }
 
 /** 会话级总数（触发器/标签角标用） */
-export function countSessionRefs(messages) {
+export function countSessionRefs(messages: any[] | null | undefined): number {
   return extractSessionRefs(messages).reduce((n, g) => n + g.refs.length, 0);
 }

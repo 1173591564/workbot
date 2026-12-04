@@ -112,10 +112,10 @@ export function syncDeepUI() {
 
 /* 断连恢复: 轮询 deepRunning,跑完后重载会话拿到落库的完整结果。
    触发时机: ① 打开一个仍在执行的会话 ② 深度模式下手动停止(=停止观看而非停止任务) */
-export function trackDeepRun(sessionId) {
+export function trackDeepRun(sessionId: string) {
   untrackDeepRun();
   const t0 = Date.now();
-  state.deepPoll = setInterval(async () => {
+  state.deepPoll = window.setInterval(async () => {
     // 切走/删了会话就停止追踪
     if (state.sessionId !== sessionId) {
       untrackDeepRun();

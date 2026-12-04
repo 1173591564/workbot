@@ -11,13 +11,13 @@ const ATTRS = {
   details: 'open',
 };
 
-function safeMarkup(html) {
+function safeMarkup(html: string) {
   // Template contents are inert, including resource loads. Rebuild only HTML
   // elements and attributes that cannot execute code or make a request.
   const source = document.createElement('template');
   source.innerHTML = html;
   const output = document.createElement('div');
-  function copy(from, to) {
+  function copy(from: any, to: any) {
     for (const node of from.childNodes) {
       if (node.nodeType === Node.TEXT_NODE) {
         to.append(document.createTextNode(node.data));
@@ -37,7 +37,7 @@ function safeMarkup(html) {
         clean.type = type;
       }
       if (['input', 'textarea', 'select'].includes(tag) && !FIELD_NAME.test(node.getAttribute('name') || '')) continue;
-      for (const attr of (ATTRS[tag] || '').split(' ').filter(Boolean)) {
+      for (const attr of ((ATTRS as Record<string, string>)[tag] || '').split(' ').filter(Boolean)) {
         if (node.hasAttribute(attr)) clean.setAttribute(attr, node.getAttribute(attr));
       }
       if (tag === 'textarea' || (tag === 'input' && clean.type === 'text')) clean.maxLength = 2000;
@@ -51,13 +51,13 @@ function safeMarkup(html) {
 
 /* 注意：这个函数会被 toString() 塞进 iframe 里执行——不能引用外部变量，
    也不能出现反引号/模板字符串（外层是模板字符串拼 srcdoc）。 */
-function bridge(parentOrigin) {
+function bridge(parentOrigin: string) {
   const form = document.getElementById('artifact-fields');
-  const post = (type, data) => parent.postMessage(Object.assign({ type: type }, data), parentOrigin);
+  const post = (type: string, data?: Record<string, unknown>) => parent.postMessage(Object.assign({ type: type }, data), parentOrigin);
   const fields = () => form.querySelectorAll('input,textarea,select') as unknown as any[];
   // 表单填了什么 → 回传宿主，视图重建（重画/切分支/回前台）后再灌回来
   const collect = () => {
-    const out = {};
+    const out: Record<string, unknown> = {};
     for (const n of fields()) {
       if (!n.name) continue;
       if (n.type === 'checkbox') out[n.name] = n.checked ? (n.value || 'on') : '';
@@ -67,7 +67,7 @@ function bridge(parentOrigin) {
     }
     return out;
   };
-  const apply = (values) => {
+  const apply = (values: Record<string, unknown>) => {
     for (const n of fields()) {
       if (!n.name || !Object.prototype.hasOwnProperty.call(values, n.name)) continue;
       const v = values[n.name];
@@ -102,13 +102,13 @@ function bridge(parentOrigin) {
 const valueCache = new Map<string, Record<string, any>>();
 export const clearArtifactValues = (key?: string) => { if (key) valueCache.delete(key); };
 
-let activeFrame;
+let activeFrame: { frame: HTMLIFrameElement; onReview: (fields: [string, string][] | null) => void; key: string | null } | null = null;
 window.addEventListener('message', (event) => {
   const active = activeFrame;
   if (!active?.frame.isConnected || event.origin !== 'null' || event.source !== active.frame.contentWindow) return;
   const data = event.data;
   if (data?.type === 'artifact-height' && Number.isSafeInteger(data.height)) {
-    active.frame.height = Math.max(80, Math.min(640, data.height));
+    active.frame.height = String(Math.max(80, Math.min(640, data.height)));
   } else if (data?.type === 'artifact-review') {
     active.onReview(validArtifactFields(data.fields) ? data.fields : null);
   } else if (data?.type === 'artifact-values' && active.key && data.values && typeof data.values === 'object') {

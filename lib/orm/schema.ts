@@ -132,9 +132,9 @@ export function decodeCell(type, value) {
   return String(value);
 }
 
-export function encodeRow(table, row) {
+export function encodeRow(table: string, row: Record<string, unknown>): Record<string, unknown> {
   const cols = TABLES[table].columns;
-  const out = {};
+  const out: Record<string, unknown> = {};
   for (const [k, type] of Object.entries(cols)) {
     if (row[k] === undefined) out[k] = null;
     else out[k] = encodeCell(type, row[k]);
@@ -142,10 +142,10 @@ export function encodeRow(table, row) {
   return out;
 }
 
-export function decodeRow(table, row) {
+export function decodeRow(table: string, row: Record<string, unknown> | null | undefined): Record<string, unknown> | null {
   if (!row) return null;
   const cols = TABLES[table].columns;
-  const out = {};
+  const out: Record<string, unknown> = {};
   for (const [k, type] of Object.entries(cols)) {
     if (!(k in row)) continue;
     const v = decodeCell(type, row[k]);
