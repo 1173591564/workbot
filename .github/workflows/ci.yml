@@ -41,7 +41,12 @@ jobs:
       - run: npm ci
 
       - name: CSS 结构体检
-        run: npm run check
+        run: node scripts/check-css.mjs
+
+      # 路线图/文档里写错提交号或指向不存在的文件 → 红灯。
+      # 这类错读者发现不了，只会照着做错决定。
+      - name: 文档体检（提交号与文件引用）
+        run: node scripts/check-roadmap.mjs
 
       - name: 类型检查
         run: npm run typecheck

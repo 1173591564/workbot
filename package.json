@@ -7,7 +7,7 @@
     "build": "tsc",
     "dev": "tsc --watch --preserveWatchOutput",
     "typecheck": "tsc --noEmit",
-    "check": "node scripts/check-css.mjs",
+    "check": "node scripts/check-css.mjs && node scripts/check-roadmap.mjs",
     "gate": "npm run check && npm run typecheck && npm run build",
     "test": "node scripts/run-tests.mjs",
     "test:raw": "node --test tests/"
