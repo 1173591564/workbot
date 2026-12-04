@@ -379,6 +379,7 @@ export async function send(regenNodeId = null, artifactResponse = null) {
   let artifactHtml;
   let surfaceSnapshot = null;
 
+  let resStatus = 0;
   try {
     const res = await fetch('/api/chat', {
       method: 'POST',
@@ -400,6 +401,7 @@ export async function send(regenNodeId = null, artifactResponse = null) {
       }),
     });
 
+    resStatus = res.status;
     if (!res.ok) {
       const data = await res.json().catch(() => ({}));
       throw new Error(data.error || `HTTP ${res.status}`);
@@ -540,6 +542,19 @@ export async function send(regenNodeId = null, artifactResponse = null) {
       } else {
         handle.notice('已停止生成');
       }
+    } else if (resStatus === 409 && !localUser.id && !regenNodeId && !artifactResponse) {
+      // 会话被另一轮占着（另一台设备/另一个标签页正在提问）：
+      // 服务端一个字都没落库，就别留一条「刷新就消失」的幽灵提问——
+      // 把那句话原样还回输入框，用户等它答完按一下发送就接着说了。
+      if (!els.input.value.trim()) {
+        els.input.value = text;
+        autosize();
+        updateSendState();
+      }
+      state.messages = state.messages.filter((m) => m !== localUser);
+      try { userMsg?.remove(); } catch { /* 已经不在树上了 */ }
+      try { handle.node?.remove(); } catch { /* 同上 */ }
+      toast(err.message || '这条会话正在处理上一条消息，稍后再发', true);
     } else {
       // 深度任务服务端确认过后继续执行——连接断了≠任务死了：
       // 重试会在服务端制造重复任务，正确语义是转轮询追踪
@@ -580,6 +595,8 @@ export async function send(regenNodeId = null, artifactResponse = null) {
 
     // 只有「这条流已经不是当前流」时才丢弃（切了会话/开了新会话会 +1 token）
     const staleSession = ownerToken !== state.streamToken;
+    // 自己刚说完这一轮：以服务端当前状态为基线，别让它下一拍被报成「另一台设备更新了」
+    if (!staleSession) hooks.sessionBaseline();
 
     if (!staleSession && content.trim()) {
       const id = endAssistantId || null;

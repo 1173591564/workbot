@@ -1,4 +1,5 @@
 import { getConfig } from './config.js';
+import { acquireTurnLock } from './session-lock.js';
 import { deepestLeaf,
   getSession,
   createSession,
@@ -149,6 +150,16 @@ export async function handleChat(req, res, { pathname, method }) {
     if (typeof body.thinking === 'boolean') {
       cfg.thinking = body.thinking;
     }
+
+    /* 会话级互斥：同一个会话同时只允许一轮在跑。
+       没有它，两台设备（或两个标签页）同时按发送会各自按「当前 leafId」挂节点，
+       造出 user → user 链——siblingsOf 的角色检查认不出来，历史顺序就此坏掉。
+       释放挂在 res 的 close 上：正常结束、客户端断开、中途抛错都会触发。 */
+    const lock = acquireTurnLock(session.id, deep ? 'deep' : 'fast');
+    if (!lock.ok) {
+      throw new UserError('这条会话正在处理上一条消息，等它答完再发（也可能是另一台设备正在用）', 409);
+    }
+    res.once('close', lock.release);
 
     /* SSE 头：注意必须立刻 flush，且关闭代理缓冲 */
     res.writeHead(200, {
