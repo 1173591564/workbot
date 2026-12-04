@@ -46,10 +46,24 @@ export const hooks: {
 
 /** 纯 UI 瞬时状态（不进 localStorage） */
 export const ui = {
-  editSession: null,
-  streamAnchor: null,
+  editSession: null as null | { nodeId: string; parentId: string | null; files: Attachment[]; text: string; msgEl: HTMLElement },
+  streamAnchor: null as null | { top: number },
   autoRetryCount: 0,
 };
+
+/** 待发送/已发送的附件（已上传到官方 Files API）；image 表示走图片通道 */
+export interface Attachment {
+  name?: string;
+  fileId?: string;
+  /** 图片通道：布尔（已判定是图片）或图片的 data URL */
+  image?: string | boolean;
+  imageDropped?: boolean;
+  imageTooBig?: boolean;
+  uploading?: boolean;
+  error?: string;
+  size?: number;
+  purpose?: string;
+}
 
 export const state = {
   config: null,
@@ -63,9 +77,9 @@ export const state = {
   abortCtrl: null,
   useSearch: true,
   thinking: false,
-  branches: {},        // nodeId → { index, count, ids }
+  branches: {} as Record<string, { index: number; count: number; ids: string[] }>,   // nodeId → { index, count, ids }
   editing: null,       // { nodeId, parentId } 正在编辑的旧提问
-  attachments: [],     // 待发送的附件（已上传到官方 Files API）
+  attachments: [] as Attachment[],   // 待发送的附件（已上传到官方 Files API）
   deepMode: false,     // 下一条消息是否走深度（hermes agent 后端）
   scriptsMode: localStorage.getItem('ds.scripts') !== '0',  // 深度任务是否允许生成交互应用（脚本岛）
   deepLocked: false,   // 当前会话已绑定 hermes——永久线性深度,不可切回

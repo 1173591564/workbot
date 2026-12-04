@@ -5,7 +5,19 @@ import { openPanel, refreshPanel } from './panel.js';
 import { ARTIFACT_FENCE } from './artifact-contract.js';
 import { clearArtifactValues, createArtifactFrame } from './artifact-form.js';
 import { escapeHtml, renderMarkdown, sanitizeUrl } from './markdown.js';
-import { state, els, LS, $, el, fmtNum, hooks, ui } from './store.js';
+import { state, els, LS, $, el, fmtNum, hooks, ui, type Attachment } from './store.js';
+
+/** 一条工具调用记录（SSE 的 tool_start/tool_result 合起来看） */
+interface ToolCard { key?: string; tool?: string; label?: string; ok?: boolean; summary?: string; items?: { title?: string; url?: string }[] }
+/** 官方 annotations 里的 url_citation；位置化引用靠 start/end_index */
+interface UrlCitationLike {
+  url?: string;
+  title?: string;
+  start_index?: number | null;
+  end_index?: number | null;
+  /** 官方 SSE 的注解是套一层的：{ type: 'url_citation', url_citation: {...} } */
+  url_citation?: UrlCitationLike;
+}
 import { api, toast } from './http.js';
 import {
   surfaceFor,
@@ -59,7 +71,7 @@ export function bindSessionSearch() {
     els.sessionSearchClear.hidden = !q;
     if (!changed) return;
     window.clearTimeout(searchTimer);
-    searchTimer = window.setTimeout(() => void loadSessions(q), 250);
+    searchTimer = window.setTimeout((): void => void loadSessions(q), 250);
   };
   input.addEventListener('input', onInput);
   input.addEventListener('keydown', (e) => {
@@ -95,7 +107,7 @@ export function renderSessionList() {
         : '还没有对话记录\n点上面「开启新对话」开始'));
     return;
   }
-  const groups = { 今天: [], 更早: [] };
+  const groups: Record<string, typeof state.sessions> = { 今天: [], 更早: [] };
   const today = new Date().toDateString();
   for (const s of state.sessions) {
     (new Date(s.updatedAt).toDateString() === today ? groups['今天'] : groups['更早']).push(s);
@@ -151,7 +163,7 @@ export function renderSessionList() {
   }
 }
 
-export async function openSession(id) {
+export async function openSession(id: string) {
   clearStreamAnchor();
   if (state.streaming) hooks.stopStreaming();
   state.streamToken += 1;   // 让旧会话里在途的流作废
@@ -233,7 +245,7 @@ export function renderWelcome() {
   const box = wrap.querySelector('.suggests');
   for (const [icon, title, text, desc] of suggests) {
     const b = el('button', 'suggest');
-    b.innerHTML = `<span class="s-ico"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">${icons[icon]}</svg></span><span class="s-main"><b>${escapeHtml(title)}</b><span>${escapeHtml(desc)}</span></span><span class="s-go" aria-hidden="true">↗</span>`;
+    b.innerHTML = `<span class="s-ico"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">${icons[icon as keyof typeof icons]}</svg></span><span class="s-main"><b>${escapeHtml(title)}</b><span>${escapeHtml(desc)}</span></span><span class="s-go" aria-hidden="true">↗</span>`;
     b.addEventListener('click', () => {
       els.input.value = text;
       autosize();
@@ -281,7 +293,7 @@ export function renderMessages() {
   refreshPanel();
 }
 
-export function showArtifactForm(msg, assistantId, html) {
+export function showArtifactForm(msg: HTMLElement, assistantId: string, html: string) {
   const sessionId = state.sessionId;
   const owner = state.streamToken;
   const card = el('section', 'artifact-form');
@@ -332,7 +344,7 @@ export function showArtifactForm(msg, assistantId, html) {
   msg.querySelector('.prose').after(card);
 }
 
-export function showBrowserPreview(msg, image) {
+export function showBrowserPreview(msg: HTMLElement, image: string | null) {
   const card = el('figure', 'browser-preview');
   if (image) {
     const img = el('img');
@@ -347,7 +359,7 @@ export function showBrowserPreview(msg, image) {
 }
 
 
-export function cssEscape(v) {
+export function cssEscape(v: string) {
   return String(v).replace(/[^a-zA-Z0-9_-]/g, (c) => `\\${c}`);
 }
 
@@ -379,7 +391,7 @@ export function paintBranches() {
  * 同一个提问位置存了多个版本，左右翻页。
  * 只挪「当前看的分支末端」，不动消息内容本身，所以旧回答一直都在。
  */
-export async function switchBranch(nodeId, dir) {
+export async function switchBranch(nodeId: string, dir: 'prev' | 'next') {
   if (state.streaming) {
     toast('正在生成，先停止再切换版本');
     return;
@@ -396,7 +408,7 @@ export async function switchBranch(nodeId, dir) {
   }
 }
 
-export function addUserMessage(text, nodeId, files) {
+export function addUserMessage(text: string, nodeId: string | null, files: Attachment[] | null) {
   els.messages.querySelector('.welcome')?.remove();
   const msg = el('div', 'msg user');
   if (state.deepLocked) msg.classList.add('deep-linear');   // 线性线程: 隐藏编辑入口
@@ -472,7 +484,7 @@ export function addUserMessage(text, nodeId, files) {
     编辑态是纯 UI 状态（ui.editSession），只在点发送的那一瞬才把 editing 注入发送管道——
     管道（分支、锚定、落库）与正常发送完全同一条路径，且编辑期间输入框仍可发新消息。 */
 
-export function startEdit(nodeId) {
+export function startEdit(nodeId: string) {
   const m = state.messages.find((x) => x.id === nodeId);
   if (!m) return;
   // 深度会话是线性线程——编辑在服务端没有语义，入口层直接拦掉
@@ -485,7 +497,7 @@ export function startEdit(nodeId) {
   const bubble = msgEl?.querySelector('.bubble');
   if (!bubble) return;
 
-  ui.editSession = { nodeId, parentId: m.parentId || null, files: m.files || [], text: m.content, msgEl };
+  ui.editSession = { nodeId, parentId: m.parentId || null, files: (m.files || []) as Attachment[], text: m.content, msgEl: msgEl as HTMLElement };
   msgEl.classList.add('editing');
   for (let n = msgEl.nextElementSibling; n; n = n.nextElementSibling) n.classList.add('dim-edit');
 
@@ -524,7 +536,7 @@ export function cancelEdit() {
 
 export function confirmEdit() {
   if (!ui.editSession || state.streaming) return;
-  const ta = ui.editSession.msgEl.querySelector('.edit-input');
+  const ta = ui.editSession.msgEl.querySelector<HTMLTextAreaElement>('.edit-input');
   const text = (ta?.value || '').trim();
   if (!text) { toast('内容不能为空', true); return; }
   const { nodeId, parentId, files, text: orig } = ui.editSession;
@@ -541,7 +553,7 @@ export function confirmEdit() {
 /**
  * 创建助手消息容器，返回操作句柄
  */
-export function addAssistantMessage(text = '', reasoning = '', tools = [], model = '', nodeId = '', annotationList = null) {
+export function addAssistantMessage(text = '', reasoning = '', tools: ToolCard[] = [], model = '', nodeId = '', annotationList: UrlCitationLike[] | null = null) {
   els.messages.querySelector('.welcome')?.remove();
   const msg = el('div', 'msg assistant');
   if (state.deepLocked) msg.classList.add('deep-linear');   // 线性线程: 隐藏重生成入口
@@ -589,7 +601,7 @@ export function addAssistantMessage(text = '', reasoning = '', tools = [], model
     </div>`;
   els.messages.append(msg);
 
-  const prose = msg.querySelector('.prose');
+  const prose = msg.querySelector<HTMLElement>('.prose');
   const processBox = msg.querySelector<HTMLElement>('.process-box');
   const processHead = processBox.querySelector('.process-head');
   const processTitle = processBox.querySelector('.p-title');
@@ -605,8 +617,8 @@ export function addAssistantMessage(text = '', reasoning = '', tools = [], model
 
   let raw = text;
   let think = reasoning;
-  let anns = null;
-  let renderTimer = null;
+  let anns: UrlCitationLike[] | null = null;
+  let renderTimer: number | null = null;
   let dirty = false;
   let toolCount = 0;
 
@@ -621,17 +633,17 @@ export function addAssistantMessage(text = '', reasoning = '', tools = [], model
 
   const api = {
     node: msg,
-    setContent(t) {
+    setContent(t: string) {
       raw = t;
       schedule();
     },
-    setReasoning(t) {
+    setReasoning(t: string) {
       think = t;
       ensureReasoning();
       reasoningBody.textContent = think;
       reasoningBody.scrollTop = reasoningBody.scrollHeight;
     },
-    addTool(tool) {
+    addTool(tool: ToolCard) {
       toolCount += 1;
       processBox.hidden = false;
       updateProcessHeader(false);
@@ -642,7 +654,7 @@ export function addAssistantMessage(text = '', reasoning = '', tools = [], model
       prose.querySelector('.caret-blink')?.remove();
       finalizeProcess();
     },
-    fail(msg2) {
+    fail(msg2: string) {
       prose.querySelector('.caret-blink')?.remove();
       const box = el('div', 'err-box', msg2);
       // 手动重试：重新生成语义复用已有提问节点（幂等），普通发送则回填重发
@@ -656,14 +668,14 @@ export function addAssistantMessage(text = '', reasoning = '', tools = [], model
       msg.querySelector('.msg-body').insertBefore(box, actions);
     },
     /** 中止：保留已生成的内容，只在末尾标一句「已停止」 */
-    notice(text2) {
+    notice(text2: string) {
       prose.querySelector('.caret-blink')?.remove();
       if (!msg.querySelector('.stop-note')) {
         msg.querySelector('.msg-body').insertBefore(el('div', 'stop-note', text2), actions);
       }
     },
     getContent: () => raw,
-    setAnnotations(list) {
+    setAnnotations(list: UrlCitationLike[] | null) {
       anns = list;
       if (list && list.length) {
         dirty = true;
@@ -684,7 +696,7 @@ export function addAssistantMessage(text = '', reasoning = '', tools = [], model
     updateProcessHeader(false);
   }
 
-  function updateProcessHeader(finished) {
+  function updateProcessHeader(finished: boolean) {
     const hasThink = !!think;
     if (!finished) {
       if (toolCount > 0 && hasThink) processTitle.textContent = '正在思考与检索…';
@@ -722,7 +734,7 @@ export function addAssistantMessage(text = '', reasoning = '', tools = [], model
   function schedule() {
     dirty = true;
     if (renderTimer) return;
-    renderTimer = setTimeout(flush, 60);
+    renderTimer = window.setTimeout(flush, 60);
   }
 
   function flush() {
@@ -732,10 +744,10 @@ export function addAssistantMessage(text = '', reasoning = '', tools = [], model
     renderTimer = null;
     prose.innerHTML = renderMarkdown(raw) || '<p class="caret-blink"></p>';
     if (anns && anns.length) {
-      const sources = applyAnnotations(prose, anns, raw, (idx) => {
+      const sources = applyAnnotations(prose, anns, raw, (idx: number) => {
         openPanel('references', { nodeId: nodeId || null, num: idx });
       });
-      renderSourcesTrigger(sourcesSlot, sources, nodeId);
+      renderSourcesTrigger(sourcesSlot as HTMLElement, sources, nodeId || null);
     }
     if (!state.streaming) prose.querySelector('.caret-blink')?.remove();
   }
@@ -767,7 +779,7 @@ const TOOL_ICONS = {
  * 官方结构：{type:"url_citation", url_citation:{url,title,start_index,end_index}}
  * start_index / end_index 是「Unicode 码点」偏移。
  */
-export function normCite(a) {
+export function normCite(a: UrlCitationLike | null | undefined): { url: string; title: string; start_index: number | null; end_index: number | null } | null {
   if (!a) return null;
   const c = a.url_citation || a;
   if (!c || !c.url) return null;
@@ -780,8 +792,13 @@ export function normCite(a) {
 }
 
 /** @returns {Array<{url: string, title?: string}>} 正文里真正挂上角标的来源（顺序即角标编号） */
-export function applyAnnotations(container, anns, raw, onOpenSource) {
-  container.querySelectorAll('.cite, .cite-sources').forEach((n) => n.remove());
+export function applyAnnotations(
+  container: HTMLElement,
+  anns: UrlCitationLike[] | null | undefined,
+  raw: string,
+  onOpenSource: (num: number) => void,
+) {
+  container.querySelectorAll('.cite, .cite-sources').forEach((n: Element) => n.remove());
 
   const seen = new Map();
   const sources = [];
@@ -811,7 +828,7 @@ export function applyAnnotations(container, anns, raw, onOpenSource) {
     const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT, null);
     let n;
     while ((n = walker.nextNode())) {
-      if ((/** @type {Element} */ (n.parentNode)).closest?.('.code-head, button, .cite, .cite-sources, .caret-blink')) continue;
+      if ((n.parentNode as Element | null)?.closest?.('.code-head, button, .cite, .cite-sources, .caret-blink')) continue;
       const cps = Array.from(n.nodeValue);
       // 注意：offset 必须按「码点」记，取字符也要用同一个码点数组取，
       // 不能拿它当 UTF-16 下标——一个 emoji 占两个 UTF-16 单元，
@@ -853,7 +870,7 @@ export function applyAnnotations(container, anns, raw, onOpenSource) {
   if (canInline) {
     const valid = (anns || [])
       .map(normCite)
-      .filter((c) => c && c.url && c.start_index !== null && c.end_index !== null)
+      .filter((c) => !!c && !!c.url && c.start_index !== null && c.end_index !== null)
       // 从后往前插，避免前面的插入影响后面的 DOM 结构
       .sort((a, b) => b.end_index - a.end_index);
 
@@ -867,7 +884,7 @@ export function applyAnnotations(container, anns, raw, onOpenSource) {
       }
       if (di < 0) continue;
       const at = domChars[di];
-      if ((/** @type {Element} */ (at.node.parentNode)).closest?.('pre, code, sup')) continue;
+      if ((at.node.parentNode as Element | null)?.closest?.('pre, code, sup')) continue;
 
       const num = seen.get(c.url);
       const sup = el('sup', 'cite');
@@ -878,7 +895,7 @@ export function applyAnnotations(container, anns, raw, onOpenSource) {
       sup.tabIndex = 0;
       sup.setAttribute('role', 'button');
       sup.setAttribute('aria-label', `打开参考来源 ${num}`);
-      const openIt = (e) => {
+      const openIt = (e: Event) => {
         e.stopPropagation();
         if (onOpenSource) onOpenSource(num);
       };
@@ -902,7 +919,7 @@ export function applyAnnotations(container, anns, raw, onOpenSource) {
   return sources;
 }
 
-export function renderSourcesTrigger(slot, sources, nodeId = null) {
+export function renderSourcesTrigger(slot: HTMLElement, sources: { url: string; title?: string }[] | null | undefined, nodeId: string | null = null) {
   slot.innerHTML = '';
   if (!sources || !sources.length) return;
   const btn = el('button', 'sources-trigger');
@@ -917,7 +934,7 @@ export function addToolCard(stack: HTMLElement, tool: { tool?: string; label?: s
   const head = el('button', 'tool-head');
   head.type = 'button';
   head.innerHTML = `
-    <span class="tool-ico">${TOOL_ICONS[tool.tool] || ''}</span>
+    <span class="tool-ico">${TOOL_ICONS[tool.tool as keyof typeof TOOL_ICONS] || ''}</span>
     <span class="tool-label"></span>
     <span class="tool-meta"><span class="spinner"></span></span>`;
   const body = el('div', 'tool-body');
@@ -940,7 +957,7 @@ export function addToolCard(stack: HTMLElement, tool: { tool?: string; label?: s
   return handle;
 }
 
-export function fillToolResult(handle, evt) {
+export function fillToolResult(handle: { card: HTMLElement; head: HTMLElement; body: HTMLElement }, evt: { ok?: boolean; ms?: number; items?: { title?: string; url?: string; snippet?: string }[]; page?: { url?: string; title?: string; text?: string; chars?: number; truncated?: boolean }; error?: string }) {
   const { card, body, head } = handle;
   const meta = head.querySelector('.tool-meta');
   const spinner = meta.querySelector('.spinner');

@@ -12,20 +12,80 @@
 import { formatValue, getPath, isPathRef, scriptReadPaths, setPath, sliceData, validValue, LIMITS } from './surface-contract.js';
 import { hooks, state } from './store.js';
 
+/* 工作台文档是模型产出的动态 JSON：组件的字段随 type 变，这里只钉住渲染器真正读到的
+   那几个，其余留给索引签名。刻意不复用 lib/types 的 Surface——那是落库结构
+   （id 而非 surfaceId），硬套会把两套结构缠在一起。 */
+interface Component {
+  id: string;
+  type?: string;
+  bind?: string;
+  label?: string;
+  text?: unknown;
+  title?: string;
+  hint?: string;
+  placeholder?: string;
+  children?: string[];
+  options?: unknown;
+  columns?: { key: string; label: string }[];
+  reads?: string[];
+  edits?: string[];
+  action?: string;
+  script?: boolean;
+  payload?: unknown;
+  height?: number;
+  [k: string]: any;
+}
+type Data = Record<string, unknown>;
+/** 一个路径上的未提交草稿；conflict 是服务端改过且值不同的那一版 */
+interface Draft { value?: unknown; conflict?: { rev: number; value: unknown } | null }
+interface Snapshot {
+  surfaceId: string;
+  status: 'active' | 'archived';
+  revision: number;
+  title: string;
+  components: Component[];
+  data: Data;
+  fieldRev: Record<string, number>;
+  archivedReason?: string | null;
+  actions: { state: string; error?: string | null }[];
+}
+
+/** 组件渲染上下文，由 createSurfaceView 组装（见文件后半） */
+interface RenderCtx {
+  surfaceId: string;
+  getData: () => Data;
+  getDrafts: () => Record<string, Draft>;
+  getSnapshot: () => Snapshot;
+  onDraft: (path: string, value: unknown) => void;
+  onResolve: (path: string, choice: 'server' | 'mine') => void;
+  onAction: (button: Component) => void;
+  isBusy: () => boolean;
+  requestScriptAction: (req: { componentId: string; action: string; label?: string; payload?: unknown }) => void;
+  registerIsland: (h: (e: MessageEvent) => void) => void;
+  unregisterIsland: (h: (e: MessageEvent) => void) => void;
+}
+
 const el = <K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: string): HTMLElementTagNameMap[K] => {
   const n = document.createElement(tag);
   if (cls) n.className = cls;
   if (text !== undefined) n.textContent = text;
   return n;
 };
-const clip = (s, max) => (s.length > max ? `${s.slice(0, max)}…` : s);
-const textOf = (spec, data) => (typeof spec === 'string' ? spec : formatValue(getPath(data, spec.path)));
+const clip = (s: string, max: number) => (s.length > max ? `${s.slice(0, max)}…` : s);
+const textOf = (spec: string | { path?: string } | null | undefined, data: Data) =>
+  (typeof spec === 'string' ? spec : formatValue(getPath(data, String(spec?.path ?? ''))));
 
 let controlSeq = 0;
-const nextControlId = (surfaceId) => `sf-${surfaceId.slice(3)}-${++controlSeq}`;
+const nextControlId = (surfaceId: string) => `sf-${surfaceId.slice(3)}-${++controlSeq}`;
 
-const optionValue = (o) => (typeof o === 'string' ? o : String(o?.value ?? ''));
-const optionLabel = (o) => (typeof o === 'string' ? o : String(o?.label ?? o?.value ?? ''));
+/* 选项既可以是 "值" 字符串，也可以是 { value, label }；工具函数的入参用 unknown，
+   免得每个调用点都为「这到底是哪一种」写一次断言 */
+const optionValue = (o: unknown) => (typeof o === 'string' ? o : String((o as { value?: unknown })?.value ?? ''));
+const optionLabel = (o: unknown) => {
+  if (typeof o === 'string') return o;
+  const item = o as { label?: unknown; value?: unknown } | null | undefined;
+  return String(item?.label ?? item?.value ?? '');
+};
 
 /* 图标是常量 SVG（不含任何模型内容），所以可以用 innerHTML；模型给的字符串一律走 textContent */
 const ICONS = {
@@ -39,7 +99,7 @@ const ICONS = {
   expand: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M9 4H4v5M15 4h5v5M9 20H4v-5M15 20h5v-5"/></svg>',
   collapse: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9h16M4 15h16"/></svg>',
 };
-const icon = (name, cls = '') => {
+const icon = (name: keyof typeof ICONS, cls = '') => {
   const node = el('span', `s-ico${cls ? ` ${cls}` : ''}`);
   node.innerHTML = ICONS[name] || '';
   node.setAttribute('aria-hidden', 'true');
@@ -50,7 +110,7 @@ const icon = (name, cls = '') => {
 /* 输入组件                                                             */
 /* ------------------------------------------------------------------ */
 
-function createInput(c, ctx) {
+function createInput(c: Component, ctx: RenderCtx) {
   // 容器只拿 s-kind-* ：控件自己用 s-select / s-textarea 这类类名，重名会让容器也套上控件的样式
   const wrap = el('div', `s-field s-kind-${c.type.toLowerCase()}`);
   const flag = el('span', 's-draft-flag', '未提交');
@@ -68,16 +128,17 @@ function createInput(c, ctx) {
   conflictActions.append(useServer, keepMine);
   conflict.append(icon('conflict'), conflictText, conflictActions);
 
-  let control;
-  let read;
-  let write;
-  let focused;
+  // 控件类型在四个分支里各不相同，统一成 HTMLElement；每个分支自己用带类型的别名操作
+  let control: HTMLElement;
+  let read: () => unknown = () => null;
+  let write: (v: unknown) => void = () => {};
+  let focused: () => boolean = () => false;
   let disable: (v: boolean) => void = () => {};
-  let renderOptions: (data: object) => void = () => {};
-  let paintChoice = () => {};
+  let renderOptions: (data: Data) => void = () => {};
+  let paintChoice: () => void = () => {};
 
   // 输入框里的文字和「服务端值的文本形式」一样时不算改动（服务端可能是数字/布尔）
-  const emitText = (raw) => {
+  const emitText = (raw: string) => {
     const server = getPath(ctx.getSnapshot().data, c.bind);
     const same = typeof server === 'string' ? raw === server
       : (server === null || server === undefined ? raw === '' : formatValue(server) === raw);
@@ -86,17 +147,18 @@ function createInput(c, ctx) {
 
   if (c.type === 'Checkbox') {
     const label = el('label', 's-check');
-    control = el('input', 's-checkbox');
-    control.type = 'checkbox';
-    control.id = nextControlId(ctx.surfaceId);
+    const box = el('input', 's-checkbox');
+    control = box;
+    box.type = 'checkbox';
+    box.id = nextControlId(ctx.surfaceId);
     const text = el('span', 's-check-text', c.label);
-    label.append(control, text, flag);
+    label.append(box, text, flag);
     wrap.append(label);
-    read = () => control.checked;
-    write = (v) => { control.checked = v === true; };
-    focused = () => document.activeElement === control;
-    disable = (v) => { control.disabled = v; };
-    control.addEventListener('change', () => ctx.onDraft(c.bind, control.checked));
+    read = () => box.checked;
+    write = (v) => { box.checked = v === true; };
+    focused = () => document.activeElement === box;
+    disable = (v) => { box.disabled = v; };
+    box.addEventListener('change', () => ctx.onDraft(c.bind, box.checked));
   } else {
     const head = el('div', 's-label-row');
     const label = el('label', 's-label', c.label);
@@ -108,10 +170,10 @@ function createInput(c, ctx) {
       group.setAttribute('role', 'radiogroup');
       group.setAttribute('aria-label', c.label);
       const name = nextControlId(ctx.surfaceId);
-      let radios = [];
-      let optionSig = null;
+      let radios: HTMLInputElement[] = [];
+      let optionSig: string | null = null;
       // 选中态画在 label 上（.is-on），不依赖 :has()——旧版安卓 WebView 不认
-      paintChoice = () => { for (const r of radios) r.parentElement.classList.toggle('is-on', r.checked); };
+      paintChoice = () => { for (const r of radios) r.parentElement?.classList.toggle('is-on', r.checked); };
       renderOptions = (data) => {
         const source = isPathRef(c.options) ? getPath(data, c.options.path) : c.options;
         const list = Array.isArray(source) ? source.slice(0, 50) : [];
@@ -149,21 +211,20 @@ function createInput(c, ctx) {
       focused = () => group.contains(document.activeElement);
       wrap.append(group);
     } else {
-      if (c.type === 'TextArea') {
-        control = el('textarea', 's-textarea');
-        control.rows = 3;
-      } else if (c.type === 'Select') {
-        control = el('select', 's-select');
-      } else {
-        control = el('input', 's-input');
-        control.type = 'text';
-      }
-      control.id = nextControlId(ctx.surfaceId);
-      label.htmlFor = control.id;
-      if (c.placeholder) control.placeholder = c.placeholder;
-      if (c.type !== 'Select') control.maxLength = 20000;
-      if (c.type === 'Select') {
-        let optionSig = null;
+      const fieldEl: HTMLTextAreaElement | HTMLInputElement | HTMLSelectElement = c.type === 'TextArea'
+        ? el('textarea', 's-textarea')
+        : c.type === 'Select' ? el('select', 's-select') : el('input', 's-input');
+      if (fieldEl instanceof HTMLTextAreaElement) fieldEl.rows = 3;
+      else if (fieldEl instanceof HTMLInputElement) fieldEl.type = 'text';
+      fieldEl.id = nextControlId(ctx.surfaceId);
+      label.htmlFor = fieldEl.id;
+      if (c.placeholder && 'placeholder' in fieldEl) fieldEl.placeholder = c.placeholder;
+      if (!(fieldEl instanceof HTMLSelectElement)) fieldEl.maxLength = 20000;
+      control = fieldEl;
+      if (fieldEl instanceof HTMLSelectElement) {
+        // 闭包里不靠窄化：给个类型明确的别名，TS 的窄化进不了回调
+        const sel = fieldEl;
+        let optionSig: string | null = null;
         renderOptions = (data) => {
           const source = isPathRef(c.options) ? getPath(data, c.options.path) : c.options;
           const list = Array.isArray(source) ? source.slice(0, 50) : [];
@@ -172,36 +233,37 @@ function createInput(c, ctx) {
           optionSig = sig;
           const blank = el('option', '', '（请选择）');
           blank.value = '';
-          const keep = control.value;   // 重建 option 会把选中态打回第一项
-          control.replaceChildren(blank, ...list.map((o) => {
+          const keep = sel.value;   // 重建 option 会把选中态打回第一项
+          sel.replaceChildren(blank, ...list.map((o) => {
             const opt = el('option', '', optionLabel(o));
             opt.value = optionValue(o);
             return opt;
           }));
-          if (keep && [...control.options].some((o) => o.value === keep)) control.value = keep;
+          if (keep && [...sel.options].some((o) => o.value === keep)) sel.value = keep;
         };
-        read = () => control.value;
-        write = (v) => { control.value = v === null || v === undefined ? '' : String(v); };
-        control.addEventListener('change', () => emitText(control.value));
+        read = () => sel.value;
+        write = (v) => { sel.value = v === null || v === undefined ? '' : String(v); };
+        sel.addEventListener('change', () => emitText(sel.value));
       } else {
+        const box = fieldEl;   // TextArea 或单行 Input：两者的 value/disabled 同形
         const autosize = () => {
-          if (c.type !== 'TextArea') return;
-          control.style.height = 'auto';
-          control.style.height = `${Math.min(control.scrollHeight, 420)}px`;
+          if (!(box instanceof HTMLTextAreaElement)) return;
+          box.style.height = 'auto';
+          box.style.height = `${Math.min(box.scrollHeight, 420)}px`;
         };
-        read = () => control.value;
+        read = () => box.value;
         write = (v) => {
-          control.value = typeof v === 'string' ? v : formatValue(v);
+          box.value = typeof v === 'string' ? v : formatValue(v);
           autosize();
         };
-        control.addEventListener('input', () => {
+        box.addEventListener('input', () => {
           autosize();
-          emitText(control.value);
+          emitText(box.value);
         });
       }
-      focused = () => document.activeElement === control;
-      disable = (v) => { control.disabled = v; };
-      wrap.append(control);
+      focused = () => document.activeElement === fieldEl;
+      disable = (v) => { fieldEl.disabled = v; };
+      wrap.append(fieldEl);
     }
   }
 
@@ -398,7 +460,7 @@ th{color:var(--text-dim);font-weight:500;font-size:12.5px}
 
 /* 主题切换时给所有活着的岛重推一次状态——壳在派发前会把 data-theme 应用到文档根，
    岛上的令牌变量随之换色。岛断开连接后自行从登记表里移除（见 sendState）。 */
-let expandedSurfaceId = null;
+let expandedSurfaceId: string | null = null;
 /* 动作跑完要还给用户的焦点。动作轮的收尾会拉一次会话，工作台整个重新挂载
    （新节点、新视图），所以这条必须存在模块级、按 surfaceId 记账，
    跟 expandedSurfaceId 一个路子——挂在视图里的话重挂一次就没了。 */
@@ -415,7 +477,7 @@ new MutationObserver(() => {
  *   - iframe 一旦发生第二次 load（JS 自导航——沙箱挡不住 iframe 导航自己），
  *     说明内容已不可信：立刻处死换成错误提示，不再转发任何状态
  */
-function createScriptIsland(c, ctx) {
+function createScriptIsland(c: Component, ctx: RenderCtx) {
   const wrap = el('div', 's-script');
   const head = el('div', 's-script-head');
   if (c.title) head.append(el('span', 's-script-title', c.title));
@@ -433,7 +495,7 @@ function createScriptIsland(c, ctx) {
 
   let dead = false;
   let execSent = false;
-  const fail = (text) => {
+  const fail = (text: string) => {
     dead = true;
     head.hidden = false;
     errLine.hidden = false;
@@ -441,7 +503,7 @@ function createScriptIsland(c, ctx) {
     frame.style.opacity = '0.45';
     frame.style.pointerEvents = 'none';
   };
-  const post = (msg) => {
+  const post = (msg: Record<string, unknown>) => {
     if (dead || !frame.contentWindow) return;
     frame.contentWindow.postMessage({ source: 'wb-host', ...msg }, '*');
   };
@@ -449,7 +511,7 @@ function createScriptIsland(c, ctx) {
      整份 data 发给一只只会画滑块的脚本，等于把用户简历、别的岛的输入一起交出去——
      最小权限在这里不是洁癖，是「模型写的代码」这四个字本身决定的。 */
   const readsMode = () => (state.config?.scriptReads === 'legacy' ? 'legacy' : 'strict');
-  const islandPaths = () => scriptReadPaths(c as { reads?: string[]; edits: string[] });
+  const islandPaths = () => scriptReadPaths({ reads: c.reads, edits: c.edits || [] });
   const islandData = () => {
     if (readsMode() === 'legacy') return ctx.getData();
     // 兼容窗口：归档/冻结的老工作台照旧给全量（它们的 reads 是历史遗留的空），
@@ -491,7 +553,7 @@ function createScriptIsland(c, ctx) {
     return true;
   };
 
-  const handler = (e) => {
+  const handler = (e: MessageEvent) => {
     if (!frame.isConnected) { ctx.unregisterIsland(handler); return; }
     if (dead || e.source !== frame.contentWindow) return;
     const d = e.data;
@@ -586,7 +648,7 @@ function createScriptIsland(c, ctx) {
 /* 其余组件                                                             */
 /* ------------------------------------------------------------------ */
 
-function createComponent(c, ctx) {
+function createComponent(c: Component, ctx: RenderCtx) {
   switch (c.type) {
     case 'Column':
       return { node: el('div', 's-col') };
@@ -627,7 +689,7 @@ function createComponent(c, ctx) {
         sync: () => {
           const rows = getPath(ctx.getData(), c.rows.path);
           const list = Array.isArray(rows) ? rows.slice(0, 200) : [];
-          const cellOf = (row, col) => (row && typeof row === 'object' ? row[col.key] : undefined);
+          const cellOf = (row: unknown, col: { key: string }) => (row && typeof row === 'object' ? (row as Record<string, unknown>)[col.key] : undefined);
           // 整列都是数字就右对齐（金额、数量这类一眼能比大小）
           const numeric = c.columns.map((col) => list.length > 0 && list.every((row) => typeof cellOf(row, col) === 'number'));
           head.replaceChildren(...c.columns.map((col, i) => el('th', numeric[i] ? 'is-num' : '', col.label)));
@@ -671,13 +733,13 @@ function createComponent(c, ctx) {
 /* 视图                                                                 */
 /* ------------------------------------------------------------------ */
 
-const withDrafts = (snapshot, drafts) => {
+const withDrafts = (snapshot: Snapshot, drafts: Record<string, Draft>) => {
   const data = JSON.parse(JSON.stringify(snapshot.data));
   for (const [path, draft] of Object.entries(drafts) as [string, { value: any }][]) setPath(data, path, draft.value);
   return data;
 };
 
-const busyIn = (snapshot) => snapshot.actions.some((a) => a.state === 'queued' || a.state === 'running');
+const busyIn = (snapshot: Snapshot) => snapshot.actions.some((a: { state: string }) => a.state === 'queued' || a.state === 'running');
 
 /**
  * @param {object} o
@@ -689,7 +751,16 @@ const busyIn = (snapshot) => snapshot.actions.some((a) => a.state === 'queued' |
  * @param {() => boolean} [o.isBusy]  动作是否正在流式执行（快照之外的状态）
  * @returns {{ node, update, setDrafts, setExpanded, isExpanded, setProgress, setFlash, destroy }}
  */
-export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onAction, isBusy }) {
+interface ViewOptions {
+  snapshot: Snapshot;
+  drafts: Record<string, Draft>;
+  onDraft: (path: string, value: unknown) => void;
+  onResolve: (path: string, choice: 'server' | 'mine') => void;
+  onAction: (button: Component) => void;
+  isBusy?: () => boolean;
+}
+
+export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onAction, isBusy }: ViewOptions) {
   const surfaceId = snapshot.surfaceId;
   const root = el('section', 'surface');
   root.dataset.surfaceId = surfaceId;
@@ -742,22 +813,22 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
   let current = snapshot;
   let currentDrafts = drafts;
   let data = withDrafts(snapshot, drafts);
-  let signature = null;
-  let syncers = [];
-  let disposers = [];   // 脚本岛的卸载钩子（重建/销毁时必须调）
+  let signature: string | null = null;
+  let syncers: (() => void)[] = [];
+  let disposers: (() => void)[] = [];   // 脚本岛的卸载钩子（重建/销毁时必须调）
   let running = false;  // 动作是否正在执行（本视图的即时状态，不等快照回填）
   /* 脚本动作的待确认队列与黑名单（都是本视图内的 UI 状态，不进快照） */
-  const pendingScriptActions: { componentId: string; action: string; label: string; payload: any; at: number }[] = [];
+  const pendingScriptActions: { componentId: string; action: string; label?: string; payload?: unknown; at: number }[] = [];
   const blockedScriptActions = new Set<string>();   // `${componentId}:${action}`，用户点过「忽略」的
   let consentNote = '';                             // 队列溢出等提示
-  let progress = null;
-  let flash = null;
+  let progress: string | null = null;
+  let flash: { text: string; err: boolean } | null = null;
   let countsSummary = '';
 
   // 脚本岛的消息都进 window：每个视图只挂一个共享监听器，按 iframe 分发给各岛。
   // 岛handler自己校验 e.source；frame 不连了自我注销（见 createScriptIsland）
   const islands = new Set<(e: MessageEvent) => void>();
-  const onMessage = (e) => {
+  const onMessage = (e: MessageEvent) => {
     for (const h of [...islands]) h(e);
   };
   window.addEventListener('message', onMessage);
@@ -772,9 +843,9 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
     onAction,
     isBusy: () => running || busyIn(current) || !!isBusy?.(),
     /* 脚本想执行动作：默认排队等用户确认；WORKBENCH_SCRIPT_ACTIONS=auto 时退回旧行为 */
-    requestScriptAction: (req) => queueScriptAction(req),
-    registerIsland: (h) => islands.add(h),
-    unregisterIsland: (h) => islands.delete(h),
+    requestScriptAction: (req: { componentId: string; action: string; label?: string; payload?: unknown }) => queueScriptAction(req),
+    registerIsland: (h: (e: MessageEvent) => void) => islands.add(h),
+    unregisterIsland: (h: (e: MessageEvent) => void) => islands.delete(h),
   };
 
   function rebuild() {
@@ -782,7 +853,7 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
     for (const dispose of disposers) { try { dispose(); } catch { /* ignore */ } }
     disposers = [];
     syncers = [];
-    const build = (c) => {
+    const build = (c: Component) => {
       const part = createComponent(c, ctx) as { node: HTMLElement; container?: HTMLElement; sync?: () => void; dispose?: () => void };
       if (part.sync) syncers.push(part.sync);
       if (part.dispose) disposers.push(part.dispose);
@@ -813,7 +884,7 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
   /* ---------- 脚本动作的确认条 ---------- */
 
   /** 脚本请求执行动作：默认排队等用户点「允许执行」；auto 模式（开关）退回旧行为 */
-  function queueScriptAction(req) {
+  function queueScriptAction(req: { componentId: string; action: string; label?: string; payload?: unknown }) {
     const key = `${req.componentId}:${req.action}`;
     if (blockedScriptActions.has(key)) return;                 // 用户已经对这条说过「忽略」
     if (current.status !== 'active') return;                   // 归档态一律不执行
@@ -964,7 +1035,7 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
   };
 
   /** 新快照（动作结果、轮询对账、刷新） */
-  function update(next, nextDrafts) {
+  function update(next: Snapshot, nextDrafts: Record<string, Draft>) {
     current = next;
     currentDrafts = nextDrafts;
     data = withDrafts(next, nextDrafts);
@@ -973,7 +1044,7 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
   }
 
   /** 只有草稿变了（用户打字）：只动这一个路径，不重算整份数据 */
-  function setDrafts(nextDrafts, path?) {
+  function setDrafts(nextDrafts: Record<string, Draft>, path?: string) {
     currentDrafts = nextDrafts;
     if (path) {
       const value = nextDrafts[path] ? nextDrafts[path].value : getPath(current.data, path);
@@ -996,9 +1067,9 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
        - 展开状态记在模块级：轮询对账/补丁落地会重建视图，重建后自动恢复展开，
          否则用户拖滑块拖到一半动作回来面板塌了。 */
   let expanded = false;
-  let backdrop = null;
-  let cvVictim = null;
-  const setExpanded = (on, teardown = false) => {
+  let backdrop: HTMLElement | null = null;
+  let cvVictim: HTMLElement | null = null;
+  const setExpanded = (on: boolean, teardown = false) => {
     if (expanded === on) return;
     // restore 判定要抢在赋值前：重画恢复时模块级 id 已是这个工作台；
     // 用户点入口卡时它要么为空要么是别的工作台——面板据此决定抢不抢标签
@@ -1119,7 +1190,7 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
   };
   window.addEventListener('safearea', onSafeArea);
 
-  const onKey = (e) => { if (e.key === 'Escape' && expanded) setExpanded(false); };
+  const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape' && expanded) setExpanded(false); };
   document.addEventListener('keydown', onKey);
   // 视图重建后恢复展开（在同一个 microtask 之后，等节点先挂进文档）
   if (expandedSurfaceId === surfaceId) queueMicrotask(() => { if (root.isConnected) setExpanded(true); });
@@ -1132,13 +1203,13 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
     setDrafts,
     setExpanded,
     isExpanded: () => expanded,
-    setProgress(text) {
+    setProgress(text: string | null) {
       progress = text || null;
       if (progress) flash = null;
       renderChrome();
     },
     /** 动作开始/结束：立刻把 busy 推到岛和输入组件，不等服务端快照回填 */
-    setBusy(on) {
+    setBusy(on: boolean) {
       const next = !!on;
       if (running === next) return;
       running = next;
@@ -1146,7 +1217,7 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
       if (!next) restoreFocusAfterRun();
     },
     isBusy: () => running || busyIn(current) || !!isBusy?.(),
-    setFlash(text, err = false) {
+    setFlash(text: string | null, err = false) {
       flash = text ? { text, err } : null;
       renderChrome();
     },

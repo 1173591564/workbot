@@ -116,7 +116,7 @@ window.addEventListener('message', (event) => {
   }
 });
 
-export function createArtifactFrame(html, onReview, opts: { key?: string } = {}) {
+export function createArtifactFrame(html: string, onReview: (fields: [string, string][] | null) => void, opts: { key?: string } = {}) {
   const markup = safeMarkup(html);
   if (!markup.querySelector('input,textarea,select')) return null;
   const nonce = Array.from(crypto.getRandomValues(new Uint8Array(16)), (n) => n.toString(16).padStart(2, '0')).join('');
