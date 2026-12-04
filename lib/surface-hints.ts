@@ -11,6 +11,11 @@ export const ARTIFACT_HINT = '\n\n[聊天界面能力] 需要用户审阅或补�
    WORKBENCH=0 可整体关掉工作台能力，退回一次性 html-form。 */
 export const WORKBENCH_ENABLED = process.env.WORKBENCH !== '0';
 
+/* 脚本岛发起的动作（wb.fireAction）默认要用户在确认条上按一下才执行。
+   岛是模型写的代码，它在 onState 里就能自己触发——原样转发等于「用户只是打开工作台
+   就授权了 agent 跑一轮真实动作」。WORKBENCH_SCRIPT_ACTIONS=auto 可退回旧行为（应急开关）。 */
+export const SCRIPT_ACTIONS_MODE = process.env.WORKBENCH_SCRIPT_ACTIONS === 'auto' ? 'auto' : 'confirm';
+
 /* 聊天轮：会话里已经有活跃工作台时，先说「别重画、别打补丁」，再附上开新工作台的协议。
    补丁规则只在动作轮给——聊天轮里模型看不到工作台当前状态，补丁也无从谈起；
    而且工作台只能被动作轮更新，否则会绕过版本与冲突规则。 */
@@ -70,6 +75,9 @@ export const SURFACE_HINT_OPEN_SCRIPTS = `
   wb.onState(fn) —— 每次状态变化调用 fn({data, draftPaths, revision, readonly})；data 是「服务端+用户草稿」合并后的完整数据。注册时如果已有状态会立刻调用一次。
   wb.setDraft(path, value) —— 写本地草稿（等价于用户在输入框打字，不出设备）。path 必须在 edits 里声明过，否则被丢弃。用户在你的界面里做的每个有意义的选择都要写成草稿，否则刷新、动作执行后状态会丢。
   wb.fireAction(name, payload?) —— 请求 Hermes 执行动作。name 必须在 actions 里声明。payload 是自由 JSON（≤4KB），原样转述给 Hermes。
+    · 注意：脚本发起的动作**不会立刻执行**，宿主会弹一条确认条，用户按「允许执行」才真正交给 Hermes。
+      所以不要写「打开就自动 fireAction」的界面——那种设计只会让用户看到一个又一个确认框；
+      把动作绑在用户看得懂的控件上（按钮、选择、滑块松手），并在界面上说明这一步会发生什么。
   wb.resize(height) —— 调整岛的高度（120-900）。
 - 界面自己建在 document.body 里。第一帧先画出骨架，再等 wb.onState。
 - readonly 为 true 时（动作执行中或已归档）把交互控件禁用。

@@ -1,6 +1,6 @@
 # 工作台脚本岛：安全边界设计与收口方案
 
-状态：**设计草案（未落地）** · 适用代码：`public/surface-renderer.ts`（`createScriptIsland` / `SCRIPT_SHELL`）、
+状态：**A 已落地（2026-12），B 待做** · 适用代码：`public/surface-renderer.ts`（`createScriptIsland` / `SCRIPT_SHELL`）、
 `public/surfaces-client.ts`、`lib/http-surfaces.ts`、`public/surface-contract.ts`
 相关测试：`tests/surface-script.test.mjs`（已有）、`tests/island-sandbox.test.mjs`（本次新增，特征测试）
 
@@ -18,8 +18,8 @@
 | CSP `connect-src/form-action/img-src/default-src 'none'` | ✅ 真的在挡（fetch / XHR / 图片信标 / 表单 / WebSocket / `window.open` 全部 0 请求落地） | 同上 |
 | CSP `navigate-to 'none'` | ⚠️ **无任何浏览器实现**（规范已废弃），只是写在头里当注释 | Chromium 实测：不影响结果 |
 | `new Function` 参数影子列表（把 parent/top/open/fetch 换成假货） | ❌ **可被绕过**：`[].constructor.constructor('return this')()` 直接拿到真实全局 | 同上（`realGlobal === true`） |
-| 动作必须是用户按的 | ❌ **不存在**：`wb.fireAction()` 无需手势，宿主直接转发 | §3-G1 |
-| 岛只拿自己该看的数据 | ❌ **不存在**：`sendState` 发的是整份 `data` + 全量 draftPaths | §3-G2 |
+| 动作必须是用户按的 | ✅ **已补**（方案 A）：脚本发起的动作降级为确认条，用户按「允许执行」才转发 | §4-A（已落地） |
+| 岛只拿自己该看的数据 | ❌ 仍不存在：`sendState` 发的是整份 `data` + 全量 draftPaths | §3-G2 / §4-B（待做） |
 
 结论：把「影子列表」当防线是误解——它只是抬高门槛。真正在保护用户的是 sandbox 与 CSP，
 所以**任何对未来 flags/CSP 的放宽都等于直接拆防线**，必须用测试钉住（已加 `tests/island-sandbox.test.mjs`）。
@@ -134,7 +134,7 @@ CSP `navigate-to` 从来没有浏览器实现（规范已移除）。现在导�
   `top.location` 被浏览器拒绝；并把「影子参数可绕过」也断言成已知事实（谁改了这里会立刻被提醒）。
 - `SCRIPT_SHELL` 里给 flags 与 CSP 加一段**不可从简**的注释：列出每条 flag 挡的是什么。
 
-### A（推荐先落地，1–1.5 天）脚本发起的动作一律「待确认」
+### A（**已落地**，2026-12）脚本发起的动作一律「待确认」
 
 不改线上协议、不动服务端状态机，把混淆代理人从根上掐掉：
 
@@ -160,8 +160,29 @@ CSP `navigate-to` 从来没有浏览器实现（规范已移除）。现在导�
 服务端再加票据的边际收益很小（只对「页面本身被 XSS 控制」有用，那是 C 类攻击者）。
 需要时再叠加。
 
-**兼容性**：这是可见的行为变化（以前脚本点了就跑）。加开关
-`WORKBENCH_SCRIPT_ACTIONS=auto|confirm`（默认 `confirm`），老会话里的岛在 `auto` 下恢复旧行为。
+**兼容性**：这是可见的行为变化（以前脚本点了就跑）。开关
+`WORKBENCH_SCRIPT_ACTIONS=auto`（默认 `confirm`）恢复旧行为，经 `/api/config` 下发给前端。
+
+**落地记录**（`public/surface-renderer.ts` / `lib/surface-hints.ts` / `lib/config.ts`）：
+
+- `createScriptIsland` 的 `action` 分支不再直接 `ctx.onAction`，改为 `ctx.requestScriptAction`；
+  视图侧 `queueScriptAction()` 决定排队还是直发（`scriptActionsMode()` 读 `state.config.scriptActions`）。
+- 确认条 `.s-consent-bar`（与冲突兜底条同区域）：标题「脚本想执行「label」」+ payload 原文（截断 200 字，
+  `white-space: pre-wrap` 便于看 JSON）+ 说明「脚本自己发起的动作不会直接执行」+「允许执行 / 忽略」。
+  归档态按钮禁用。
+- 队列上限 3（超出提示「脚本请求的动作太多」）；同一 `componentId:action` 在队列里只保留最新一条；
+  点「忽略」的那个 `componentId:action` 进黑名单，本视图内不再弹。
+- 顺带做了 §3-G6 的一半：`setDraft` 200ms 内超过 20 次即丢弃并提示「脚本写入过于频繁」。
+- 提示词（`SURFACE_HINT_OPEN_SCRIPTS`）已同步：明确告诉模型脚本动作要用户确认，
+  别写「打开就自动 fireAction」的界面，把动作绑在用户看得懂的控件上。
+
+**测试**（`tests/surface-script.test.mjs`，4 条新增 + 2 条既有用例改造）：
+自带触发不落地 / 确认条内容如实 / 允许后才到 Hermes / 忽略后不再弹 / `auto` 开关退回旧行为 /
+刷草稿被限流；既有「动作往返」与「冲突死锁」两条用例改成先过确认条。
+
+**顺带发现的第二件事**：`auto` 模式下「岛自触发动作 → 动作轮产出新快照 → 视图重建岛 → 岛再次自触发」
+是一个**自激循环**（实测会把 Hermes 一路打下去、界面持续重排）。确认条恰好把它掐掉了；
+这也是默认值不该是 `auto` 的理由。
 
 ### B（推荐 A 之后做，1 天）按声明最小下发
 
@@ -191,8 +212,9 @@ CSP `navigate-to` 从来没有浏览器实现（规范已移除）。现在导�
 
 | 编号 | 验收 | 怎么测 |
 | --- | --- | --- |
-| G1 | 岛在 `onState` 里 `fireAction` → 宿主**不**发请求，而是出现确认条 | 浏览器测试：断言 `.s-script-consent` 出现、`hermes.requests.length` 不变；点「允许」后才 +1 |
-| G1 | 「忽略」后同一岛不再弹 | 浏览器测试：连点忽略，确认条不再出现 |
+| G1 ✅ | 岛在 `onState` 里 `fireAction` → 宿主**不**发请求，而是出现确认条 | `tests/surface-script.test.mjs`：脚本自触发的动作不会直连 Hermes |
+| G1 ✅ | 「忽略」后同一岛不再弹 | 同上：点忽略后确认条消失且不再出现 |
+| G1 ✅ | `auto` 开关可退回旧行为 | 同上：`WORKBENCH_SCRIPT_ACTIONS=auto`
 | G2 | 未声明 `reads` 的路径读不到 | 单元测试（`sliceData`）+ 浏览器测试（岛里报告 `state.data.keys`） |
 | G3/G4 | 六条通道 0 请求、越权访问被拒、影子绕过仍无收益 | `tests/island-sandbox.test.mjs`（已有） |
 | G6 | 高频 `setDraft` 被限流 | 浏览器测试：循环 100 次，断言写入次数 ≤ 上限 |
@@ -204,7 +226,7 @@ CSP `navigate-to` 从来没有浏览器实现（规范已移除）。现在导�
 | 项 | 量 | 风险 |
 | --- | --- | --- |
 | C（已做） | 0.5 天 | 无 |
-| A（确认条 + 限流） | 1–1.5 天 | **行为变更**：交互从「脚本点了就跑」变成「要点确认」。需要确认这是产品想要的默认 |
+| A（确认条 + 限流）✅ 已落地 | 0.5 天（实际） | **行为变更**：交互从「脚本点了就跑」变成「要点确认」。开关可退回 |
 | B（最小下发） | 1 天 | 现存岛可能拿不到数据；必须同时改提示词 + 兼容窗口 |
 | D（票据/独立源） | 2–3 天 | 协议变更，收益主要在 C 类攻击者 |
 

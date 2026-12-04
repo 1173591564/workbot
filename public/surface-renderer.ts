@@ -10,7 +10,7 @@
  *   - 桌面浏览器与安卓 WebView 共用这一份（localStorage 已开启，草稿可用）。
  */
 import { formatValue, getPath, isPathRef, setPath, validValue, LIMITS } from './surface-contract.js';
-import { hooks } from './store.js';
+import { hooks, state } from './store.js';
 
 const el = <K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: string): HTMLElementTagNameMap[K] => {
   const n = document.createElement(tag);
@@ -431,6 +431,17 @@ function createScriptIsland(c, ctx) {
   };
   liveIslandSyncs.add(sendState);
 
+  /* 200ms 内最多 20 次写入：人拖滑块/打字远达不到；脚本死循环刷屏会白烧 localStorage。
+     超限只丢这一次，不顺带把岛弄死——正常界面遇到瞬时高频也不该整个失效。 */
+  let bursts: number[] = [];
+  const allowBurst = () => {
+    const now = Date.now();
+    bursts = bursts.filter((t) => now - t < 200);
+    if (bursts.length >= 20) return false;
+    bursts.push(now);
+    return true;
+  };
+
   const handler = (e) => {
     if (!frame.isConnected) { ctx.unregisterIsland(handler); return; }
     if (dead || e.source !== frame.contentWindow) return;
@@ -446,6 +457,13 @@ function createScriptIsland(c, ctx) {
       // 写草稿和文本框打字同权：路径必须在声明的 edits 里，值形状过契约检查
       if (typeof d.path !== 'string' || !c.edits.includes(d.path)) return;
       if (!validValue(d.value) || JSON.stringify(d.value ?? null).length > LIMITS.text) return;
+      // 限流：正常交互（拖滑块/敲键盘）远达不到 200ms/20 次；循环刷会白烧 localStorage 与重排
+      if (!allowBurst()) {
+        head.hidden = false;
+        errLine.hidden = false;
+        errLine.textContent = '脚本写入过于频繁，已忽略部分改动';
+        return;
+      }
       ctx.onDraft(d.path, d.value);
     } else if (d.type === 'action') {
       // hasOwnProperty 而非 in——'constructor' 借原型链就能冒充已声明动作
@@ -460,7 +478,12 @@ function createScriptIsland(c, ctx) {
           return;   // cyclic 结构——直接丢弃
         }
       }
-      ctx.onAction({ action: d.name, id: c.id, script: true, payload: d.payload });
+      ctx.requestScriptAction({
+        componentId: c.id,
+        action: d.name,
+        label: (c.actions[d.name] && c.actions[d.name].label) || d.name,
+        payload: d.payload,
+      });
     } else if (d.type === 'resize') {
       if (Number.isFinite(d.height)) frame.style.height = `${Math.min(900, Math.max(120, Math.round(d.height)))}px`;
     } else if (d.type === 'error') {
@@ -635,6 +658,12 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
   // 冲突永远解不掉（服务端一直 409），整个工作台就死在那儿
   const clashBar = el('div', 's-clash-bar');
   clashBar.hidden = true;
+  /* 脚本发起的动作不直接执行：先在这里列出来，等用户按「允许执行」。
+     岛能在没有任何手势的情况下调 wb.fireAction（它在 onState 里就能自己触发），
+     宿主若原样转发，用户只是「打开工作台」就等于授权 agent 去跑一轮真实动作
+     ——花钱、在服务器上干事、还能顺着动作轮继续产出新工作台。 */
+  const consentBar = el('div', 's-consent-bar');
+  consentBar.hidden = true;
   const status = el('p', 'surface-status');
   const statusIcon = icon('spinner');
   const statusText = el('span', 'surface-status-text');
@@ -647,7 +676,7 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
   compact.type = 'button';
   const compactText = el('span', 'surface-compact-text');
   compact.append(compactText, icon('expand', 'is-end'));
-  root.append(head, compact, banner, body, clashBar, status, foot);
+  root.append(head, compact, banner, body, clashBar, consentBar, status, foot);
 
   let current = snapshot;
   let currentDrafts = drafts;
@@ -656,6 +685,10 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
   let syncers = [];
   let disposers = [];   // 脚本岛的卸载钩子（重建/销毁时必须调）
   let running = false;  // 动作是否正在执行（本视图的即时状态，不等快照回填）
+  /* 脚本动作的待确认队列与黑名单（都是本视图内的 UI 状态，不进快照） */
+  const pendingScriptActions: { componentId: string; action: string; label: string; payload: any; at: number }[] = [];
+  const blockedScriptActions = new Set<string>();   // `${componentId}:${action}`，用户点过「忽略」的
+  let consentNote = '';                             // 队列溢出等提示
   let progress = null;
   let flash = null;
   let countsSummary = '';
@@ -677,6 +710,8 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
     onResolve,
     onAction,
     isBusy: () => running || busyIn(current) || !!isBusy?.(),
+    /* 脚本想执行动作：默认排队等用户确认；WORKBENCH_SCRIPT_ACTIONS=auto 时退回旧行为 */
+    requestScriptAction: (req) => queueScriptAction(req),
     registerIsland: (h) => islands.add(h),
     unregisterIsland: (h) => islands.delete(h),
   };
@@ -714,6 +749,77 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
     countsSummary = parts.length ? parts.join(' · ') : '查看内容';
   }
 
+  /* ---------- 脚本动作的确认条 ---------- */
+
+  /** 脚本请求执行动作：默认排队等用户点「允许执行」；auto 模式（开关）退回旧行为 */
+  function queueScriptAction(req) {
+    const key = `${req.componentId}:${req.action}`;
+    if (blockedScriptActions.has(key)) return;                 // 用户已经对这条说过「忽略」
+    if (current.status !== 'active') return;                   // 归档态一律不执行
+    const mode = scriptActionsMode();
+    if (mode === 'auto') {
+      onAction({ action: req.action, id: req.componentId, script: true, payload: req.payload });
+      return;
+    }
+    // 同一个动作在队列里只留最新一条：脚本常常在 onState 里反复请求
+    const dup = pendingScriptActions.findIndex((p) => p.componentId === req.componentId && p.action === req.action);
+    if (dup >= 0) pendingScriptActions.splice(dup, 1);
+    if (pendingScriptActions.length >= 3) {
+      consentNote = '脚本请求的动作太多，已忽略多出来的几条';
+      renderChrome();
+      return;
+    }
+    pendingScriptActions.push({ ...req, at: Date.now() });
+    consentNote = '';
+    renderChrome();
+  }
+
+  function scriptActionsMode() {
+    return state.config?.scriptActions === 'auto' ? 'auto' : 'confirm';
+  }
+
+  function renderConsentBar() {
+    const alive = new Set(current.components.map((c) => c.id));
+    for (let i = pendingScriptActions.length - 1; i >= 0; i -= 1) {
+      if (!alive.has(pendingScriptActions[i].componentId)) pendingScriptActions.splice(i, 1);
+    }
+    consentBar.replaceChildren();
+    consentBar.hidden = !pendingScriptActions.length && !consentNote;
+    if (consentBar.hidden) return;
+    if (consentNote) consentBar.append(el('p', 's-consent-note', consentNote));
+    const locked = current.status !== 'active';
+    for (const item of [...pendingScriptActions]) {
+      const row = el('div', 's-consent');
+      const title = el('p', 's-consent-title');
+      title.append(el('strong', '', '脚本想执行'), el('span', '', `「${clip(item.label, 80)}」`));
+      row.append(title);
+      if (item.payload !== undefined) {
+        row.append(el('p', 's-consent-payload', clip(formatValue(item.payload), 200)));
+      }
+      row.append(el('p', 's-consent-hint', '脚本自己发起的动作不会直接执行；确认后才会交给 Hermes。'));
+      const acts = el('div', 's-consent-actions');
+      const allow = el('button', 's-btn v-primary', '允许执行');
+      const deny = el('button', 's-btn v-secondary', '忽略');
+      allow.type = deny.type = 'button';
+      allow.disabled = deny.disabled = locked;
+      allow.addEventListener('click', () => {
+        const idx = pendingScriptActions.indexOf(item);
+        if (idx >= 0) pendingScriptActions.splice(idx, 1);
+        renderChrome();
+        onAction({ action: item.action, id: item.componentId, script: true, payload: item.payload });
+      });
+      deny.addEventListener('click', () => {
+        const idx = pendingScriptActions.indexOf(item);
+        if (idx >= 0) pendingScriptActions.splice(idx, 1);
+        blockedScriptActions.add(`${item.componentId}:${item.action}`);
+        renderChrome();
+      });
+      acts.append(allow, deny);
+      row.append(acts);
+      consentBar.append(row);
+    }
+  }
+
   /* 只有脚本岛/无主字段的冲突需要这块兜底：输入组件自己画冲突条 */
   function renderClashBar() {
     const owned = new Set(current.components
@@ -743,6 +849,7 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
 
   function renderChrome() {
     renderClashBar();
+    renderConsentBar();
     // 内联只是入口卡：正文、交互、冲突选边全部只在展开面板里发生。
     // 有冲突时入口卡给警告——用户点进面板再做决策。
     const clashCount = (Object.values(currentDrafts) as { conflict?: any }[]).filter((d) => d?.conflict).length;

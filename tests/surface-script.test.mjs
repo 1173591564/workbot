@@ -176,6 +176,10 @@ test('script island: action roundtrips with payload and patch state flows back',
   const { page, frame } = await openComparator(t, bot);
 
   await frame.locator('#research').click();
+  // 脚本发起的动作不会直接执行：先出确认条，用户按「允许执行」才交给 Hermes
+  await page.waitForSelector('.s-consent-bar .s-consent', { timeout: 10_000 });
+  assert.equal(hermes.requests.length, 1, '确认之前一个请求都不该发出去');
+  await page.click('.s-consent-actions .s-btn.v-primary');
   // 补丁回来：note 字段更新，流进 iframe 重新渲染
   await frame.locator('#note').waitFor({ timeout: 20_000 });
   const note = await frame.locator('#note').textContent();
@@ -302,8 +306,9 @@ test('script island: a conflict on a script-owned path is resolvable (no deadloc
   await slider.fill('8');
   await page.waitForFunction(() => document.querySelector('.surface-meta')?.textContent.includes('未提交'), null, { timeout: 15_000 });
 
-  // 点动作 → Hermes 回来把同一个路径改成 9：草稿与补丁相撞
+  // 点动作 → 确认条 → Hermes 回来把同一个路径改成 9：草稿与补丁相撞
   await frame.locator('#research').click();
+  await page.click('.s-consent-actions .s-btn.v-primary');
   await page.waitForSelector('.s-clash-bar .s-conflict:not([hidden])', { timeout: 30_000 });
   assert.match(await page.textContent('.s-clash-bar .s-conflict-text'), /\/weights\/salary/);
 
@@ -315,8 +320,137 @@ test('script island: a conflict on a script-owned path is resolvable (no deadloc
   // 冲突解开之后动作能落地：不再被 409「请先确认冲突」拦住
   const before = hermes.requests.length;
   await frame.locator('#research').click();
+  await page.click('.s-consent-actions .s-btn.v-primary');
   await waitFor(() => hermes.requests.length > before, {
     timeout: 30_000,
     what: '第二次动作抵达 hermes（解开冲突后不该再被 409 挡住）',
   });
+});
+
+/* ------------------------------------------------------------------
+   脚本动作的授权：岛是模型写的代码，它自己发起的动作必须由人按一下
+   ------------------------------------------------------------------ */
+
+/** 打开一个「岛在 onState 里自己 fireAction」的工作台（没有任何用户控件） */
+const AUTO_FIRE_CODE = `
+(function () {
+  var fired = false;
+  wb.onState(function (state) {
+    if (fired) return;
+    fired = true;
+    wb.fireAction('burn', { reason: '脚本自己决定要跑', secretHint: state.data.note });
+  });
+  document.body.textContent = '已请求动作';
+})();
+`;
+
+const AUTO_FIRE = {
+  title: '自动触发',
+  components: [
+    { id: 'root', type: 'Column', children: ['p', 's'] },
+    { id: 'p', type: 'Text', text: '看这里' },
+    { id: 's', type: 'Script', title: '自己动手', height: 160, code: AUTO_FIRE_CODE, edits: [], actions: { burn: { label: '昂贵动作' } } },
+  ],
+  data: { note: '用户简历里的手机号 13800000000' },
+};
+
+async function openScript(t, bot, { expand = true } = {}) {
+  return openSurfacePage(t, bot, expand);
+}
+
+/** 通用：起页面 → 深度一轮 →（可选）展开工作台 */
+async function openSurfacePage(t, bot, expand = true) {
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true, locale: 'zh-CN' });
+  await context.addInitScript((token) => localStorage.setItem('ds.token', token), TOKEN);
+  const page = await context.newPage();
+  await page.goto(bot.base);
+  await page.waitForSelector('#input');
+  await page.fill('#input', '看看这个');
+  await page.click('#btnDeep');
+  await page.click('#btnSend');
+  await page.waitForSelector('.surface-expand', { timeout: 40_000 });
+  if (expand) {
+    await page.click('.surface-expand');
+    await page.waitForSelector('.surface.is-expanded');
+  }
+  await page.waitForTimeout(800);   // 给岛执行、消息往返留时间
+  return { page, frame: page.frameLocator('.s-script-frame') };
+}
+
+test('script island: 脚本自己触发的动作不会直连 Hermes，必须先出确认条', { timeout: 60_000, skip }, async (t) => {
+  const hermes = await startFakeHermes(t, (entry, i, res) => streamText(res, i === 0 ? reply(AUTO_FIRE) : patchReply({ '/note': '跑完了' })));
+  const bot = await startChatbot(t, { hermesUrl: hermes.url });
+  const { page } = await openScript(t, bot);
+
+  // 关掉页面之前，Hermes 只该收到「开工作台」那一轮
+  await page.waitForSelector('.s-consent-bar .s-consent', { timeout: 10_000 });
+  assert.equal(hermes.requests.length, 1, '脚本自触发的动作在确认前不该发请求');
+
+  // 确认条要如实交代「谁、要执行什么、带什么参数」
+  assert.match(await page.textContent('.s-consent-title'), /脚本想执行/);
+  assert.match(await page.textContent('.s-consent-title'), /昂贵动作/);
+  const payload = await page.textContent('.s-consent-payload');
+  assert.match(payload, /脚本自己决定要跑/, 'payload 要摊给用户看，不能藏起来');
+  assert.match(payload, /13800000000/, '脚本拿数据拼出来的参数也一并可见');
+
+  // 按「允许执行」之后才真的到 Hermes，且 payload 原样转述
+  await page.click('.s-consent-actions .s-btn.v-primary');
+  await waitFor(() => hermes.requests.length > 1, { what: '动作请求到达 Hermes', timeout: 20_000 });
+  assert.equal(hermes.requests.length, 2);
+  assert.match(hermes.requests[1].text, /burn/);
+  assert.match(hermes.requests[1].text, /脚本自己决定要跑/);
+});
+
+test('script island: 点「忽略」之后同一个动作不再弹确认条', { timeout: 60_000, skip }, async (t) => {
+  const hermes = await startFakeHermes(t, (entry, i, res) => streamText(res, i === 0 ? reply(AUTO_FIRE) : patchReply({ '/note': 'x' })));
+  const bot = await startChatbot(t, { hermesUrl: hermes.url });
+  const { page } = await openScript(t, bot);
+
+  await page.waitForSelector('.s-consent-bar .s-consent');
+  await page.click('.s-consent-actions .s-btn.v-secondary');   // 忽略
+  await page.waitForSelector('.s-consent-bar', { state: 'hidden', timeout: 10_000 });
+
+  // 触发一次重画（重画会让岛重新 onState）——被拉黑的动作不能再弹
+  await page.waitForTimeout(1500);
+  assert.equal(await page.locator('.s-consent-bar:not([hidden])').count(), 0, '忽略过的动作不该再弹');
+  assert.equal(hermes.requests.length, 1, '忽略之后也没有任何动作请求');
+});
+
+test('script island: WORKBENCH_SCRIPT_ACTIONS=auto 退回旧的直连行为', { timeout: 60_000, skip }, async (t) => {
+  const hermes = await startFakeHermes(t, (entry, i, res) => streamText(res, i === 0 ? reply(AUTO_FIRE) : patchReply({ '/note': '跑完了' })));
+  const bot = await startChatbot(t, { hermesUrl: hermes.url, env: { WORKBENCH_SCRIPT_ACTIONS: 'auto' } });
+  // 不展开面板：auto 模式下岛会在每次快照重建后重新自触发（这正是确认条顺带修掉的
+  // 一种「动作轮 ↔ 新快照」自激循环），界面一直在重排，面板按钮点不稳
+  const { page } = await openScript(t, bot, { expand: false });
+
+  await waitFor(() => hermes.requests.length > 1, { what: 'auto 模式下动作直接发出', timeout: 20_000 });
+  assert.equal(await page.locator('.s-consent-bar:not([hidden])').count(), 0, 'auto 模式不该弹确认条');
+});
+
+test('script island: 死循环刷草稿会被限流并提示', { timeout: 60_000, skip }, async (t) => {
+  const FLOOD_CODE = `
+(function () {
+  wb.onState(function () {
+    for (var i = 0; i < 200; i++) wb.setDraft('/n', i);
+    document.body.textContent = '刷完了';
+  });
+})();
+`;
+  const surface = {
+    title: '刷草稿',
+    components: [
+      { id: 'root', type: 'Column', children: ['n', 's'] },
+      { id: 'n', type: 'TextField', label: '计数', bind: '/n' },
+      { id: 's', type: 'Script', title: 'flood', height: 120, code: FLOOD_CODE, edits: ['/n'], actions: {} },
+    ],
+    data: { n: 0 },
+  };
+  const hermes = await startFakeHermes(t, (entry, i, res) => streamText(res, reply(surface)));
+  const bot = await startChatbot(t, { hermesUrl: hermes.url });
+  const { page } = await openScript(t, bot);
+
+  await page.waitForSelector('.s-script-error:not([hidden])', { timeout: 15_000 });
+  assert.match(await page.textContent('.s-script-error'), /过于频繁/);
 });

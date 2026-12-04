@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { SCRIPT_ACTIONS_MODE } from './surface-hints.js';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const DATA_DIR = path.join(ROOT, 'data');
@@ -131,6 +132,8 @@ export function publicConfig() {
     safety: current.safety,
     title: current.title,
     systemPrompt: current.systemPrompt,
+    // 脚本岛动作的确认策略（confirm/auto）——前端据此决定是否弹确认条
+    scriptActions: SCRIPT_ACTIONS_MODE,
   };
 }
 
