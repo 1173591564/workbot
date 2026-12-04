@@ -1,13 +1,20 @@
 /* 鉴权、REST、toast、主题。 */
 import { els, LS } from './store.js';
+import { inShell, notifyTheme, shellVersion } from './native.js';
 
 export function authToken() {
   return localStorage.getItem('ds.token') || '';
 }
 
+/** 客户端标识：服务端日志里能区分「网页 / 安卓壳 vX」——排查时少问一句 */
+export function clientTag() {
+  return inShell() ? `android/${shellVersion() || '?'}` : 'web';
+}
+
 export function authHeaders(extra: Record<string, string> = {}) {
   const t = authToken();
-  return t ? { ...extra, Authorization: 'Bearer ' + t } : extra;
+  const headers = { 'X-Client': clientTag(), ...extra };
+  return t ? { ...headers, Authorization: 'Bearer ' + t } : headers;
 }
 
 export function showAuthGate() {
@@ -60,4 +67,6 @@ export function applyTheme(theme) {
   LS.set('theme', t);
   const meta = document.querySelector('meta[name=theme-color]');
   if (meta) meta.setAttribute('content', t === 'dark' ? '#17150f' : '#f7f5f0');
+  // 安卓壳的状态栏/导航栏图标与系统栏底色只在收到这个回调时才会跟着变
+  notifyTheme(t);
 }

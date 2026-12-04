@@ -1024,7 +1024,9 @@ html[data-theme="dark"] .send-btn { color: #1a1710; }
   background: rgba(20, 17, 12, .38);
   display: grid;
   place-items: center;
-  padding: 20px;
+  /* 安卓壳把键盘高度写进 --safe-bottom（WebView 布局不随键盘收缩，键盘是「盖」上来的）：
+     底部不留这个量，设置页的「保存」正好落在键盘底下——手指点不到保存，只能先收键盘。 */
+  padding: 20px 20px calc(20px + var(--safe-bottom));
   z-index: 90;
   animation: fade .15s ease;
   backdrop-filter: blur(2px);
@@ -1032,7 +1034,9 @@ html[data-theme="dark"] .send-btn { color: #1a1710; }
 @keyframes fade { from { opacity: 0; } }
 .modal {
   width: min(540px, 100%);
-  max-height: min(86dvh, 720px);
+  /* 键盘高度（--safe-bottom）要从可用高度里扣掉，否则 max-height 会把整个弹层
+     撑到键盘底下——遮罩留了边距也没用，内容本身还是被盖住 */
+  max-height: min(calc(86dvh - var(--safe-bottom)), 720px);
   background: var(--bg);
   border: 1px solid var(--line);
   border-radius: var(--r-lg);
@@ -2226,3 +2230,17 @@ html[data-theme="dark"] .s-btn.v-primary { color: #1a1710; }
   white-space: nowrap;
 }
 .panel-plus-hint { flex: 0 0 auto; font-size: 11.5px; color: var(--text-faint); }
+
+/* 触屏热区：安卓上这些都是手指点的，不是鼠标。18px 的删除叉、22px 高的
+   「编辑/复制」在 48dp 的推荐尺寸面前差得太远——手指按下去十次有三次打空，
+   而打空的后果在会话列表里是「想删没删掉、想切结果删了」（叉和整行只差几像素）。
+   视觉尺寸基本不动，只把 padding/最小边长撑到 34px 以上。 */
+@media (pointer: coarse) {
+  .session-item .s-del { padding: 5px; min-width: 34px; min-height: 34px; display: inline-grid; place-items: center; }
+  .msg-actions { gap: 4px; margin-top: 6px; }
+  .msg-actions button { padding: 7px 9px; min-height: 34px; }
+  .branch-switch button { min-width: 30px; min-height: 30px; }
+  .surface-expand { width: 34px; height: 34px; }
+  .surface-expand svg { width: 16px; height: 16px; }
+  .panel-collapse, .panel-plus { min-width: 32px; min-height: 32px; }
+}

@@ -5,6 +5,7 @@
 import { sweepDrafts } from './surface-drafts.js';
 import { state, els, LS, $, hooks, ui } from './store.js';
 import { api, authToken, toast, applyTheme, currentTheme } from './http.js';
+import { copyText as nativeCopyText, flushStorage, inShell, openExternal, shellVersion } from './native.js';
 import { stopAllSurfacePolls, pollSurface } from './surfaces-client.js';
 import {
   updateSendState,
@@ -23,7 +24,7 @@ import {
   startEdit,
 } from './chat-ui.js';
 import { addFiles, send, stopStreaming, retrySend, refreshSession } from './composer.js';
-import { initPanel } from './panel.js';
+import { initPanel, closePanel } from './panel.js';
 import {
   fillSettingsForm,
   openSettings,
@@ -337,13 +338,55 @@ function bindEvents() {
   $('#btnSettings').addEventListener('click', openSettings);
   $('#btnCloseSettings').addEventListener('click', closeSettings);
   $('#btnSaveSettings').addEventListener('click', saveSettings);
-  // 安卓壳返回键委派：能关 UI 就关 UI，没事可关才退出 app
+  /* 安卓壳返回键委派：能关 UI 就关 UI，没事可关才退出 app。
+     MainActivity.onBackPressed 只看这个函数的返回值——返回 false 就 finish()。
+     顺序按「离用户最近的浮层先关」排，并且必须覆盖所有会盖住聊天流的层级：
+     设置弹层 > 工作台/引用面板 > 浏览器预览 > 手机端抽屉 > 编辑态。 */
   window.__handleBack = function () {
     if (!els.settingsModal.hidden) { closeSettings(); return true; }
+    // 面板展开时聊天流被整块让位——不关它就等于「返回键把 app 退了，工作台还开着」
+    if (state.panel?.open) { closePanel(); return true; }
     if (els.app.classList.contains('mobile-open')) { els.app.classList.remove('mobile-open'); return true; }
     if (ui.editSession) { cancelEdit(); return true; }
     return false;
   };
+
+  /* 壳在 onPause（可能随后被系统杀掉）时调：把所有待写盘状态立刻落地 */
+  window.__flushStorage = function () { flushStorage(); };
+
+  /* 版本三元组：客户端 / 服务端各是哪一版，一眼可见。
+     用户报「点不动」时，第一句话就能问清他装的是哪个壳、连的是哪次部署；
+     部署完也能在这里确认页面真的换成了新文件（前端靠 ?v= 破缓存，光看页面看不出来）。 */
+  const showVersion = (sel: string, text: string) => {
+    const box = $(sel);
+    if (!box || !text) return;
+    box.textContent = text;
+    box.hidden = false;
+  };
+  showVersion('#shellVersion', inShell() ? `Android 客户端 ${shellVersion() || '未知版本'}` : '网页版');
+
+  api('/api/health')
+    .then((health) => {
+      const bits = [health.version ? `服务端 v${health.version}` : '服务端版本未知'];
+      if (health.commit) bits.push(health.commit);
+      if (health.builtAt) bits.push(new Date(health.builtAt).toLocaleString('zh-CN', { hour12: false }));
+      showVersion('#serverVersion', bits.join(' · '));
+    })
+    .catch(() => { /* 版本信息取不到不影响使用 */ });
+
+  /* 壳内点外链一律交给系统浏览器：WebView 里 setSupportMultipleWindows(false)，
+     target=_blank 会在同一个 WebView 里把 app 自己顶掉（或干脆没反应）。 */
+  if (inShell()) {
+    document.addEventListener('click', (e) => {
+      const a = (e.target as Element)?.closest?.('a[href]') as HTMLAnchorElement | null;
+      if (!a) return;
+      const href = a.getAttribute('href') || '';
+      if (!/^https?:/i.test(href)) return;
+      // 面板里的引用卡/正文链接都要走系统浏览器，app 自己不进外站
+      e.preventDefault();
+      openExternal(a.href);
+    }, true);
+  }
 
   els.settingsModal.addEventListener('click', (e) => {
     if (e.target === els.settingsModal) closeSettings();
@@ -391,7 +434,7 @@ function bindEvents() {
     const copyBtn = (e.target as Element).closest<HTMLElement>('.copy-code');
     if (copyBtn) {
       const code = copyBtn.closest('pre')?.querySelector('code')?.textContent || '';
-      await copyText(code);
+      await nativeCopyText(code);
       copyBtn.textContent = '已复制';
       setTimeout(() => (copyBtn.textContent = '复制'), 1400);
       return;
@@ -400,7 +443,7 @@ function bindEvents() {
     if (actCopy) {
       const msg = actCopy.closest<HTMLElement>('.msg');
       const text = msg.querySelector<HTMLElement>('.prose')?.innerText || '';
-      await copyText(text);
+      await nativeCopyText(text);
       const label = actCopy.querySelector('.act-label');
       if (label) label.textContent = '已复制';
       actCopy.classList.add('done');
@@ -463,18 +506,7 @@ function bindEvents() {
   });
 }
 
-async function copyText(text) {
-  try {
-    await navigator.clipboard.writeText(text);
-  } catch {
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    document.body.append(ta);
-    ta.select();
-    document.execCommand('copy');
-    ta.remove();
-  }
-}
+
 
 /* ============ 启动 ============ */
 init();

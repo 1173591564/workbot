@@ -7,4 +7,6 @@ declare const temml: {
 interface Window {
   /* 安卓壳返回键委派：MainActivity 的 js 桥调用 window.__handleBack() */
   __handleBack?: () => boolean | undefined;
+  /* 安卓壳 onPause 落盘：MainActivity 的 js 桥调用 window.__flushStorage() */
+  __flushStorage?: () => void;
 }

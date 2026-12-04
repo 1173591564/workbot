@@ -30,6 +30,12 @@ function ensureDom() {
   if (strip) return;
   strip = el('div', 'panel-strip');
   strip.id = 'panelStrip';
+  // 面板没开时这条标签条必须一开始就是隐藏的：
+  // 它是 position:fixed + z-index:91 的整条，创建出来默认可见就等于在顶栏上
+  // 盖了一块透明（其实有底色和阴影）的玻璃——手机上整条顶栏的菜单/标题/新对话/
+  // 主题按钮全被它吃掉点击，而且首帧就多一条色带。之前只有 syncVisibility()
+  // 被调用时才置 hidden，而首次挂载没有任何东西会去调它。
+  strip.hidden = true;
   tabBar = el('div', 'panel-tabbar');
   strip.append(tabBar);
   refsBox = el('div', 'panel-refs');

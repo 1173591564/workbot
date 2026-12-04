@@ -14,6 +14,10 @@
     var t = dark ? 'dark' : 'light';
     document.documentElement.dataset.theme = t;
     document.querySelector('meta[name=theme-color]').setAttribute('content', t === 'dark' ? '#17150f' : '#f7f5f0');
+    /* 安卓壳：系统栏图标明暗要跟着「应用主题」而不是系统夜间模式——
+       用户在应用里选了浅色、系统是深色时，不叫这一声就是白底白图标。
+       壳的 AndroidBridge 在文档创建时就已注入，首帧这里调得到。 */
+    try { window.AndroidBridge && window.AndroidBridge.setTheme(t); } catch (e) {}
   })();
 </script>
 <title>DeepSeek 聊天助手</title>
@@ -257,6 +261,8 @@
       </label>
 
       <div class="search-status" id="searchStatus"></div>
+      <span class="field-hint version-line" id="shellVersion" hidden></span>
+      <span class="field-hint version-line" id="serverVersion" hidden></span>
     </div>
 
     <div class="modal-foot">

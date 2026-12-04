@@ -9,6 +9,7 @@
  * 改成相同值的草稿作废，改成不同值的草稿标成冲突——绝不静默覆盖。
  */
 import { deepEqual, getPath, inputPaths, mergeDrafts, resolveDraft, setPath } from './surface-contract.js';
+import { registerFlush } from './native.js';
 
 const PREFIX = 'ds.surface.';
 const INDEX_KEY = 'ds.surface.index';
@@ -48,6 +49,22 @@ function write(surfaceId, drafts) {
     return false;
   }
 }
+
+/**
+ * 落盘钩子：壳在 onPause 时调 __flushStorage —— 那里会跑到这里。
+ * 草稿写盘目前是即时的，但配额满（storageFull）时内存副本才是最新的那一份，
+ * 退后台前再写一遍能救回「上一条写失败」的草稿；同时以后改成防抖写也不用再动壳。
+ */
+function flushAllDrafts() {
+  for (const [surfaceId, drafts] of cache) {
+    try {
+      localStorage.setItem(PREFIX + surfaceId, JSON.stringify(drafts));
+    } catch {
+      storageFull = true;
+    }
+  }
+}
+registerFlush(flushAllDrafts);
 
 function readIndex() {
   try {

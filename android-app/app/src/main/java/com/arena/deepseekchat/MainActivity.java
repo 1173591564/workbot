@@ -42,10 +42,13 @@ import java.util.Map;
  */
 public class MainActivity extends AppCompatActivity {
 
-    // 服务端承载的统一前端：会话/存储/鉴权全部在 server-47 上，多端天然同步。
-    // 仅 WireGuard 内网可达，手机需开隧道。
+    // 服务端承载的统一前端：会话/存储/鉴权全在服务器上，多端天然同步。
     // 启动先进本地迁移门：file 源是唯一读得到旧版 localStorage 的身份。
     // 无旧数据/已迁移时页面在渲染前就秒跳服务器 UI，用户无感。
+    //
+    // 注意：服务器域名有两处，改的时候一起改——
+    //   1) 这里的 SERVER_HOST（外链放行判断用）
+    //   2) assets/www/migrate.html 的 window.__DS_SERVER（迁移和跳转用）
     private static final String START_URL = "file:///android_asset/www/migrate.html";
     private static final String SERVER_HOST = "shixizhi.asia";
     private int retryCount = 0;
@@ -88,7 +91,9 @@ public class MainActivity extends AppCompatActivity {
         s.setCacheMode(WebSettings.LOAD_DEFAULT);
         s.setMediaPlaybackRequiresUserGesture(false);
         s.setUseWideViewPort(true);
-        s.setUserAgentString(s.getUserAgentString() + " DeepSeekChat/1.0");
+        // 版本号进 UA：页面侧即使拿不到 AndroidBridge（比如调试用浏览器打开同一份前端），
+        // 也能从 UA 认出「这是个壳客户端、版本多少」，排查问题不用再问用户装的是哪版。
+        s.setUserAgentString(s.getUserAgentString() + " DeepSeekChat/" + BuildConfig.VERSION_NAME);
 
         // file:// 页面要 fetch 远程 API，必须放开同源限制。
         // API 30 起 allowUniversalAccessFromFileURLs 仍可用；30+ 另有 CORS 预处理兜底（见下）。
@@ -114,8 +119,10 @@ public class MainActivity extends AppCompatActivity {
                 String host = u.getHost() == null ? "" : u.getHost();
 
                 if (scheme.equals("http") || scheme.equals("https")) {
-                    // 服务器自身的页面继续在 WebView 内加载，其余外链交给系统浏览器
-                    if (host.equals(SERVER_HOST) || host.equals("www.shixizhi.asia") || host.equals("10.47.0.1") || host.equals("localhost") || host.equals("10.0.2.2")) return false; // 10.0.2.2 = 模拟器回环宿主机，调试通道
+                    // 服务器自身的页面继续在 WebView 内加载，其余外链交给系统浏览器。
+                    // 10.0.2.2（模拟器回环宿主机）与 localhost 是调试通道，正式包里也留着无妨：
+                    // 普通用户手机上这两个地址不会解析到任何东西。
+                    if (host.equals(SERVER_HOST) || host.equals("www.shixizhi.asia") || host.equals("localhost") || host.equals("10.0.2.2")) return false;
                     openExternal(u);
                     return true;
                 }
