@@ -399,6 +399,10 @@ th{color:var(--text-dim);font-weight:500;font-size:12.5px}
 /* 主题切换时给所有活着的岛重推一次状态——壳在派发前会把 data-theme 应用到文档根，
    岛上的令牌变量随之换色。岛断开连接后自行从登记表里移除（见 sendState）。 */
 let expandedSurfaceId = null;
+/* 动作跑完要还给用户的焦点。动作轮的收尾会拉一次会话，工作台整个重新挂载
+   （新节点、新视图），所以这条必须存在模块级、按 surfaceId 记账，
+   跟 expandedSurfaceId 一个路子——挂在视图里的话重挂一次就没了。 */
+const pendingFocus = new Map<string, { path?: string; action?: string; value?: string; at: number }>();
 const liveIslandSyncs = new Set<() => void>();
 new MutationObserver(() => {
   for (const sync of [...liveIslandSyncs]) sync();
@@ -1054,9 +1058,60 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
       el.scrollIntoView({ block: 'center', behavior: 'smooth' });
     }, 260);
   };
+  /* 动作执行期间所有控件都 disabled（连同脚本岛），而浏览器会把正在聚焦的元素
+     踢给 body——键盘用户每跑一次动作就得从头 Tab 一遍。记下「谁最后拿着焦点」，
+     锁一解除就还回去。 */
+  let lastFocus: { path?: string; action?: string; value?: string } | null = null;
   body.addEventListener('focusin', (e) => {
-    if (expanded) keepFocusVisible(e.target as HTMLElement);
+    const el = e.target as HTMLElement;
+    const fieldNode = el.closest<HTMLElement>('.s-field');
+    lastFocus = fieldNode
+      ? { path: fieldNode.dataset.path, value: (el as HTMLInputElement).value }
+      : (el.dataset?.action ? { action: el.dataset.action } : null);
+    if (expanded) keepFocusVisible(el);
   });
+
+  /**
+   * 把记账的焦点还回去。只在「焦点确实被禁用顺走」（此刻落在 body）时动手：
+   * 用户自己挪到别处、或者点空白收起键盘，都不该被抢回来。
+   * 选项组、甚至整块工作台都可能已经被补丁重建过，所以按 value 认人，不按节点。
+   */
+  const applyPendingFocus = () => {
+    const pending = pendingFocus.get(surfaceId);
+    if (!pending) return false;
+    const active = document.activeElement;
+    // 5 秒还没等到重挂结束就别还了：那不是「被动作打断」，是用户早就走开了
+    if (Date.now() - pending.at > 5000 || (active && active !== document.body) || current.status !== 'active') {
+      pendingFocus.delete(surfaceId);
+      return false;
+    }
+    const scope = pending.path
+      ? root.querySelector<HTMLElement>(`.s-field[data-path="${CSS.escape(pending.path)}"]`)
+      : root;
+    if (!scope) return false;
+    const usable = [...scope.querySelectorAll<HTMLElement>('input, textarea, select, button[data-action]')]
+      .filter((el) => !(el as HTMLButtonElement).disabled);
+    const target = pending.action
+      ? usable.find((el) => el.dataset.action === pending.action)
+      : usable.find((el) => (el as HTMLInputElement).value === pending.value) || usable[0];
+    if (!target) return false;
+    // 成功后不销账：紧接着的会话刷新会把这块工作台整个换掉，新视图得靠这条记账
+    // 再还一次。用户一动手（pointerdown/keydown）就销账，不会一直粘着。
+    target.focus({ preventScroll: true });
+    return true;
+  };
+
+  // 用户自己一动手，这条记账就不再算数——别跟他抢焦点
+  const dropPending = () => pendingFocus.delete(surfaceId);
+  root.addEventListener('pointerdown', dropPending, true);
+  root.addEventListener('keydown', dropPending, true);
+
+  /** 锁一解除就记账并尝试归还；节点稍后被换掉也没关系，新视图挂载时会再还一次 */
+  const restoreFocusAfterRun = () => {
+    if (!lastFocus || current.status !== 'active') return;
+    pendingFocus.set(surfaceId, { ...lastFocus, at: Date.now() });
+    applyPendingFocus();
+  };
   const onSafeArea = () => {
     if (!expanded) return;
     const active = document.activeElement as HTMLElement | null;
@@ -1068,6 +1123,8 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
   document.addEventListener('keydown', onKey);
   // 视图重建后恢复展开（在同一个 microtask 之后，等节点先挂进文档）
   if (expandedSurfaceId === surfaceId) queueMicrotask(() => { if (root.isConnected) setExpanded(true); });
+  // 动作收尾的会话刷新会把这个视图整个换掉——换完再把焦点还回去
+  if (pendingFocus.has(surfaceId)) queueMicrotask(() => { if (root.isConnected) applyPendingFocus(); });
 
   return {
     node: root,
@@ -1086,6 +1143,7 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
       if (running === next) return;
       running = next;
       syncAll();
+      if (!next) restoreFocusAfterRun();
     },
     isBusy: () => running || busyIn(current) || !!isBusy?.(),
     setFlash(text, err = false) {

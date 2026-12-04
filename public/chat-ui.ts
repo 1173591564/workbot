@@ -873,9 +873,20 @@ export function applyAnnotations(container, anns, raw, onOpenSource) {
       const sup = el('sup', 'cite');
       sup.textContent = String(num);
       sup.title = c.title || c.url;
-      sup.addEventListener('click', (e) => {
+      // 角标是打开参考面板的入口，键盘也得能到、能按：
+      // 一个 tabindex=0 + Enter/Space 的按钮语义，读屏才会念出「打开参考来源 2」
+      sup.tabIndex = 0;
+      sup.setAttribute('role', 'button');
+      sup.setAttribute('aria-label', `打开参考来源 ${num}`);
+      const openIt = (e) => {
         e.stopPropagation();
         if (onOpenSource) onOpenSource(num);
+      };
+      sup.addEventListener('click', openIt);
+      sup.addEventListener('keydown', (e) => {
+        if (e.key !== 'Enter' && e.key !== ' ') return;
+        e.preventDefault();   // 空格不能滚页面
+        openIt(e);
       });
       const val = at.node.nodeValue;
       const cps = Array.from(val);

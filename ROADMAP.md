@@ -84,7 +84,7 @@ tsc --noEmit  →  npm run build  →  node --test tests/（装 chromium，断�
 | 项 | 为什么现在 | 做完的样子 | 量级 |
 | --- | --- | --- | --- |
 | 部署自检脚本 | 出问题的第一反应是「重启试试」，但真正常见的原因是环境（令牌、端口、data 目录权限、Node 版本） | **已完成**：`scripts/selfcheck.mjs`（`npm run selfcheck`）只读地查运行时/配置/端口三态/鉴权/局域网地址，`--json` 给 CI | 2h |
-| `strict` 渐进开启 | `tsconfig` 是 `strict: false` + `checkJs: true`，`any` 满街跑 | **部分完成**：5 个零成本严格项已开；`useUnknownInCatchVariables` 收到 0（`lib/errors.ts` / `public/errors.ts`）；`noImplicitAny` 装上**下行棘轮**（`scripts/check-strict.mjs` + `strict-baseline.json`，只许变少），当前 822 处待收 | 1–2 天（持续） |
+| `strict` 渐进开启 | `tsconfig` 是 `strict: false` + `checkJs: true`，`any` 满街跑 | **部分完成**：5 个零成本严格项已开；`useUnknownInCatchVariables` 收到 0（`lib/errors.ts` / `public/errors.ts`）；`noImplicitAny` 装上**下行棘轮**（`scripts/check-strict.mjs` + `strict-baseline.json`，只许变少），当前 788 处待收 | 1–2 天（持续） |
 | 安卓 APK 构建验证 | 上一轮我只能静态审阅 Java（沙箱没 SDK） | 本地/CI 跑 `gradle assembleDebug`，把 APK 装到真机过一遍验收清单 | 半天（**只能在有 SDK 的机器上做**） |
 | 错误可诊断 | 用户只会说「它报错了」，日志里没有关联字段 | **已完成**：每个响应带 `X-Request-Id`，界面显示「（编号 a1b2c3）」，日志一行 `[req a1b2c3] POST /api/chat → 400 原因`；已知错误不带栈、未知错误带栈 | 1 天 |
 
@@ -127,8 +127,14 @@ tsc --noEmit  →  npm run build  →  node --test tests/（装 chromium，断�
 - ~~首屏骨架~~ **已做**：`#messages` 里先放三行占位，主程序画出内容时自然替换（`public/index.html`）。
 - ~~无障碍~~ **部分做完**：状态行 `role=status aria-live=polite`、流式期间 `#messages aria-busy`、
   全局 `:focus-visible` 轮廓（`public/style.css`）、次要文字对比度按 WCAG 4.5 验过。
-- **还没做**：动态 options 重建时的焦点保持（代码在，测试没补）；
-  深度任务面板的读屏路径（面板打开后焦点该落在哪里，还没定）。
+- ~~动态 options 重建时的焦点~~ **已做**：动作执行期间控件和脚本岛一起只读（`disabled`
+  会把正在聚焦的元素踢给 `body`），所以要补的不是「重建时」而是「锁解除之后」——
+  `public/surface-renderer.ts` 按 `surfaceId` 记账最后落点，动作收尾那次会话刷新会把整块
+  工作台重挂（新节点、新视图），照样还原；选项组整组重建过就按 `value` 认人。
+  回归：`tests/surface-browser.test.mjs`（字段与按钮两条路径）。
+- ~~深度任务面板的读屏路径~~ **已做**：面板「关→开」时焦点落到当前标签，`Esc`/收起之后
+  回到把面板顶开的那个角标或入口卡（`public/panel.ts`）；角标补了 `tabindex`/`role=button`/
+  Enter·空格激活。回归：`tests/panel-browser.test.mjs`。
 
 ---
 

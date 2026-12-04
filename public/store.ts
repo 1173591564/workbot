@@ -81,6 +81,8 @@ export const state = {
     tab: string | null;      // 'references' | 'wb:<surfaceId>'
     focus: any;
     openWbs: Set<string>;
+    /** 打开面板时焦点在哪个元素上——关面板要还回去（键盘用户的来路） */
+    opener: HTMLElement | null;
   },                         // panel.js 装配时初始化（模块加载即赋真值）
 };
 

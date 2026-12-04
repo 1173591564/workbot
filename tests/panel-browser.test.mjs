@@ -82,6 +82,8 @@ test('panel tabs: workbench and references switch without rebuilding the surface
   await page.click('.surface-expand');
   await page.waitForSelector('.surface.is-expanded');
   await page.waitForSelector('#panelStrip:not([hidden])');
+  // 焦点跟着进面板——读屏用户得知道「内容换到下面这块去了」
+  assert.equal(await page.evaluate(() => document.activeElement?.matches('.panel-tab.is-active')), true, '展开工作台之后焦点要落在面板当前标签上');
   const tabs = await page.$$eval('.panel-tab', (els) => els.map((e) => ({ tab: e.dataset.tab, active: e.classList.contains('is-active') })));
   assert.equal(tabs.length, 2);
   assert.match(tabs[0].tab, /^wb:sf-/, '工作台标签是实例不是页型单例');
@@ -116,12 +118,13 @@ test('panel tabs: workbench and references switch without rebuilding the surface
   assert.equal(sameEl, true, '切换标签不许重建工作台 DOM(脚本岛存活性)');
   assert.equal(await page.inputValue('.s-field[data-path="/note"] textarea'), '我的草稿笔记');
 
-  // Esc 关整个面板
+  // Esc 关整个面板：焦点在面板里，收完之后要还给把面板顶开的那张入口卡
   await page.keyboard.press('Escape');
   await page.waitForFunction(() => {
     const strip = document.getElementById('panelStrip');
     return strip && strip.hidden && !document.querySelector('.surface.is-expanded');
   });
+  assert.equal(await page.evaluate(() => document.activeElement?.classList.contains('surface-expand')), true, 'Esc 收面板后焦点要回到入口卡，不能掉到 body');
   assert.deepEqual(errors, []);
 });
 
@@ -158,6 +161,16 @@ test('citation superscript opens the panel with the matching card highlighted', 
   await page.waitForSelector('.sources-trigger', { timeout: 30_000 });
   await page.waitForSelector('sup.cite');
 
+  // 角标是打开面板的入口:键盘也得能到、能按
+  const citeA11y = await page.evaluate(() => [...document.querySelectorAll('sup.cite')].map((s) => ({
+    tab: s.tabIndex,
+    role: s.getAttribute('role'),
+    label: s.getAttribute('aria-label'),
+  })));
+  assert.deepEqual(citeA11y.map((c) => c.tab), [0, 0], '角标要能 Tab 到');
+  assert.deepEqual(citeA11y.map((c) => c.role), ['button', 'button']);
+  assert.match(citeA11y[1].label, /打开参考来源 2/);
+
   // 点第二个角标 → 面板引用页打开,该回答的第 2 张卡片高亮
   const sups = await page.$$('sup.cite');
   assert.equal(sups.length >= 2, true, '两条引用都要上角标');
@@ -172,6 +185,27 @@ test('citation superscript opens the panel with the matching card highlighted', 
   assert.equal(hit.title, '来源二');
   const tabStates = await page.$$eval('.panel-tab', (els) => els.map((e) => ({ tab: e.dataset.tab, active: e.classList.contains('is-active') })));
   assert.deepEqual(tabStates, [{ tab: 'references', active: true }], '无工作台的会话只有引用标签');
+  // 焦点进了面板(标签条或引用页,视落点而定),不是留在正文里
+  assert.equal(await page.evaluate(() => {
+    const a = document.activeElement;
+    return !!a && (!!a.closest('#panelStrip') || !!a.closest('#panelRefs'));
+  }), true, '点角标打开面板后焦点要进面板');
+
+  // Esc 收面板 → 焦点回到那个角标;再用键盘 Enter 打开一次,同样要还
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => document.getElementById('panelStrip')?.hidden === true);
+  assert.equal(await page.evaluate((el) => document.activeElement === el, sups[1]), true, 'Esc 之后焦点要回到触发它的角标');
+
+  await sups[0].focus();
+  await page.keyboard.press('Enter');
+  await page.waitForSelector('#panelRefs:not([hidden])');
+  assert.equal(await page.evaluate(() => {
+    const a = document.activeElement;
+    return !!a && (!!a.closest('#panelStrip') || !!a.closest('#panelRefs'));
+  }), true, '键盘 Enter 也要能把焦点送进面板');
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => document.getElementById('panelStrip')?.hidden === true);
+  assert.equal(await page.evaluate((el) => document.activeElement === el, sups[0]), true, '键盘打开的那次 Esc 也要把焦点还给角标');
 
   // 抽屉已死:DOM 里不该再出现
   assert.equal(await page.evaluate(() => !!document.getElementById('sourcesDrawer')), false);

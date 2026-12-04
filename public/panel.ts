@@ -14,13 +14,13 @@
 import { state, el, hooks } from './store.js';
 import { extractSessionRefs } from './references.js';
 
-let strip = null;
-let refsBox = null;
-let tabBar = null;
-let plusMenu = null;
+let strip: HTMLElement | null = null;
+let refsBox: HTMLElement | null = null;
+let tabBar: HTMLElement | null = null;
+let plusMenu: HTMLElement | null = null;
 
 /* state.panel: { open, tab: 'references'|'wb:<surfaceId>'|null, focus, openWbs: Set } */
-if (!state.panel) state.panel = { open: false, tab: null, focus: null, openWbs: new Set() };
+if (!state.panel) state.panel = { open: false, tab: null, focus: null, openWbs: new Set(), opener: null };
 state.panel.openWbs ||= new Set();
 
 /* 程序化切换标签时会先收后扩工作台——hook 不能把这一收当成「用户关面板」 */
@@ -45,9 +45,10 @@ function ensureDom() {
   plusMenu.hidden = true;
   document.body.append(strip, refsBox, plusMenu);
   strip.addEventListener('click', (e) => {
+    if (!(e.target instanceof Element)) return;
     if (e.target.closest('.panel-plus')) { togglePlusMenu(); return; }
-    const tabBtn = e.target.closest('[data-tab]');
-    if (tabBtn) { activateTab(tabBtn.dataset.tab); return; }
+    const tabBtn = e.target.closest<HTMLElement>('[data-tab]');
+    if (tabBtn?.dataset.tab) { activateTab(tabBtn.dataset.tab); return; }
     if (e.target.closest('.panel-collapse')) closePanel();
   });
   document.addEventListener('click', (e) => {
@@ -94,6 +95,9 @@ function refsCount() {
 function renderStrip() {
   if (!state.panel.open) { strip.hidden = true; return; }
   strip.hidden = false;
+  // 整条 innerHTML 清空会销毁正在聚焦的那个按钮（流式回答期间 syncVisibility 一直跑），
+  // 键盘焦点就这么掉到 body 上了——先记住落点，重建完再放回去
+  const keep = stripFocusTarget();
   tabBar.innerHTML = '';
   const surfaces = sessionSurfaces();
   const tabs = [];
@@ -123,6 +127,23 @@ function renderStrip() {
   collapse.title = '收回聊天流（Esc）';
   collapse.innerHTML = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m14 6-6 6 6 6"/><path d="M20 4v16"/></svg>';
   tabBar.append(collapse);
+  if (keep) {
+    const back = keep.tab
+      ? tabBar.querySelector<HTMLElement>(`[data-tab="${CSS.escape(keep.tab)}"]`)
+      : tabBar.querySelector<HTMLElement>(`.${keep.cls}`);
+    back?.focus({ preventScroll: true });
+  }
+}
+
+/** 标签条上此刻的焦点落点：标签按钮按 data-tab 记，+ / 收起按类名记 */
+function stripFocusTarget(): { tab: string; cls?: undefined } | { cls: string; tab?: undefined } | null {
+  const active = document.activeElement;
+  if (!(active instanceof HTMLElement) || !tabBar?.contains(active)) return null;
+  const tab = active.closest<HTMLElement>('[data-tab]')?.dataset.tab;
+  if (tab) return { tab };
+  if (active.classList.contains('panel-plus')) return { cls: 'panel-plus' };
+  if (active.classList.contains('panel-collapse')) return { cls: 'panel-collapse' };
+  return null;
 }
 
 /** + 菜单：会话全部可开页面的清单——长会话里不用翻聊天记录找旧工作台 */
@@ -262,6 +283,8 @@ function expandWorkbench(surfaceId) {
 
 export function openPanel(tab = 'references', focus = null) {
   ensureDom();
+  const wasOpen = state.panel.open;
+  captureOpener();
   state.panel.open = true;
   state.panel.tab = tab;
   state.panel.focus = focus;
@@ -271,10 +294,41 @@ export function openPanel(tab = 'references', focus = null) {
     expandWorkbench(surfaceId);
   }
   syncVisibility();
+  // 只有真正的「关→开」才抢焦点：后台重画恢复展开态时也会走到这，
+  // 那时候用户正在工作台里打字，焦点一挪就等于打断他
+  if (!wasOpen) moveFocusIntoPanel();
+}
+
+/** 记住是谁把面板打开的：关掉之后焦点要回到那个角标/按钮上 */
+function captureOpener() {
+  if (state.panel.open) return;
+  const active = document.activeElement;
+  state.panel.opener = active instanceof HTMLElement && active !== document.body ? active : null;
+}
+
+/**
+ * 打开面板后把焦点送进去。读屏用户不知道「屏幕下半截换了内容」，
+ * 所以至少要落到当前标签页或收起按钮上，再用 Tab 往下走。
+ */
+function moveFocusIntoPanel() {
+  const target = tabBar?.querySelector<HTMLElement>('[data-tab].is-active')
+    || tabBar?.querySelector<HTMLElement>('.panel-collapse');
+  target?.focus({ preventScroll: true });
+}
+
+/** 焦点此刻是否在面板里（标签条或引用页）——决定 Esc 之后该不该把焦点还回去 */
+function isFocusInPanel() {
+  const active = document.activeElement;
+  if (!(active instanceof Node)) return false;
+  return !!strip?.contains(active) || !!refsBox?.contains(active);
 }
 
 export function closePanel() {
   if (!state.panel.open) return;
+  // 判定要抢在隐藏之前：hidden 一落地，面板里的焦点已经被浏览器丢给 body
+  const hadFocus = isFocusInPanel();
+  const opener = state.panel.opener;
+  state.panel.opener = null;
   state.panel.open = false;
   state.panel.tab = null;
   switching = true;
@@ -283,7 +337,18 @@ export function closePanel() {
   } finally {
     switching = false;
   }
+  finishClose(hadFocus, opener);
+}
+
+/**
+ * 关面板的公共收尾。焦点还原只做一件事：把焦点还给「把面板顶开的那个元素」，
+ * 而且只在焦点确实落在面板里的时候——用户在输入框里按 Esc 想收面板时
+ * 焦点必须留在原地，否则收面板反而是把人从输入框里踢出来。
+ * 元素可能已经被重画换掉了（isConnected 为假），那就不抢。
+ */
+function finishClose(hadFocus: boolean, opener: HTMLElement | null) {
   syncVisibility();
+  if (hadFocus && opener?.isConnected) opener.focus({ preventScroll: true });
 }
 
 export function activateTab(tab, focus = null) {
@@ -331,19 +396,26 @@ export function initPanel() {
         }
       }
       const wasOpen = state.panel.open;
+      if (!wasOpen) captureOpener();
       state.panel.open = true;
       state.panel.openWbs.add(surfaceId);
       if (!restored) state.panel.tab = `wb:${surfaceId}`;
       else if (!wasOpen || !state.panel.tab) state.panel.tab ||= `wb:${surfaceId}`;
       syncVisibility();
+      // 从入口卡把面板顶开也是一次「关→开」：焦点跟着进面板；
+      // restored 是后台重画后自动恢复展开，不是用户手势，绝不挪焦点
+      if (!wasOpen && !restored) moveFocusIntoPanel();
       return;
     }
     if (switching) return;   // 程序化切换/关面板的中间态,不是用户手势
     // 工作台被用户收回 = 关面板（引用页没有独立存在的形态——它是面板的一个标签）
     if (state.panel.open) {
+      const hadFocus = isFocusInPanel();
+      const opener = state.panel.opener;
+      state.panel.opener = null;
       state.panel.open = false;
       state.panel.tab = null;
-      syncVisibility();
+      finishClose(hadFocus, opener);
     }
   };
 }

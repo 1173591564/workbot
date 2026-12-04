@@ -1483,6 +1483,11 @@ sup.cite {
   user-select: none;
 }
 sup.cite:hover { background: color-mix(in srgb, var(--accent) 24%, transparent); }
+sup.cite:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  background: color-mix(in srgb, var(--accent) 24%, transparent);
+}
 
 /* ============ 来源入口与右侧抽屉 ============ */
 .sources-trigger {
