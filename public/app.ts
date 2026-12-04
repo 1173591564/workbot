@@ -14,6 +14,7 @@ import {
   scrollToBottom,
   applyAccurateCV,
   syncJumpLatest,
+  isNarrowViewport,
 } from './layout.js';
 import {
   loadSessions,
@@ -268,7 +269,7 @@ function bindEvents() {
   /* 侧栏折叠 / 展开 */
   /** expanded: true 展开 / false 收起 / 不传则切换 */
   function toggleSidebar(expanded?) {
-    if (window.innerWidth <= 820) {
+    if (isNarrowViewport()) {
       els.app.classList.toggle('mobile-open', expanded === undefined ? undefined : expanded);
       return;
     }
@@ -354,9 +355,9 @@ function bindEvents() {
   document.addEventListener('touchcancel', () => { edgeSwipe = null; }, { passive: true });
 
   // 视口跨过断点时清理移动端专属状态，避免残留遮罩
-  let wasNarrow = window.innerWidth <= 820;
+  let wasNarrow = isNarrowViewport();
   window.addEventListener('resize', () => {
-    const narrow = window.innerWidth <= 820;
+    const narrow = isNarrowViewport();
     if (wasNarrow !== narrow) {
       els.app.classList.remove('mobile-open');
       els.app.classList.toggle('collapsed', LS.get('collapsed', false));

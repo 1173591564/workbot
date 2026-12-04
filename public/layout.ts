@@ -1,6 +1,20 @@
 /* 滚动、发送键、content-visibility 高度缓存。 */
 import { state, els, ui } from './store.js';
 
+/**
+ * 什么时候算「窄屏」（侧栏要变成浮层，而不是常驻一列）。
+ *
+ * 只看宽度是不够的：手机横过来是 844×390，宽度过了 820 的阈值，于是被当成桌面——
+ * 侧栏常驻 252px 占掉三成宽度，正文只剩一小条，纵向还挤。
+ * 所以补一条「屏幕很矮」的判断，CSS 里用的是同一个查询串（别各写各的，
+ * 两边一旦不一致，就会出「JS 以为在展开、CSS 以为在浮层」的错位）。
+ */
+export const NARROW_QUERY = '(max-width: 820px), (max-height: 520px)';
+
+export function isNarrowViewport(): boolean {
+  return typeof matchMedia === 'function' ? matchMedia(NARROW_QUERY).matches : false;
+}
+
 const cvHeights = {};
 let cvWidth = 0;
 export function applyAccurateCV() {
@@ -30,6 +44,9 @@ export function applyAccurateCV() {
 /** 给每条消息挂上「同一位置有几个版本」的切换器 */
 
 export function updateSendState() {
+  // 流式期间告诉读屏器「这块在变，先别念」——结束再放开，
+  // 否则逐字插播会把整段回答念成噪音
+  els.messages.setAttribute('aria-busy', state.streaming ? 'true' : 'false');
   const has = els.input.value.trim().length > 0 || state.attachments.some((f) => f.fileId && !f.error);
   (els.btnSend as HTMLButtonElement).disabled = state.streaming ? false : !has;
   els.btnSend.classList.toggle('stop', state.streaming);

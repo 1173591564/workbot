@@ -133,7 +133,16 @@
     </header>
 
     <div class="chat-scroll" id="scroll">
-      <div class="chat-inner" id="messages"></div>
+      <!-- aria-busy 由渲染层在流式期间置 true：读屏器会等一段说完再念，而不是逐字插播 -->
+      <div class="chat-inner" id="messages" aria-live="off">
+        <!-- 模块加载完之前先给个骨架：远端页面在慢网络下会白屏一两秒，
+             白屏最容易被当成「卡死了」而重新点一次。首条消息渲染时自然被清掉。 -->
+        <div class="boot-skeleton" aria-hidden="true">
+          <span class="boot-line w-40"></span>
+          <span class="boot-line w-70"></span>
+          <span class="boot-line w-55"></span>
+        </div>
+      </div>
     </div>
 
     <div class="composer-wrap">
@@ -209,7 +218,9 @@
         </div>
       </div>
       <div class="composer-hint">
-        <span id="hintText">内容由 AI 生成，请注意核实</span>
+        <!-- aria-live：读屏用户也要知道「正在生成 / 已停止 / 任务在服务端继续」这些状态变化。
+             只在这一行做，不要给流式正文加 aria-live——每来一个字念一次是灾难。 -->
+        <span id="hintText" role="status" aria-live="polite">内容由 AI 生成，请注意核实</span>
         <span class="spacer"></span>
         <span id="usageText"></span>
       </div>
