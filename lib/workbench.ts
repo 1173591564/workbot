@@ -150,6 +150,8 @@ function componentOutline(components) {
     if (c.action) bits.push(`action=${c.action}`);
     if (c.type === 'Script') {
       bits.push(`edits=[${c.edits.join(',')}]`);
+      // reads 一并给模型看：它打补丁时要判断「这条路径岛读不读得到」
+      if (Array.isArray(c.reads) && c.reads.length) bits.push(`reads=[${c.reads.join(',')}]`);
       if (c.actions) bits.push(`actions=[${Object.keys(c.actions).join(',')}]`);
     }
     if (c.children) bits.push(`children=[${c.children.join(',')}]`);

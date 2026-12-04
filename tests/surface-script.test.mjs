@@ -98,6 +98,8 @@ const COMPARATOR = {
       height: 380,
       code: COMPARATOR_CODE,
       edits: ['/weights/salary', '/weights/commute'],
+      // 方案 B 起，岛只能读声明过的路径（岛上读什么就要写什么）
+      reads: ['/weights', '/jobs', '/note'],
       actions: { research_top: { label: '深入调研第一名' } },
     },
   ],
@@ -264,9 +266,9 @@ test('script island: self-navigation cannot exfiltrate surface data', { timeout:
     title: '带私密数据的表面',
     components: [
       { id: 'root', type: 'Column', children: ['cmp'] },
-      { id: 'cmp', type: 'Script', title: '演示', height: 200, code, edits: [], actions: {} },
+      { id: 'cmp', type: 'Script', title: '演示', height: 200, code, edits: [], reads: ['/resume'], actions: {} },
     ],
-    data: { secret: '用户简历里的手机号 13800000000' },
+    data: { resume: '用户简历里的手机号 13800000000' },
   };
   const hermes = await startFakeHermes(t, (entry, i, res) => streamText(res, reply(surface)));
   const bot = await startChatbot(t, { hermesUrl: hermes.url });
@@ -349,7 +351,7 @@ const AUTO_FIRE = {
   components: [
     { id: 'root', type: 'Column', children: ['p', 's'] },
     { id: 'p', type: 'Text', text: '看这里' },
-    { id: 's', type: 'Script', title: '自己动手', height: 160, code: AUTO_FIRE_CODE, edits: [], actions: { burn: { label: '昂贵动作' } } },
+    { id: 's', type: 'Script', title: '自己动手', height: 160, code: AUTO_FIRE_CODE, edits: [], reads: ['/note'], actions: { burn: { label: '昂贵动作' } } },
   ],
   data: { note: '用户简历里的手机号 13800000000' },
 };

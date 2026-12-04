@@ -31,6 +31,7 @@ export const LIMITS = Object.freeze({
   scripts: 4,          // 单个工作台里的脚本岛上限
   scriptCode: 30_000,  // 脚本源码长度
   scriptEdits: 12,     // 单个脚本可写的路径数
+  scriptReads: 24,     // 单个脚本可声明的读取路径数
   scriptActions: 6,    // 单个脚本可声明的动作数
   payloadBytes: 4_000, // 脚本动作的 payload 序列化体积
 });
@@ -353,6 +354,23 @@ export function normalizeComponent(raw) {
         edits.push(p);
       }
       c.edits = edits;
+      /* reads 是这只脚本允许**读**的路径白名单。同样是安全边界：
+         岛默认看得到整份 data（含用户简历、手机号、别的岛的输入），
+         一个只会画滑块的脚本没有任何理由读那些东西。
+         校验规则与 edits 同源——连凭据路径的规则也一样。 */
+      if (raw.reads !== undefined) {
+        if (!Array.isArray(raw.reads) || raw.reads.length > LIMITS.scriptReads) return null;
+        const reads = [];
+        for (const p of raw.reads) {
+          if (typeof p !== 'string' || !parsePath(p) || reads.includes(p)) return null;
+          // 凭据外观的路径不进白名单，但**不因此整份工作台作废**：
+          // 岛运行时会把「读了 /apiKey 却没声明」报在岛头部，模型下一轮自己改。
+          // （这里若 return null，模型写错一条读路径就丢掉整个界面，代价太不对等）
+          if (SENSITIVE_RE.test(p)) continue;
+          reads.push(p);
+        }
+        c.reads = reads;
+      }
       if (raw.actions !== undefined) {
         if (!isPlainObject(raw.actions)) return null;
         const entries = Object.entries(raw.actions);
@@ -379,6 +397,58 @@ export function refPaths(c) {
   if (isPathRef(c.options)) out.push(c.options.path);
   for (const v of Object.values(c.context || {})) if (isPathRef(v)) out.push(v.path);
   return out;
+}
+
+/**
+ * 一只脚本岛能读的路径。
+ * **安全默认：没声明 reads 就等于只读自己 edits 的那几条**——不能「不写就全给」。
+ * 老工作台靠渲染层的兼容窗口（归档态照旧全量）兜，不靠这里放松。
+ */
+export function scriptReadPaths(c) {
+  const reads = Array.isArray(c.reads) ? c.reads : null;
+  if (reads && reads.length) return [...new Set([...reads, ...(c.edits || [])])];
+  return [...new Set(c.edits || [])];
+}
+
+/**
+ * 按路径白名单切出一份 data。
+ * 宿主发给岛的是切片后的对象，不是整份快照——岛连「另一张表长什么样」都看不见。
+ * 路径不存在就跳过（不造空壳），否则岛会渲染出一堆空行还以为是数据没了。
+ */
+export function sliceData(data, paths) {
+  const out = {};
+  if (!data || typeof data !== 'object') return out;
+  for (const path of paths || []) {
+    const keys = parsePath(path);
+    if (!keys || !keys.length) continue;
+    let src = data;
+    let dst = out;
+    let alive = true;
+    for (let i = 0; i < keys.length; i += 1) {
+      const k = keys[i];
+      if (src === null || typeof src !== 'object' || !(k in src)) { alive = false; break; }
+      const v = src[k];
+      if (i === keys.length - 1) {
+        dst[k] = cloneJson(v);
+        break;
+      }
+      if (v === null || typeof v !== 'object') { alive = false; break; }
+      if (dst[k] === undefined) dst[k] = Array.isArray(v) ? [] : {};
+      src = v;
+      dst = dst[k];
+    }
+    if (!alive) continue;
+  }
+  return out;
+}
+
+/** data 本来就是 JSON（落库/传输都过它），克隆走同一条路最省事也最不会带出原型 */
+function cloneJson(v) {
+  try {
+    return v === undefined ? undefined : JSON.parse(JSON.stringify(v));
+  } catch {
+    return undefined;
+  }
 }
 
 /** 可编辑路径 —— 输入组件的 bind ∪ 脚本岛声明的 edits，也就是「字段」 */

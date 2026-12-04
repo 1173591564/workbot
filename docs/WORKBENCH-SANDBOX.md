@@ -90,7 +90,7 @@ runSurfaceAction → Hermes（agent 真的开始跑，花钱、真的动服务�
 **这不是理论**：`tests/surface-script.test.mjs` 现有的用例里，岛能在 `onState` 里自由读写——
 只差把 `setDraft` 换成 `fireAction`。
 
-### G2（高）数据全量下发 —— 没有最小权限
+### G2（高）数据全量下发 —— 没有最小权限（✅ 已修，方案 B）
 
 **代码**：`sendState()` 里 `data: ctx.getData()`，外加 `draftPaths: Object.keys(ctx.getDrafts())`。
 `Script` 契约只有 `edits`（写路径），**没有读路径声明**。
@@ -98,6 +98,10 @@ runSurfaceAction → Hermes（agent 真的开始跑，花钱、真的动服务�
 **后果**：一个声明只改 `/weights/salary` 的岛，能读到整份 `data`（简历、手机号、财务数字……）。
 我在探针里放的 `data: { secret: '用户简历里的手机号 13800000000' }` 岛侧可读。
 同一页面上有多个工作台组件时，任意一个岛都能看到全部字段。
+
+**已修（2026-12，方案 B）**：`Script` 新增 `reads?: string[]`，宿主只发 `slice(data, reads ∪ edits)`；
+没声明 `reads` 时读路径 = `edits`（安全默认）。岛读了没声明的键会在岛头部报
+「读取 xxx：未在 Script.reads 里声明」，模型下一轮自己补。`WORKBENCH_SCRIPT_READS=legacy` 可一键退回全量。
 
 ### G3（中）`navigate-to` 是空文，防线其实在 sandbox flags
 
@@ -184,7 +188,7 @@ CSP `navigate-to` 从来没有浏览器实现（规范已移除）。现在导�
 是一个**自激循环**（实测会把 Hermes 一路打下去、界面持续重排）。确认条恰好把它掐掉了；
 这也是默认值不该是 `auto` 的理由。
 
-### B（推荐 A 之后做，1 天）按声明最小下发
+### B（**已落地 2026-12**）按声明最小下发
 
 1. `Script` 组件加 `reads?: string[]`（与 `edits` 同级、同语法）。
 2. 宿主 `sendState` 只发 `slice(data, reads ∪ edits)`，`draftPaths` 同理过滤。
@@ -195,6 +199,26 @@ CSP `navigate-to` 从来没有浏览器实现（规范已移除）。现在导�
 
 > 破坏性提示：这一条会让**现有的岛**（比如测试里的权重比较器，读的是整个 `/weights`）拿不到数据，
 > 必须同时改提示词 + 给老数据兼容窗口，否则线上会出现"岛空白"。
+
+**落地记录（2026-12）**
+
+| 计划项 | 实际做法 |
+| --- | --- |
+| `reads?: string[]` | `public/surface-contract.ts`：与 `edits` 同源校验（合法路径、去重、≤24 条）。凭据外观的路径**丢一条**而不是整份工作台作废——模型写错一条读路径不该丢掉整个界面 |
+| 最小下发 | `sliceData()` + `scriptReadPaths()`（纯函数，单元测试覆盖）；宿主 `sendState` 发切片，深拷贝，岛改自己的副本不串到宿主 |
+| 安全默认 | 没声明 `reads` → 读路径 = `edits`。不是「不写就全给」 |
+| 岛内自诊断 | 岛的壳里用 Proxy 盯顶层键，读到切片里没有的键就 `post({type:'reads'})`，宿主写在岛头部：「读取 /jobs：未在 Script.reads 里声明，已按空值处理」 |
+| 提示词 | `lib/surface-hints.ts` 写明「state.data 里只有你在 reads 和 edits 里声明过的路径」，并给了 `/weights` / `/jobs/0/company` 两种写法示例；组件清单（动作轮）也带上 `reads=[...]` 给模型看 |
+| 兼容窗口 | 归档/冻结的工作台（`status !== 'active'`）照旧全量——它们不会被再次编辑，属于历史遗留；活动工作台一律严格 |
+| 开关 | `WORKBENCH_SCRIPT_READS=legacy` → 退回整份 data（应急），`/api/config` 下发 `scriptReads` |
+
+**踩到的两个坑（都记在代码注释里）**
+
+1. 测试里那套权重比较器一开始就空白了——正是文档预言的破坏面。改动方式很朴素：给岛补声明
+   `reads: ['/weights','/jobs','/note']`，和提示词现在要求的一模一样。四条既有用例因此改为带声明。
+2. `addInitScript` 会注入**每一个** frame，包括沙箱岛；岛没有 `allow-same-origin`，
+   注入的 `localStorage.setItem` 必然抛 `SecurityError`。这是测试脚手架噪音，不是产品问题——
+   新测试里显式忽略这条，别去「修」它。
 
 ### D（可选，长期）激活票据 / 独立源
 
@@ -215,7 +239,9 @@ CSP `navigate-to` 从来没有浏览器实现（规范已移除）。现在导�
 | G1 ✅ | 岛在 `onState` 里 `fireAction` → 宿主**不**发请求，而是出现确认条 | `tests/surface-script.test.mjs`：脚本自触发的动作不会直连 Hermes |
 | G1 ✅ | 「忽略」后同一岛不再弹 | 同上：点忽略后确认条消失且不再出现 |
 | G1 ✅ | `auto` 开关可退回旧行为 | 同上：`WORKBENCH_SCRIPT_ACTIONS=auto`
-| G2 | 未声明 `reads` 的路径读不到 | 单元测试（`sliceData`）+ 浏览器测试（岛里报告 `state.data.keys`） |
+| G2 ✅ | 未声明 `reads` 的路径读不到 | `tests/surface-reads.test.mjs`：`sliceData` 单元测试 + 岛里 `Object.keys(state.data)` + 读未声明键时头部报错 |
+| G2 ✅ | 没声明 reads 时只能读自己的 edits | 同上：`scriptReadPaths` 用例 |
+| G2 ✅ | `legacy` 开关可退回全量 | 同上：`WORKBENCH_SCRIPT_READS=legacy` |
 | G3/G4 | 六条通道 0 请求、越权访问被拒、影子绕过仍无收益 | `tests/island-sandbox.test.mjs`（已有） |
 | G6 | 高频 `setDraft` 被限流 | 浏览器测试：循环 100 次，断言写入次数 ≤ 上限 |
 
@@ -227,7 +253,7 @@ CSP `navigate-to` 从来没有浏览器实现（规范已移除）。现在导�
 | --- | --- | --- |
 | C（已做） | 0.5 天 | 无 |
 | A（确认条 + 限流）✅ 已落地 | 0.5 天（实际） | **行为变更**：交互从「脚本点了就跑」变成「要点确认」。开关可退回 |
-| B（最小下发） | 1 天 | 现存岛可能拿不到数据；必须同时改提示词 + 兼容窗口 |
+| B（最小下发）✅ 已落地 | 0.5 天（实际） | 现存岛拿不到数据——已用「提示词 + 岛内自诊断 + 归档态兼容窗口 + legacy 开关」兜住 |
 | D（票据/独立源） | 2–3 天 | 协议变更，收益主要在 C 类攻击者 |
 
 **回滚**：A/B 都有开关（`WORKBENCH_SCRIPT_ACTIONS`、`WORKBENCH_SCRIPT_READS`），出问题一键退回旧行为，

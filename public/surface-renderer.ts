@@ -9,7 +9,7 @@
  *   - 组件结构没变时只同步值，不重建 DOM——用户正在打字时焦点和光标不受影响。
  *   - 桌面浏览器与安卓 WebView 共用这一份（localStorage 已开启，草稿可用）。
  */
-import { formatValue, getPath, isPathRef, setPath, validValue, LIMITS } from './surface-contract.js';
+import { formatValue, getPath, isPathRef, scriptReadPaths, setPath, sliceData, validValue, LIMITS } from './surface-contract.js';
 import { hooks, state } from './store.js';
 
 const el = <K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: string): HTMLElementTagNameMap[K] => {
@@ -312,13 +312,39 @@ th{color:var(--text-dim);font-weight:500;font-size:12.5px}
     if (d.type === 'exec') {
       try { runGuest(d.code); } catch (err) { fail(err); }
     } else if (d.type === 'state') {
-      last = d;
+      var view = d;
+      if (d.meta && d.meta.readsLimited) view = guarded(d);
+      last = view;
       if (d.theme) document.documentElement.setAttribute('data-theme', d.theme);
       for (var i = 0; i < handlers.length; i++) {
-        try { handlers[i](d); } catch (err) { fail(err); }
+        try { handlers[i](view); } catch (err) { fail(err); }
       }
     }
   });
+  /* 只下发了切片时，脚本读一个没声明的键会拿到 undefined——界面上就是「少了一块」，
+     而且完全看不出原因。这里把这种读法报给宿主，宿主写在岛头部：
+     「读了 /jobs：未在 Script.reads 里声明」。不拦、不抛，只让它自己说出来。 */
+  function guarded(d) {
+    var allowed = (d.meta && d.meta.reads) || [];
+    var warned = {};
+    var data = new Proxy(d.data || {}, {
+      get: function (t, k) {
+        if (typeof k === 'string' && !(k in t) && !warned[k]) {
+          var covered = false;
+          for (var i = 0; i < allowed.length; i++) {
+            var p = allowed[i];
+            if (p === '/' + k || p.indexOf('/' + k + '/') === 0) { covered = true; break; }
+          }
+          if (!covered) { warned[k] = 1; post({ type: 'reads', path: '/' + k }); }
+        }
+        return t[k];
+      }
+    });
+    var out = {};
+    for (var key in d) if (Object.prototype.hasOwnProperty.call(d, key)) out[key] = d[key];
+    out.data = data;
+    return out;
+  }
   function trapNav() { post({ type: 'escape' }); }
   if (window.navigation && navigation.addEventListener) {
     navigation.addEventListener('navigate', function (e) {
@@ -414,6 +440,23 @@ function createScriptIsland(c, ctx) {
     if (dead || !frame.contentWindow) return;
     frame.contentWindow.postMessage({ source: 'wb-host', ...msg }, '*');
   };
+  /* 岛看到的数据：只发它在 reads ∪ edits 里声明过的那几条路径。
+     整份 data 发给一只只会画滑块的脚本，等于把用户简历、别的岛的输入一起交出去——
+     最小权限在这里不是洁癖，是「模型写的代码」这四个字本身决定的。 */
+  const readsMode = () => (state.config?.scriptReads === 'legacy' ? 'legacy' : 'strict');
+  const islandPaths = () => scriptReadPaths(c as { reads?: string[]; edits: string[] });
+  const islandData = () => {
+    if (readsMode() === 'legacy') return ctx.getData();
+    // 兼容窗口：归档/冻结的老工作台照旧给全量（它们的 reads 是历史遗留的空），
+    // 但新建的工作台一律走严格模式——提示词已经要求声明 reads
+    if (ctx.getSnapshot().status !== 'active') return ctx.getData();
+    return sliceData(ctx.getData(), islandPaths());
+  };
+  const islandMeta = () => ({
+    readsLimited: readsMode() !== 'legacy' && ctx.getSnapshot().status === 'active',
+    reads: readsMode() === 'legacy' ? null : islandPaths(),
+  });
+
   const sendState = () => {
     // 还没挂进文档时什么都别发，但绝不能顺手把自己从登记表删掉：
     // 视图构造期就会先 syncAll 一次（那时节点还没插入），删掉之后这一代岛
@@ -422,7 +465,8 @@ function createScriptIsland(c, ctx) {
     liveIslandSyncs.add(sendState);
     post({
       type: 'state',
-      data: ctx.getData(),
+      data: islandData(),
+      meta: islandMeta(),
       draftPaths: Object.keys(ctx.getDrafts()),
       revision: ctx.getSnapshot().revision,
       readonly: ctx.getSnapshot().status !== 'active' || ctx.isBusy(),
@@ -486,6 +530,11 @@ function createScriptIsland(c, ctx) {
       });
     } else if (d.type === 'resize') {
       if (Number.isFinite(d.height)) frame.style.height = `${Math.min(900, Math.max(120, Math.round(d.height)))}px`;
+    } else if (d.type === 'reads') {
+      // 岛读了没声明的路径：不弄死它，只在头部说清楚，模型下一轮自己补声明
+      head.hidden = false;
+      errLine.hidden = false;
+      errLine.textContent = `脚本读了 ${String(d.path || '').slice(0, 60)}：未在 Script.reads 里声明，已按空值处理`;
     } else if (d.type === 'error') {
       head.hidden = false;
       errLine.hidden = false;

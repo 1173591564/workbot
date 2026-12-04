@@ -16,6 +16,10 @@ export const WORKBENCH_ENABLED = process.env.WORKBENCH !== '0';
    就授权了 agent 跑一轮真实动作」。WORKBENCH_SCRIPT_ACTIONS=auto 可退回旧行为（应急开关）。 */
 export const SCRIPT_ACTIONS_MODE = process.env.WORKBENCH_SCRIPT_ACTIONS === 'auto' ? 'auto' : 'confirm';
 
+/* 岛能读多少数据：strict = 只发 Script.reads ∪ edits 的那几条路径；
+   legacy = 旧行为（整份 data），留着给「线上突然一片空白」时的应急开关。 */
+export const SCRIPT_READS_MODE = process.env.WORKBENCH_SCRIPT_READS === 'legacy' ? 'legacy' : 'strict';
+
 /* 聊天轮：会话里已经有活跃工作台时，先说「别重画、别打补丁」，再附上开新工作台的协议。
    补丁规则只在动作轮给——聊天轮里模型看不到工作台当前状态，补丁也无从谈起；
    而且工作台只能被动作轮更新，否则会绕过版本与冲突规则。 */
@@ -64,7 +68,7 @@ export const SURFACE_HINT_OPEN_SCRIPTS = `
 
 脚本岛（需要本地即时交互时）
 声明式组件只能收集输入，不会「动」：拖滑块实时重排、点筛选立即过滤、可视化对比这类需要本地逻辑的界面，用脚本岛：
-{"id","type":"Script","title"?,"height"?（像素,默认320）,"code":js字符串,"edits":["/可写路径"],"actions"?{"snake_case名":{"label":"按钮文字"}}}
+{"id","type":"Script","title"?,"height"?（像素,默认320）,"code":js字符串,"edits":["/可写路径"],"reads":["/要读的路径"],"actions"?{"snake_case名":{"label":"按钮文字"}}}
 - code 在隔离沙箱里运行：opaque origin、禁止网络与表单、导航会被宿主掐掉；碰不到页面存储与其它部分。不要依赖外链。
 - 视觉纪律：沙箱已内置宿主的设计令牌（CSS 变量）和原生控件样式，界面生来融入聊天界面——
   · 颜色只用变量：--surface/--surface-2（卡片底色）、--line/--line-soft（边框）、--text/--text-dim（文字）、--accent/--accent-soft（主色，只给主要操作和选中态）、--ok/--err（只表达真实状态）；亮暗主题自动适配，不要自己发明色板，尤其不要深蓝/暗黑底。
@@ -74,6 +78,8 @@ export const SURFACE_HINT_OPEN_SCRIPTS = `
 - 通过预置的 wb 对象交互：
   wb.onState(fn) —— 每次状态变化调用 fn({data, draftPaths, revision, readonly})；data 是「服务端+用户草稿」合并后的完整数据。注册时如果已有状态会立刻调用一次。
   wb.setDraft(path, value) —— 写本地草稿（等价于用户在输入框打字，不出设备）。path 必须在 edits 里声明过，否则被丢弃。用户在你的界面里做的每个有意义的选择都要写成草稿，否则刷新、动作执行后状态会丢。
+state.data 里**只有你在 reads 和 edits 里声明过的路径**。没声明的一律读不到（读到的值是 undefined，岛会报「未在 reads 里声明」）。凡是出现在 wb.onState 回调里要读的 data 路径都要写进 reads——漏一条你的界面就会缺一块。
+比如要读整个 /weights 和 /jobs 就在 reads 里写 ["/weights","/jobs"]；只读某一项的字段写具体路径（["/jobs/0/company"]）。
   wb.fireAction(name, payload?) —— 请求 Hermes 执行动作。name 必须在 actions 里声明。payload 是自由 JSON（≤4KB），原样转述给 Hermes。
     · 注意：脚本发起的动作**不会立刻执行**，宿主会弹一条确认条，用户按「允许执行」才真正交给 Hermes。
       所以不要写「打开就自动 fireAction」的界面——那种设计只会让用户看到一个又一个确认框；
@@ -82,7 +88,7 @@ export const SURFACE_HINT_OPEN_SCRIPTS = `
 - 界面自己建在 document.body 里。第一帧先画出骨架，再等 wb.onState。
 - readonly 为 true 时（动作执行中或已归档）把交互控件禁用。
 - 脚本岛的界面元素不需要也不应该重复声明式组件已经做好的事：纯收集输入用声明式，需要计算/联动/可视化才用脚本岛。
-- 上限：4 个脚本岛、code ≤30000 字符、edits ≤12 条、每个岛 actions ≤6 个。`;
+- 上限：4 个脚本岛、code ≤30000 字符、edits ≤12 条、reads ≤24 条、每个岛 actions ≤6 个。`;
 
 export const SURFACE_HINT_PATCH = `
 

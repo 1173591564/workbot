@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { SCRIPT_ACTIONS_MODE } from './surface-hints.js';
+import { SCRIPT_ACTIONS_MODE, SCRIPT_READS_MODE } from './surface-hints.js';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const DATA_DIR = path.join(ROOT, 'data');
@@ -134,6 +134,8 @@ export function publicConfig() {
     systemPrompt: current.systemPrompt,
     // 脚本岛动作的确认策略（confirm/auto）——前端据此决定是否弹确认条
     scriptActions: SCRIPT_ACTIONS_MODE,
+    // 脚本岛能读多少数据（strict = 只发 reads ∪ edits；legacy = 整份 data）
+    scriptReads: SCRIPT_READS_MODE,
   };
 }
 

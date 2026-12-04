@@ -78,7 +78,9 @@ tsc --noEmit  →  npm run build  →  node --test tests/（装 chromium，断�
    **A（脚本动作改确认条）已落地**：岛自触发的动作不再直连 Hermes，用户按「允许执行」才转发；
    顺带发现 `auto` 模式下「自触发 → 新快照 → 重建岛 → 再自触发」是自激循环，确认条把它一并掐掉。
    边界现状已用 `tests/island-sandbox.test.mjs` 钉住（外泄通道 0 请求、越权访问被拒）。
-   **仍待做**：B（`reads` 最小下发，需配提示词与兼容窗口）、D（激活票据 / 独立 origin）。→ B 1 天
+   **B（`reads` 最小下发）也已落地**：岛只拿到 `reads ∪ edits` 声明过的路径，没声明就只读 `edits`；
+   读了没声明的键会在岛头部说出来，`WORKBENCH_SCRIPT_READS=legacy` 可一键退回。→ 0.5 天（实际）
+   **仍待做**：D（激活票据 / 独立 origin，可选，长期）。
 2. **快速通道没有会话级互斥**。并发两条发送能造出 `user → user` 链，`siblingsOf` 的角色检查认不出来，
    历史会坏。修法明确：会话级 turn-lock（服务端 409 + 前端排队）或乐观并发（期望 leafId）。
    → 1–2 天
@@ -113,7 +115,7 @@ tsc --noEmit  →  npm run build  →  node --test tests/（装 chromium，断�
         ↓
 L3 数据备份 UI + 会话搜索            ← 用户能立刻感知，风险低【已完成】
         ↓
-L2-1 脚本岛边界（先出设计文档）      ← 唯一「出事就不是 bug 而是事故」的一条
+L2-1 脚本岛边界（A + B 已完成）      ← 唯一「出事就不是 bug 而是事故」的一条【A/B 已落地】
         ↓
 L2-2 快速通道互斥 → L2-3 偏移漂移    ← 数据正确性
         ↓
