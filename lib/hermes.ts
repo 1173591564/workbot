@@ -44,8 +44,8 @@ export function browserPreviewEnabled() {
   return hermesConfigured() && process.env.HERMES_BROWSER_PREVIEW === '1';
 }
 
-async function readBrowserPreview(response) {
-  const chunks = [];
+async function readBrowserPreview(response: any) {
+  const chunks: Buffer[] = [];
   let bytes = 0;
   for await (const chunk of response.body) {
     bytes += chunk.length;
@@ -56,9 +56,9 @@ async function readBrowserPreview(response) {
   const { choices, usage } = JSON.parse(Buffer.concat(chunks).toString('utf8'));
   const choice = choices?.[0];
   if (typeof choice?.message?.content !== 'string') throw new HermesError('Hermes 没有返回截图结果');
-  let image = null;
+  let image: string | null = null;
   const content = choice.message.content
-    .replace(/!\[image\]\(data:([^)\r\n]*)\)/g, (_, data) => {
+    .replace(/!\[image\]\(data:([^)\r\n]*)\)/g, (_m: string, data: string) => {
       const match = /^image\/png;base64,([A-Za-z0-9+/]+={0,2})$/.exec(data);
       if (!image && match) {
         const png = Buffer.from(match[1], 'base64');
@@ -79,7 +79,7 @@ async function readBrowserPreview(response) {
 }
 
 /* hermes 的 label 常带整段代码/命令原文——单行化并截断,工具卡才不会爆炸 */
-function shortLabel(evt) {
+function shortLabel(evt: any): string {
   const raw = String(evt.label || evt.tool || '').replace(/\s+/g, ' ').trim();
   return raw.length > 72 ? raw.slice(0, 72) + '…' : raw || evt.tool;
 }
@@ -98,7 +98,19 @@ export class HermesError extends Error {
  * 发一轮深度对话。text 只含本轮新提问；hermes 侧自己接续历史。
  * hermesSessionId: cb-<chatbot会话id>,首轮即创建,后续同 id 续跑。
  */
-export async function chatDeep({ text, hermesSessionId, signal, emit, browserPreview = false }) {
+export async function chatDeep({
+  text,
+  hermesSessionId,
+  signal,
+  emit,
+  browserPreview = false,
+}: {
+  text: string;
+  hermesSessionId: string;
+  signal?: AbortSignal;
+  emit: (evt: any) => void;
+  browserPreview?: boolean;
+}) {
   if (!hermesKey()) throw new HermesError('Hermes 未配置（HERMES_API_KEY 缺失）', 500);
 
   if (browserPreview) {
@@ -171,7 +183,7 @@ export async function chatDeep({ text, hermesSessionId, signal, emit, browserPre
   let content = '';
   let reasoning = '';
   let finishReason = '';
-  let usage = null;
+  let usage: any = null;
 
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
@@ -187,7 +199,7 @@ export async function chatDeep({ text, hermesSessionId, signal, emit, browserPre
     shape.partialReasoning = reasoning;
     return shape;
   };
-  const consumeFrame = (payload) => {
+  const consumeFrame = (payload: string) => {
     let evt;
     try {
       evt = JSON.parse(payload);
@@ -289,7 +301,7 @@ export async function chatDeep({ text, hermesSessionId, signal, emit, browserPre
  * 拉取 hermes 会话的消息列表（断线恢复用）。
  * 返回 { messages, running } —— running 目前只能通过会话元数据推断。
  */
-export async function getSessionDetail(hermesSessionId) {
+export async function getSessionDetail(hermesSessionId: string): Promise<any> {
   const r = await fetch(`${hermesBase()}/api/sessions/${hermesSessionId}/messages`, {
     headers: { Authorization: `Bearer ${hermesKey()}` },
     signal: AbortSignal.timeout(15_000),
@@ -298,7 +310,7 @@ export async function getSessionDetail(hermesSessionId) {
   return r.json();
 }
 
-export async function getSessionMeta(hermesSessionId) {
+export async function getSessionMeta(hermesSessionId: string): Promise<any> {
   const r = await fetch(`${hermesBase()}/api/sessions/${encodeURIComponent(hermesSessionId)}`, {
     headers: { Authorization: `Bearer ${hermesKey()}` },
     signal: AbortSignal.timeout(15_000),

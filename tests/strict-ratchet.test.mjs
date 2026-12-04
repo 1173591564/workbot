@@ -33,14 +33,26 @@ test('账本口径：当前数量与 strict-baseline.json 一致', { timeout: 12
 test('数量涨了就失败：新代码不能把已经收干净的地方放开', { timeout: 120_000 }, async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'strict-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  // 假装账本已经被收到 0：任何一处未标注的 any 都该让门禁红
+  // 真仓已经收到 0，没法从里面长出违规代码——所以在临时工程里放一处「忘了标注」的形参，
+  // 用 --project 指过去：账本写 0 时必须红，且要告诉人怎么处理。
+  const project = join(dir, 'tsconfig.json');
+  await writeFile(project, JSON.stringify({
+    compilerOptions: { target: 'ES2022', module: 'ES2022', moduleResolution: 'bundler', noEmit: true },
+    include: ['bad.ts'],
+  }));
+  await writeFile(join(dir, 'bad.ts'), 'export function leaky(v) { return v; }\n');
   const baseline = join(dir, 'strict-baseline.json');
   await writeFile(baseline, JSON.stringify({ noImplicitAny: 0, useUnknownInCatchVariables: 0 }));
 
-  const { code, out } = runStrict(['--baseline', baseline]);
+  const { code, out } = runStrict(['--project', project, '--baseline', baseline]);
   assert.equal(code, 1, '账本更严时必须失败');
-  assert.match(out, /✗ noImplicitAny 回退了：0 → \d+/);
+  assert.match(out, /✗ noImplicitAny 回退了：0 → [1-9]\d*/);
   assert.match(out, /--update/, '要告诉人怎么处理');
+});
+
+test('真仓现在是 0：noImplicitAny 已经收干净，棘轮只防回退', { timeout: 120_000 }, async () => {
+  const real = JSON.parse(await readFile(join(ROOT, 'strict-baseline.json'), 'utf8'));
+  assert.equal(real.noImplicitAny, 0, '账本必须已经收到 0——目标达成了就不该再背着旧账');
 });
 
 test('修好之后能下调门槛，且账本写进指定文件', { timeout: 120_000 }, async (t) => {

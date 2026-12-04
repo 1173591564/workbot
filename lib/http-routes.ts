@@ -15,6 +15,7 @@ import {
   readJsonBody,
   serveStatic,
 } from './http-util.js';
+import type { Req, Res } from './http-util.js';
 import { handleFiles } from './http-files.js';
 import { handleSessions } from './http-sessions.js';
 import { handleSurfaces } from './http-surfaces.js';
@@ -22,7 +23,7 @@ import { handleChat } from './http-chat.js';
 import { buildInfo } from './build-info.js';
 import crypto from 'node:crypto';
 
-export async function handleRequest(req, res, { authToken }) {
+export async function handleRequest(req: Req, res: Res, { authToken }: { authToken: string | null }) {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
   const { pathname } = url;
   const method = req.method || 'GET';

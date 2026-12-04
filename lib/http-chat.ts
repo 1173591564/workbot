@@ -1,4 +1,5 @@
 import { errorMessage, isAbortError } from './errors.js';
+import type { ServerEvent } from './types.js';
 import { getConfig } from './config.js';
 import { acquireTurnLock } from './session-lock.js';
 import { deepestLeaf,
@@ -43,9 +44,10 @@ import {
   json,
   readJsonBody,
 } from './http-util.js';
+import type { Req, Res, RouteCtx } from './http-util.js';
 
 
-export async function handleChat(req, res, { pathname, method }) {
+export async function handleChat(req: Req, res: Res, { pathname, method }: RouteCtx) {
   /* ---------- 核心：流式聊天 ---------- */
   if (pathname === '/api/chat' && method === 'POST') {
     // 聊天体可能带图片 base64（前端已压到 ~1MB，最多若干张），给 24MB 上限
@@ -174,7 +176,7 @@ export async function handleChat(req, res, { pathname, method }) {
     // 深度模式的关键不变式: 客户端断开≠任务终止。
     // send 吞掉写错误,emit 流不会因观众离席而中断,引擎继续吃到落库。
     /** @type {(payload: import('./types.js').ServerEvent) => void} */
-    const send = (payload) => {
+    const send = (payload: ServerEvent) => {
       if (res.writableEnded) return;
       try {
         res.write(`data: ${JSON.stringify(payload)}\n\n`);
@@ -186,7 +188,7 @@ export async function handleChat(req, res, { pathname, method }) {
     // 客户端断开后往已销毁的 socket 写会抛 ERR_STREAM_DESTROYED，
     // 这类事件失败不该影响落库，统一吞掉。
     /** @type {(payload: import('./types.js').ServerEvent) => void} */
-    const trySend = (payload) => {
+    const trySend = (payload: ServerEvent) => {
       try {
         send(payload);
       } catch {
@@ -292,16 +294,26 @@ export async function handleChat(req, res, { pathname, method }) {
 
     let content = '';
     let reasoning = '';
-    const toolLog = [];   // 前端工具卡的持久化摘要
+    const toolLog: {
+      key: string;
+      tool: string;
+      label: string;
+      status: string;
+      ts: number;
+      ms?: number;
+      items?: { title?: string; url?: string; snippet?: string }[];
+      page?: { url?: string; title?: string; chars: number; truncated: boolean };
+      error?: string;
+    }[] = [];   // 前端工具卡的持久化摘要
     let annotations = null;
     let serverCalls = null;
-    let streamError = null;
+    let streamError: { message?: string; aborted?: boolean } | null = null;
 
     let generatedTitle = '';
     const isFirstAnswer = !(getSession(session.id)?.nodes || []).some((n) => n.role === 'assistant');
 
     // emit 闭包把 deepseek 官方事件翻译成前端统一的事件形态
-    const emitFn = (evt) => {
+    const emitFn = (evt: any) => {
           if (evt.type === 'content') {
             content += evt.text;
             send({ type: 'content', text: evt.text });
@@ -340,7 +352,7 @@ export async function handleChat(req, res, { pathname, method }) {
               key,
               ok,
               ms: item ? Date.now() - item.ts : 0,
-              items: (evt.call?.sources || []).slice(0, 6).map((x) => ({
+              items: (evt.call?.sources || []).slice(0, 6).map((x: any) => ({
                 title: x.title,
                 url: x.url,
                 snippet: x.snippet,
@@ -369,7 +381,7 @@ export async function handleChat(req, res, { pathname, method }) {
               if (payload.page) item.page = payload.page;
               if (payload.error) item.error = payload.error;
             }
-            send(payload);
+            send(payload as ServerEvent);
           } else if (evt.type !== 'done') {
             send(evt);
           }

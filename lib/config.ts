@@ -68,8 +68,8 @@ try {
   /* 配置损坏时忽略，使用默认值 */
 }
 
-function pick(obj) {
-  const out = {};
+function pick(obj: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
   for (const k of ['apiKey', 'baseUrl', 'webSearch', 'readUrl', 'thinking', 'safety', 'title', 'systemPrompt']) {
     if (obj[k] !== undefined && obj[k] !== null && obj[k] !== '') out[k] = obj[k];
   }

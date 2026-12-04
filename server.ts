@@ -7,6 +7,7 @@ import { getConfig, paths } from './lib/config.js';
 import { getSession, flush } from './lib/sessions.js';
 import { surfaces } from './lib/workbench.js';
 import { handleRequest } from './lib/http-routes.js';
+import type { Req } from './lib/http-util.js';
 
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || '0.0.0.0';
@@ -45,12 +46,12 @@ for (const orphan of surfaces.all()) {
 }
 
 const server = http.createServer((req, res) => {
-  handleRequest(req, res, { authToken: AUTH_TOKEN });
+  handleRequest(req as Req, res, { authToken: AUTH_TOKEN });
 });
 
 /* 退出前把防抖中的会话写盘，避免最后 200ms 的改动丢失 */
 let shuttingDown = false;
-function shutdown(sig) {
+function shutdown(sig: string) {
   if (shuttingDown) return;
   shuttingDown = true;
   try {

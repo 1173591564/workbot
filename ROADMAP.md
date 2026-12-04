@@ -24,8 +24,9 @@
 现在真正剩的是三类：
 1. **架构级两条**（还没动）：`annotations` 偏移漂移、图片多轮失忆（快速通道互斥已落地）；
 2. **产品补全三项**：移动端拍照直传、工作台移动体验、多设备在线提示；
-3. **长期还债**：L4 打磨 + `strict` 继续收（`scripts/check-strict.mjs` 已把闸门装上：
-   `noImplicitAny` 只许变少不许变多，`useUnknownInCatchVariables` 已收到 0）。
+3. **长期还债**：L4 打磨 + `strict` 继续收（`scripts/check-strict.mjs` 是闸门：
+   `noImplicitAny` 已从 788 收到 **0**、`useUnknownInCatchVariables` 也是 0——
+   现在两项都是「只防回退」，新代码再漏一个隐式 any 门禁就红）。
    部署自检：`scripts/selfcheck.mjs`；错误可诊断：每个响应带 `X-Request-Id`。
 
 ---
@@ -84,7 +85,7 @@ tsc --noEmit  →  npm run build  →  node --test tests/（装 chromium，断�
 | 项 | 为什么现在 | 做完的样子 | 量级 |
 | --- | --- | --- | --- |
 | 部署自检脚本 | 出问题的第一反应是「重启试试」，但真正常见的原因是环境（令牌、端口、data 目录权限、Node 版本） | **已完成**：`scripts/selfcheck.mjs`（`npm run selfcheck`）只读地查运行时/配置/端口三态/鉴权/局域网地址，`--json` 给 CI | 2h |
-| `strict` 渐进开启 | `tsconfig` 是 `strict: false` + `checkJs: true`，`any` 满街跑 | **部分完成**：5 个零成本严格项已开；`useUnknownInCatchVariables` 收到 0（`lib/errors.ts` / `public/errors.ts`）；`noImplicitAny` 装上**下行棘轮**（`scripts/check-strict.mjs` + `strict-baseline.json`，只许变少），当前 788 处待收 | 1–2 天（持续） |
+| `strict` 渐进开启 | `tsconfig` 是 `strict: false` + `checkJs: true`，`any` 满街跑 | **部分完成**：5 个零成本严格项已开；`useUnknownInCatchVariables` 收到 0（`lib/errors.ts` / `public/errors.ts`）；`noImplicitAny` 装上**下行棘轮**（`scripts/check-strict.mjs` + `strict-baseline.json`，只许变少），**已从 788 收到 0** | 1–2 天（持续） |
 | 安卓 APK 构建验证 | 上一轮我只能静态审阅 Java（沙箱没 SDK） | 本地/CI 跑 `gradle assembleDebug`，把 APK 装到真机过一遍验收清单 | 半天（**只能在有 SDK 的机器上做**） |
 | 错误可诊断 | 用户只会说「它报错了」，日志里没有关联字段 | **已完成**：每个响应带 `X-Request-Id`，界面显示「（编号 a1b2c3）」，日志一行 `[req a1b2c3] POST /api/chat → 400 原因`；已知错误不带栈、未知错误带栈 | 1 天 |
 

@@ -26,13 +26,14 @@ import {
   json,
   readJsonBody,
 } from './http-util.js';
+import type { Req, Res, RouteCtx } from './http-util.js';
 import { inTx } from './orm/index.js';
 
 // 容量淘汰的级联：工作台缓存/行随会话一起清（手动 DELETE 走自己的路径,幂等不冲突）
 onSessionDrop((sessionId) => surfaces.removeSession(sessionId));
 
 
-export async function handleSessions(req, res, { pathname, method }) {
+export async function handleSessions(req: Req, res: Res, { pathname, method }: RouteCtx) {
   /* ---------- 会话 CRUD ---------- */
   if (pathname === '/api/sessions' && method === 'GET') {
     // q：会话搜索（标题 + 当前分支正文）。空/超长一律当没查，避免把查询串当正则之类的东西用
@@ -96,7 +97,7 @@ export async function handleSessions(req, res, { pathname, method }) {
       // 前端要画「当前分支」和每个分支点的 ‹ 1/2 ›，这里一次算好，
       // 省得把整棵树丢给浏览器再让它自己走一遍。
       const path = pathOf(s);
-      const branches = {};
+      const branches: Record<string, { index: number; count: number; ids: string[] }> = {};
       for (const n of path) {
         const sibs = siblingsOf(s, n);
         if (sibs.length > 1) {

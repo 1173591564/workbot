@@ -15,6 +15,7 @@
 
 import { errorMessage, isAbortError } from './errors.js';
 import { getConfig } from './config.js';
+import type { Usage } from './types.js';
 
 const REQUEST_TIMEOUT_MS = 300000; // 深度搜索会连着调很多次工具，给足时间
 
@@ -30,17 +31,17 @@ export class UserError extends Error {
 
 /** 联网工具与文件解析都只支持 deepseek-flash */
 export const MODELS = ['deepseek-flash', 'deepseek-v4-pro'];
-export function supportsServerTools(model) {
+export function supportsServerTools(model: string): boolean {
   return model === 'deepseek-flash';
 }
 
-function endpoint(baseUrl) {
+function endpoint(baseUrl: string | undefined): string {
   const base = String(baseUrl || '').replace(/\/+$/, '');
   return `${base}/chat/completions`;
 }
 
 /** 构造请求体：把设置翻译成官方参数 */
-export function buildBody({ messages, model, cfg }) {
+export function buildBody({ messages, model, cfg }: { messages: unknown; model: string; cfg: any }) {
   const body = {
     model,
     messages,
@@ -83,7 +84,19 @@ export function buildBody({ messages, model, cfg }) {
  *   {type:'annotations',  list}                              引用来源
  *   {type:'done', usage, finishReason, serverCalls, annotations}
  */
-export async function runChat({ messages, model = 'deepseek-flash', signal, emit, cfg: cfgIn }) {
+export async function runChat({
+  messages,
+  model = 'deepseek-flash',
+  signal,
+  emit,
+  cfg: cfgIn,
+}: {
+  messages: unknown;
+  model?: string;
+  signal?: AbortSignal;
+  emit: (evt: any) => void;
+  cfg?: any;
+}) {
   // cfg 可以由调用方传入（本轮已按请求覆盖过），没传才回落到全局配置
   const cfg = cfgIn || getConfig();
   if (!cfg.apiKey) {
@@ -150,16 +163,16 @@ export async function runChat({ messages, model = 'deepseek-flash', signal, emit
   let content = '';
   let reasoning = '';
   let finishReason = '';
-  let usage = null;
-  let serverCalls = null;
-  let annotations = null;
+  let usage: Usage | null = null;
+  let serverCalls: any[] | null = null;
+  let annotations: any[] | null = null;
   let title = '';
 
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
 
-  const consume = (chunk) => {
+  const consume = (chunk: any) => {
     if (chunk.usage) usage = chunk.usage;
     const choice = chunk.choices?.[0];
 

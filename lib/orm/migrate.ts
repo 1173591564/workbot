@@ -8,24 +8,25 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { sessionRow, nodeRow, surfaceRow, actionRow, historyRow } from './rows.js';
+import type { Db } from './db.js';
 
-function readJson(file) {
+function readJson(file: string): any {
   // 解析失败必须抛出——吞掉返回 null 会让「损坏文件」与「合法空数据」无法区分,
   // 上游曾因此把损坏的 sessions.json 当空库迁移成功、改名 .migrated 后永不重试
   return JSON.parse(fs.readFileSync(file, 'utf8'));
 }
 
-function isolate(file, err) {
+function isolate(file: string, err: unknown): void {
   try {
     const to = file + '.corrupt-' + Date.now();
     fs.copyFileSync(file, to);
-    console.warn('[orm] 迁移跳过损坏文件 ' + file + '：' + err.message + ' → ' + to);
+    console.warn('[orm] 迁移跳过损坏文件 ' + file + '：' + errorMessage(err) + ' → ' + to);
   } catch {
-    console.warn('[orm] 迁移跳过损坏文件 ' + file + '：' + err.message);
+    console.warn('[orm] 迁移跳过损坏文件 ' + file + '：' + errorMessage(err));
   }
 }
 
-export function putSession(db, session) {
+export function putSession(db: Db, session: ChatSession & { nodes?: ChatNode[] }): void {
   db.transaction(() => {
     db.upsert('sessions', sessionRow(session));
     db.delete('nodes', { sessionId: session.id });
@@ -33,7 +34,7 @@ export function putSession(db, session) {
   });
 }
 
-export function putSurface(db, surface) {
+export function putSurface(db: Db, surface: any): void {
   db.transaction(() => {
     db.upsert('surfaces', surfaceRow(surface));
     db.delete('actions', { surfaceId: surface.id });
@@ -43,19 +44,19 @@ export function putSurface(db, surface) {
   });
 }
 
-export function loadSessionsFromDb(db) {
+export function loadSessionsFromDb(db: Db): (ChatSession & { nodes: ChatNode[] })[] {
   // 必须显式排序：db.all 没有顺序契约，而 MAX_SESSIONS 淘汰假定内存是
   // 「新的在前」（createSession unshift + 切尾部）。顺序错了淘汰的就是最新会话。
   const sessions = db.all('sessions')
-    .sort((a, b) => ((b.createdAt || 0) - (a.createdAt || 0)) || String(b.id).localeCompare(String(a.id)));
+    .sort((a: any, b: any) => ((b.createdAt || 0) - (a.createdAt || 0)) || String(b.id).localeCompare(String(a.id)));
   const nodes = db.all('nodes');
-  const bySession = new Map();
+  const bySession = new Map<string, any[]>();
   for (const n of nodes) {
     const list = bySession.get(n.sessionId) || [];
     list.push(n);
     bySession.set(n.sessionId, list);
   }
-  return sessions.map((s) => {
+  return sessions.map((s: any) => {
     const session: ChatSession & { nodes: ChatNode[] } = {
       id: s.id,
       title: s.title,
@@ -91,12 +92,12 @@ function nodeFromRow(n: any): ChatNode {
   return node;
 }
 
-export function loadSurfacesFromDb(db) {
+export function loadSurfacesFromDb(db: Db): any[] {
   const surfaces = db.all('surfaces');
   const actions = db.all('actions');
   const history = db.all('surfaceHistory');
-  const acts = new Map();
-  const hist = new Map();
+  const acts = new Map<string, SurfaceAction[]>();
+  const hist = new Map<string, { revision: number; at?: string; origin?: string }[]>();
   for (const a of actions) {
     const list = acts.get(a.surfaceId) || [];
     list.push(actionFromRow(a));
@@ -107,7 +108,7 @@ export function loadSurfacesFromDb(db) {
     list.push({ revision: h.revision, at: h.at, origin: h.origin });
     hist.set(h.surfaceId, list);
   }
-  return surfaces.map((s) => ({
+  return surfaces.map((s: any) => ({
     id: s.id,
     sessionId: s.sessionId,
     anchorNodeId: s.anchorNodeId,
@@ -119,7 +120,7 @@ export function loadSurfacesFromDb(db) {
     components: s.components || [],
     data: s.data || {},
     fieldRev: s.fieldRev || {},
-    history: (hist.get(s.id) || []).sort((a, b) => a.revision - b.revision),
+    history: (hist.get(s.id) || []).sort((a, b) => (a.revision || 0) - (b.revision || 0)),
     status: s.status || 'active',
     ...(s.archivedReason ? { archivedReason: s.archivedReason } : {}),
     ...(s.archivedAt ? { archivedAt: s.archivedAt } : {}),
@@ -150,7 +151,7 @@ function actionFromRow(a: any): SurfaceAction {
   return out;
 }
 
-function migrateLegacySession(session) {
+function migrateLegacySession(session: any): any {
   if (Array.isArray(session.nodes)) return session;
   const legacy = Array.isArray(session.messages) ? session.messages : [];
   const nodes = [];
@@ -181,7 +182,7 @@ function migrateLegacySession(session) {
   return session;
 }
 
-export function migrateLegacyJson(dataDir, db) {
+export function migrateLegacyJson(dataDir: string, db: Db): { sessions: number; surfaces: number; skipped?: boolean } {
   if (db.get('meta', { key: 'migrated_json' })) return { sessions: 0, surfaces: 0, skipped: true };
 
   const already = db.all('sessions').length + db.all('surfaces').length;

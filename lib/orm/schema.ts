@@ -104,16 +104,16 @@ export const TABLES: Record<string, { pk: string; columns: Record<string, string
   },
 };
 
-export function sqlType(type) {
+export function sqlType(type: string): string {
   if (type === 'int' || type === 'bool') return 'INTEGER';
   return 'TEXT';
 }
 
-export function columnNames(table) {
+export function columnNames(table: string): string[] {
   return Object.keys(TABLES[table].columns);
 }
 
-export function encodeCell(type, value) {
+export function encodeCell(type: string, value: unknown): string | number | null {
   if (value === undefined || value === null) return null;
   if (type === 'json') return typeof value === 'string' ? value : JSON.stringify(value);
   if (type === 'bool') return value ? 1 : 0;
@@ -121,7 +121,7 @@ export function encodeCell(type, value) {
   return String(value);
 }
 
-export function decodeCell(type, value) {
+export function decodeCell(type: string, value: unknown): unknown {
   if (value === undefined || value === null) return null;
   if (type === 'json') {
     if (typeof value !== 'string') return value;

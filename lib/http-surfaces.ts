@@ -23,9 +23,10 @@ import {
   json,
   readJsonBody,
 } from './http-util.js';
+import type { Req, Res, RouteCtx } from './http-util.js';
 
 
-export async function handleSurfaces(req, res, { pathname, method }) {
+export async function handleSurfaces(req: Req, res: Res, { pathname, method }: RouteCtx) {
   /* ---------- 工作台：快照查询与动作 ---------- */
   const surfaceMatch = pathname.match(/^\/api\/surfaces\/(sf-[0-9a-f]{16})(\/actions)?$/);
   if (surfaceMatch) {

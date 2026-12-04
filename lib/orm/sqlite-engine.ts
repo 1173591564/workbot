@@ -6,16 +6,16 @@ import path from 'node:path';
 import { TABLES, encodeRow, decodeRow, columnNames } from './schema.js';
 import type { Db } from './db.js';
 
-function ident(name) {
+function ident(name: string): string {
   if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) throw new Error(`orm: 非法标识符 ${name}`);
   return name;
 }
 
-function placeholders(n) {
+function placeholders(n: number): string {
   return Array.from({ length: n }, () => '?').join(', ');
 }
 
-export function openSqliteEngine(dataDir, sqlite) {
+export function openSqliteEngine(dataDir: string, sqlite: any): Db {
   fs.mkdirSync(dataDir, { recursive: true });
   const file = path.join(dataDir, 'workbot.db');
   const db = new sqlite.DatabaseSync(file);
@@ -26,9 +26,9 @@ export function openSqliteEngine(dataDir, sqlite) {
   let txDepth = 0;
   // 嵌套事务毒药：内层失败即使被外层 try/catch 吞掉，最外层也不得 COMMIT——
   // 否则失败内层的半成品写入会被外层一并提交（迁移就踩过这个坑）
-  let txError = null;
+  let txError: unknown = null;
 
-  function whereSql(where) {
+  function whereSql(where?: Record<string, unknown>) {
     const keys = Object.keys(where || {});
     if (!keys.length) return { sql: '', keys, values: [] };
     return {
@@ -42,11 +42,11 @@ export function openSqliteEngine(dataDir, sqlite) {
     kind: 'sqlite' as const,
     file,
 
-    exec(sql) {
+    exec(sql: string) {
       db.exec(sql);
     },
 
-    transaction(fn) {
+    transaction<T>(fn: () => T): T {
       const outermost = txDepth === 0;
       if (outermost) { db.exec('BEGIN'); txError = null; }
       txDepth += 1;
@@ -77,14 +77,14 @@ export function openSqliteEngine(dataDir, sqlite) {
       return out;
     },
 
-    insert(table, row) {
+    insert(table: string, row: Record<string, unknown>) {
       const encoded = encodeRow(table, row);
       const cols = columnNames(table);
       const sql = `INSERT INTO ${ident(table)} (${cols.map(ident).join(', ')}) VALUES (${placeholders(cols.length)})`;
       db.prepare(sql).run(...cols.map((c) => encoded[c] ?? null));
     },
 
-    upsert(table, row) {
+    upsert(table: string, row: Record<string, unknown>) {
       const encoded = encodeRow(table, row);
       const cols = columnNames(table);
       const pk = TABLES[table].pk;
@@ -96,7 +96,7 @@ export function openSqliteEngine(dataDir, sqlite) {
       db.prepare(sql).run(...cols.map((c) => encoded[c] ?? null));
     },
 
-    update(table, where, patch) {
+    update(table: string, where: Record<string, unknown>, patch: Record<string, unknown>) {
       const keys = Object.keys(patch).filter((k) => TABLES[table].columns[k]);
       if (!keys.length) return;
       const encoded = encodeRow(table, { ...patch });
@@ -105,25 +105,25 @@ export function openSqliteEngine(dataDir, sqlite) {
       db.prepare(sql).run(...keys.map((k) => encoded[k] ?? null), ...w.values);
     },
 
-    delete(table, where) {
+    delete(table: string, where: Record<string, unknown>) {
       const w = whereSql(where);
       db.prepare(`DELETE FROM ${ident(table)}${w.sql}`).run(...w.values);
     },
 
-    deleteAll(table) {
+    deleteAll(table: string) {
       db.exec(`DELETE FROM ${ident(table)}`);
     },
 
-    get(table, where) {
+    get(table: string, where: Record<string, unknown>) {
       const w = whereSql(where);
       const row = db.prepare(`SELECT * FROM ${ident(table)}${w.sql} LIMIT 1`).get(...w.values);
       return decodeRow(table, row);
     },
 
-    all(table, where) {
+    all(table: string, where?: Record<string, unknown>) {
       const w = whereSql(where);
       const rows = db.prepare(`SELECT * FROM ${ident(table)}${w.sql}`).all(...w.values);
-      return rows.map((r) => decodeRow(table, r));
+      return rows.map((r: Record<string, unknown>) => decodeRow(table, r));
     },
 
     close() {

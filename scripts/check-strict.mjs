@@ -10,6 +10,7 @@
  *   node scripts/check-strict.mjs            # 门禁用：超了失败
  *   node scripts/check-strict.mjs --update   # 修完之后下调账本
  *   node scripts/check-strict.mjs --paths    # 顺便按文件列出还要改哪里
+ *   node scripts/check-strict.mjs --project <tsconfig> --baseline <json>  # 自检：指到临时工程
  */
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -22,7 +23,8 @@ const flag = (name, fallback = null) => {
   return i >= 0 && argv[i + 1] && !argv[i + 1].startsWith('--') ? argv[i + 1] : fallback;
 };
 const BASELINE = path.resolve(flag('baseline', path.join(ROOT, 'strict-baseline.json')));
-const PROJECT = path.join(ROOT, 'tsconfig.strict.json');
+// --project 给自检用：拿一份刻意违规的临时工程验证「涨了就红」，不必往真仓里塞坏代码
+const PROJECT = path.resolve(flag('project', path.join(ROOT, 'tsconfig.strict.json')));
 
 /** 要盯的严格项：现在能开、且将来一定要开成 true 的 */
 const FLAGS = ['noImplicitAny', 'useUnknownInCatchVariables'];

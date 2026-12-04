@@ -1,9 +1,10 @@
 import { getConfig } from './config.js';
 import { UserError } from './deepseek.js';
 import { json } from './http-util.js';
+import type { Req, Res, RouteCtx } from './http-util.js';
 
 
-export async function handleFiles(req, res, { pathname, method }) {
+export async function handleFiles(req: Req, res: Res, { pathname, method }: RouteCtx) {
   /* ---------- 文件上传：转发到官方 Files API ---------- */
   if (pathname === '/api/files' && method === 'POST') {
     const cfg = getConfig();

@@ -44,7 +44,7 @@ export interface Usage {
 }
 
 export interface SseDoneEvt { type: 'done'; usage?: Usage; finishReason?: string }
-export interface SseErrorEvt { type: 'error'; message: string; aborted: boolean }
+export interface SseErrorEvt { type: 'error'; message: string; aborted: boolean; /** 6 位请求编号：用户截图里能对上服务端日志 */ requestId?: string }
 
 /**
  * 回合终结。成功时带 assistantId 与可见正文；有工作台产物时带 surfaceId+快照；

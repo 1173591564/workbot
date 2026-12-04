@@ -1,11 +1,22 @@
 import fs from 'node:fs';
+import type { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
 import { paths } from './config.js';
 import { UserError } from './deepseek.js';
 
 const PUBLIC_DIR = path.join(paths.ROOT, 'public');
 
-export function json(res, status, data) {
+/** 路由层统一的请求/响应形状：node 原生 http，url 一定存在 */
+export type Req = IncomingMessage & { url: string };
+export type Res = ServerResponse;
+/** 路由上下文：pathname/method 之外，各模块可以带自己的字段 */
+export interface RouteCtx {
+  pathname: string;
+  method: string;
+  [k: string]: any;
+}
+
+export function json(res: Res, status: number, data: unknown): boolean {
   const body = JSON.stringify(data);
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
@@ -16,9 +27,9 @@ export function json(res, status, data) {
   return true;
 }
 
-export async function readJsonBody(req, limit = 2_000_000) {
+export async function readJsonBody(req: Req, limit = 2_000_000): Promise<Record<string, any>> {
   let size = 0;
-  const chunks = [];
+  const chunks: Buffer[] = [];
   for await (const chunk of req) {
     size += chunk.length;
     if (size > limit) {
@@ -32,7 +43,7 @@ export async function readJsonBody(req, limit = 2_000_000) {
     chunks.push(chunk);
   }
   if (!chunks.length) return {};
-  let parsed;
+  let parsed: any;
   try {
     parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
   } catch {
@@ -46,7 +57,7 @@ export async function readJsonBody(req, limit = 2_000_000) {
   return parsed;
 }
 
-const MIME = {
+const MIME: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
@@ -65,7 +76,7 @@ const MIME = {
    文件一变 URL 就变，浏览器只能重新拉，无需用户手动清缓存。
    --------------------------------------------------- */
 
-function assetVersion(relPath) {
+function assetVersion(relPath: string): string {
   try {
     const st = fs.statSync(path.join(PUBLIC_DIR, relPath));
     return Math.floor(st.mtimeMs).toString(36);
@@ -79,7 +90,7 @@ function assetVersion(relPath) {
  * URL 都跟着变。只给 app.js 自己的 mtime 不够——surface-renderer.js 改了而 app.js 没改时，
  * 手机 WebView 会拿着缓存里的入口去 import 旧版模块。
  */
-function moduleVersion() {
+function moduleVersion(): string {
   try {
     let max = 0;
     for (const f of fs.readdirSync(PUBLIC_DIR)) {
@@ -94,13 +105,13 @@ function moduleVersion() {
 }
 
 /** 把 `from './x.js'` / `import('./x.js')` 改写成带 `?v=…` 的形式 */
-function injectModuleVersions(js) {
+function injectModuleVersions(js: string): string {
   const v = moduleVersion();
   return js.replace(/(\bfrom\s*['"]|\bimport\s*\(\s*['"])(\.\/[\w.-]+\.js)(['"])/g,
-    (m, head, spec, tail) => `${head}${spec}?v=${v}${tail}`);
+    (_m: string, head: string, spec: string, tail: string) => `${head}${spec}?v=${v}${tail}`);
 }
 
-function injectVersions(html) {
+function injectVersions(html: string): string {
   return html
     .replace(/(href="\/style\.css)(")/g, '$1?v=' + assetVersion('style.css') + '$2')
     .replace(/(src="\/app\.js)(")/g, '$1?v=' + moduleVersion() + '$2')
@@ -108,7 +119,7 @@ function injectVersions(html) {
     .replace(/(href="\/Temml-Local\.css)(")/g, '$1?v=' + assetVersion('Temml-Local.css') + '$2');
 }
 
-export function serveStatic(req, res, urlPath) {
+export function serveStatic(req: Req, res: Res, urlPath: string): void {
   let rel;
   try {
     rel = decodeURIComponent(urlPath);
