@@ -1,3 +1,4 @@
+import { errorMessage } from '../errors.js';
 import type { ChatNode, ChatSession, SurfaceAction } from '../types.js';
 
 /**
@@ -210,7 +211,7 @@ export function migrateLegacyJson(dataDir, db) {
         } catch (err) {
           allOk = false;
           migrationClean = false;
-          console.warn(`[orm] 会话 ${raw.id} 迁移失败：${err.message}`);
+          console.warn(`[orm] 会话 ${raw.id} 迁移失败：${errorMessage(err)}`);
         }
       }
       if (allOk) fs.renameSync(sessionsFile, sessionsFile + '.migrated');

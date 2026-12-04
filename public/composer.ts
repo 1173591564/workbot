@@ -1,4 +1,5 @@
 /* 附件、发送、SSE、刷新会话。 */
+import { errorMessage, errorName, isAbortError } from './errors.js';
 import { ARTIFACT_FENCE, formatArtifactResponse } from './artifact-contract.js';
 import { SURFACE_FENCE } from './surface-contract.js';
 import { state, els, LS, el, fmtNum, hooks, ui } from './store.js';
@@ -203,8 +204,8 @@ export async function addFiles(fileList: FileList | File[]) {
       }
     } catch (err) {
       item.uploading = false;
-      item.error = err.message;
-      toast(`「${file.name}」上传失败：${err.message}`, true);
+      item.error = errorMessage(err);
+      toast(`「${file.name}」上传失败：${errorMessage(err)}`, true);
     }
     renderAttachments();
     updateSendState();
@@ -535,7 +536,7 @@ export async function send(regenNodeId = null, artifactResponse = null) {
       }
     }
   } catch (err) {
-    if (err.name === 'AbortError') {
+    if (isAbortError(err)) {
       wasAborted = true;
       if (useDeep) {
         // 深度任务的停止=观众离席: 服务端继续执行,转轮询追踪
@@ -556,7 +557,7 @@ export async function send(regenNodeId = null, artifactResponse = null) {
       state.messages = state.messages.filter((m) => m !== localUser);
       try { userMsg?.remove(); } catch { /* 已经不在树上了 */ }
       try { handle.node?.remove(); } catch { /* 同上 */ }
-      toast(err.message || '这条会话正在处理上一条消息，稍后再发', true);
+      toast(errorMessage(err, '这条会话正在处理上一条消息，稍后再发'), true);
     } else {
       // 深度任务服务端确认过后继续执行——连接断了≠任务死了：
       // 重试会在服务端制造重复任务，正确语义是转轮询追踪
@@ -566,7 +567,7 @@ export async function send(regenNodeId = null, artifactResponse = null) {
         if (state.sessionId) hooks.trackDeepRun(state.sessionId);
       }
       // 网络类错误且一个字都没收到：自动重试一次（移动网络/隧道抖动是常态）
-      const retryable = !deepSurvives && (err.name === 'TypeError' || /network|failed to fetch|load failed/i.test(err.message || ''));
+      const retryable = !deepSurvives && (errorName(err) === 'TypeError' || /network|failed to fetch|load failed/i.test(errorMessage(err, '')));
       if (retryable && !artifactResponse && !wantsBrowserPreview && !content.trim() && ui.autoRetryCount < 1) {
         ui.autoRetryCount += 1;
         handle.notice('网络中断，正在自动重试…');
@@ -578,7 +579,7 @@ export async function send(regenNodeId = null, artifactResponse = null) {
           retrySend();
         }, 1500);
       }
-      if (artifactResponse && !localUser.id) toast(`表单回复未确认送达：${err.message}`, true);
+      if (artifactResponse && !localUser.id) toast(`表单回复未确认送达：${errorMessage(err)}`, true);
       // 乐观锁回滚：服务端从未确认这次发送（连提问节点都没落库），会话并没有变深
       if (optimisticLock && !localUser.id) {
         state.deepLocked = false;
@@ -586,7 +587,7 @@ export async function send(regenNodeId = null, artifactResponse = null) {
         userMsg?.classList.remove('deep-linear');
         handle.node?.classList.remove('deep-linear');
       }
-      if (!deepSurvives) handle.fail(err.message);
+      if (!deepSurvives) handle.fail(errorMessage(err));
     }
   } finally {
     state.streaming = false;

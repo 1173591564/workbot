@@ -13,6 +13,7 @@
  *   - annotations 元素形如 {type:"url_citation", url_citation:{url,title,start_index,end_index}}
  */
 
+import { errorMessage, isAbortError } from './errors.js';
 import { getConfig } from './config.js';
 
 const REQUEST_TIMEOUT_MS = 300000; // 深度搜索会连着调很多次工具，给足时间
@@ -112,11 +113,11 @@ export async function runChat({ messages, model = 'deepseek-flash', signal, emit
   } catch (err) {
     clearTimeout(timer);
     signal?.removeEventListener('abort', onAbort);
-    if (err.name === 'AbortError') {
+    if (isAbortError(err)) {
       if (signal?.aborted) throw Object.assign(new Error('已取消'), { aborted: true });
       throw new UserError(`请求超时（${REQUEST_TIMEOUT_MS / 1000}s）`, 504);
     }
-    throw new UserError(`无法连接 DeepSeek：${err.message}`, 502);
+    throw new UserError(`无法连接 DeepSeek：${errorMessage(err)}`, 502);
   }
 
   if (!res.ok) {
@@ -268,7 +269,7 @@ export async function runChat({ messages, model = 'deepseek-flash', signal, emit
   } catch (err) {
     // 本地异常也要掐死上游流——否则上游继续生成计费，连接挂到自然结束
     try { reader.cancel(); } catch { /* 尽力而为 */ }
-    if (err.name === 'AbortError') {
+    if (isAbortError(err)) {
       // 用户取消要留住部分内容（崩溃恢复契约）；内部超时是失败不是取消
       if (signal?.aborted) throw Object.assign(new Error('已取消'), { aborted: true, ...partial() });
       throw Object.assign(new UserError(`请求超时（${REQUEST_TIMEOUT_MS / 1000}s）`, 504), partial());

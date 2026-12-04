@@ -1,3 +1,4 @@
+import { errorMessage } from './errors.js';
 import type { ChatNode, ChatSession, SessionTree } from './types.js';
 /**
  * 会话存储：内存里仍是消息树；落盘写穿透到 ORM 表（改哪行写哪行）。
@@ -26,7 +27,7 @@ function load() {
   try {
     store = { sessions: loadSessionsFromDb(getDb()) };
   } catch (err) {
-    console.warn('[sessions] 读取失败，使用空存储：', err.message);
+    console.warn('[sessions] 读取失败，使用空存储：', errorMessage(err));
     store = { sessions: [] };
   }
 }

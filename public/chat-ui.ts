@@ -1,4 +1,5 @@
 /* 会话列表、欢迎页、消息树、引用、工具卡、表单。 */
+import { errorMessage } from './errors.js';
 import { extractRefs } from './references.js';
 import { openPanel, refreshPanel } from './panel.js';
 import { ARTIFACT_FENCE } from './artifact-contract.js';
@@ -190,7 +191,7 @@ export async function openSession(id) {
       if (surfaceBusy(snapshot)) startSurfacePoll(snapshot.surfaceId);
     }
   } catch (err) {
-    toast(`打开会话失败：${err.message}`, true);
+    toast(`打开会话失败：${errorMessage(err)}`, true);
   }
 }
 
@@ -391,7 +392,7 @@ export async function switchBranch(nodeId, dir) {
     });
     await openSession(state.sessionId);
   } catch (err) {
-    toast(`切换版本失败：${err.message}`, true);
+    toast(`切换版本失败：${errorMessage(err)}`, true);
   }
 }
 
@@ -457,7 +458,7 @@ export function addUserMessage(text, nodeId, files) {
         scrollToBottom(true);
         toast('已回退，重新编辑或直接发送');
       } catch (err) {
-        toast(`回退失败：${err.message}`, true);
+        toast(`回退失败：${errorMessage(err)}`, true);
       }
     });
   } else {
@@ -778,6 +779,7 @@ export function normCite(a) {
   };
 }
 
+/** @returns {Array<{url: string, title?: string}>} 正文里真正挂上角标的来源（顺序即角标编号） */
 export function applyAnnotations(container, anns, raw, onOpenSource) {
   container.querySelectorAll('.cite, .cite-sources').forEach((n) => n.remove());
 
@@ -794,7 +796,7 @@ export function applyAnnotations(container, anns, raw, onOpenSource) {
       sources.push(c);
     }
   }
-  if (!sources.length) return;
+  if (!sources.length) return [];
 
   // 偏移必须建立在「渲染后的全部文本」上，否则前面有代码块时会整体错位。
   // 但只有当渲染文本与原文一致时才敢插角标：Markdown 会吞掉标记符号

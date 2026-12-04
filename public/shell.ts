@@ -1,4 +1,5 @@
 /* 设置弹层、深度模式开关、断连恢复轮询。 */
+import { errorMessage } from './errors.js';
 import { state, els, LS } from './store.js';
 import { api, toast } from './http.js';
 import { pollSurface, stopAllSurfacePolls, syncSessionSurfaces } from './surfaces-client.js';
@@ -70,7 +71,7 @@ export async function saveSettings() {
     toast('设置已保存');
     if (!state.messages.length) renderWelcome();
   } catch (err) {
-    toast(`保存失败：${err.message}`, true);
+    toast(`保存失败：${errorMessage(err)}`, true);
   }
 }
 

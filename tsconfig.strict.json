@@ -1,0 +1,10 @@
+{
+  "// 说明": "strict 收口的账本口径：只数源码（不含 tsc 产出的 .js），只开 noImplicitAny 这一项，由 scripts/check-strict.mjs 执行",
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "noImplicitAny": false
+  },
+  "include": ["server.ts", "lib/**/*.ts", "public/**/*.ts"],
+  "exclude": ["public/temml.js", "node_modules", "data", "android-app", "shots"]
+}

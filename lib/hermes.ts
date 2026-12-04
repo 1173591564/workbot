@@ -21,6 +21,7 @@
  *   {type:'done', usage, finishReason}
  */
 
+import { errorMessage, isAbortError } from './errors.js';
 import { randomUUID } from 'node:crypto';
 
 const REQUEST_TIMEOUT_MS = 600_000; // 深度任务分钟级,给足
@@ -136,11 +137,11 @@ export async function chatDeep({ text, hermesSessionId, signal, emit, browserPre
   } catch (err) {
     clearTimeout(timer);
     signal?.removeEventListener('abort', onAbort);
-    if (err.name === 'AbortError') {
+    if (isAbortError(err)) {
       if (signal?.aborted) throw Object.assign(new Error('已取消'), { aborted: true });
       throw new HermesError(`深度任务超时（${REQUEST_TIMEOUT_MS / 60000} 分钟）`, 504);
     }
-    throw new HermesError(`无法连接 Hermes：${err.message}`, 502);
+    throw new HermesError(`无法连接 Hermes：${errorMessage(err)}`, 502);
   }
 
   if (!res.ok) {
@@ -158,7 +159,7 @@ export async function chatDeep({ text, hermesSessionId, signal, emit, browserPre
       emit({ type: 'browser_preview', image });
       return { content: caption, usage, finishReason };
     } catch (err) {
-      if (err.name === 'AbortError') throw new HermesError('等待浏览器截图超时', 504);
+      if (isAbortError(err)) throw new HermesError('等待浏览器截图超时', 504);
       if (err instanceof HermesError) throw err;
       throw new HermesError('无法读取 Hermes 的浏览器截图结果');
     } finally {
@@ -268,7 +269,7 @@ export async function chatDeep({ text, hermesSessionId, signal, emit, browserPre
     try { reader.cancel(); } catch { /* 尽力而为 */ }
     clearTimeout(timer);
     signal?.removeEventListener('abort', onAbort);
-    if (err.name === 'AbortError') {
+    if (isAbortError(err)) {
       // 区分来源：外部 signal 中止才是用户取消；否则是内部超时（10 分钟）
       if (signal?.aborted) {
         throw Object.assign(new Error('已取消'), { aborted: true, ...partial() });

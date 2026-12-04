@@ -24,7 +24,9 @@
 现在真正剩的是三类：
 1. **架构级两条**（还没动）：`annotations` 偏移漂移、图片多轮失忆（快速通道互斥已落地）；
 2. **产品补全三项**：移动端拍照直传、工作台移动体验、多设备在线提示；
-3. **长期还债**：`strict` 渐进收口、L4 打磨（部署自检脚本已落地：`scripts/selfcheck.mjs`）。
+3. **长期还债**：L4 打磨 + `strict` 继续收（`scripts/check-strict.mjs` 已把闸门装上：
+   `noImplicitAny` 只许变少不许变多，`useUnknownInCatchVariables` 已收到 0）。
+   部署自检：`scripts/selfcheck.mjs`；错误可诊断：每个响应带 `X-Request-Id`。
 
 ---
 

@@ -2,6 +2,7 @@
  * 无 node:sqlite 时的同构引擎：内存表 + 原子 JSON 落盘。
  * 形状是「多表多行」，不是旧的 sessions.json 整棵树。
  */
+import { errorMessage } from '../errors.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { TABLES, encodeRow, decodeRow } from './schema.js';
@@ -42,9 +43,9 @@ export function openFileEngine(dataDir) {
     try {
       const corruptTo = file + '.corrupt-' + Date.now();
       fs.copyFileSync(file, corruptTo);
-      console.warn('[orm] 读取失败：' + err.message + '；已隔离到 ' + corruptTo);
+      console.warn('[orm] 读取失败：' + errorMessage(err) + '；已隔离到 ' + corruptTo);
     } catch {
-      console.warn('[orm] 读取失败，使用空库：', err.message);
+      console.warn('[orm] 读取失败，使用空库：', errorMessage(err));
     }
     tables = emptyTables();
   }

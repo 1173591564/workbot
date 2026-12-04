@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { errorMessage } from './errors.js';
 import path from 'node:path';
 import { SCRIPT_ACTIONS_MODE, SCRIPT_READS_MODE } from './surface-hints.js';
 
@@ -80,7 +81,7 @@ function persist() {
     fs.mkdirSync(DATA_DIR, { recursive: true });
     fs.writeFileSync(CONFIG_FILE, JSON.stringify(pick(current), null, 2));
   } catch (err) {
-    console.warn('[config] 写入失败：', err.message);
+    console.warn('[config] 写入失败：', errorMessage(err));
   }
 }
 

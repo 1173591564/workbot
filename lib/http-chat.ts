@@ -1,3 +1,4 @@
+import { errorMessage, isAbortError } from './errors.js';
 import { getConfig } from './config.js';
 import { acquireTurnLock } from './session-lock.js';
 import { deepestLeaf,
@@ -388,11 +389,11 @@ export async function handleChat(req, res, { pathname, method }) {
       // 编号已经在响应头里了（handleRequest 统一生成）：这里取出来随错误事件送回前端，
       // 用户看到的「（编号 abc123）」就能在日志里 grep 到这一行，不用再猜是哪次请求
       const reqId = String(res.getHeader('X-Request-Id') || '');
-      console.warn(`[req ${reqId}] chat 中断：${err.message || '未知错误'}`);
+      console.warn(`[req ${reqId}] chat 中断：${errorMessage(err)}`);
       trySend({
         type: 'error',
-        message: err.message || '未知错误',
-        aborted: !!err.aborted,
+        message: errorMessage(err),
+        aborted: isAbortError(err),
         requestId: reqId || undefined,
       });
     } finally {

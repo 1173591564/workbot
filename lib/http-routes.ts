@@ -1,3 +1,4 @@
+import { errorField, errorMessage } from './errors.js';
 import {
   getConfig,
   publicConfig,
@@ -92,9 +93,9 @@ export async function handleRequest(req, res, { authToken }) {
   } catch (err) {
     if (res.headersSent) {
       // SSE 已经开始，只能补一个错误事件再收尾
-      console.warn(`[req ${reqId}] ${method} ${pathname} → 流中断：${err.message}`);
+      console.warn(`[req ${reqId}] ${method} ${pathname} → 流中断：${errorMessage(err)}`);
       try {
-        res.write(`data: ${JSON.stringify({ type: 'error', message: err.message, requestId: reqId })}\n\n`);
+        res.write(`data: ${JSON.stringify({ type: 'error', message: errorMessage(err), requestId: reqId })}\n\n`);
         res.write('data: {"type":"end"}\n\n');
         res.end();
       } catch {
@@ -102,19 +103,25 @@ export async function handleRequest(req, res, { authToken }) {
       }
       return;
     }
-    const known = err.isUserError || err instanceof SurfaceError;
-    const status = known ? err.status || 400 : 500;
+    // 已知错误 = 我们自己抛的、文案是给用户看的；其余一律 500 并带栈进日志
+    const known = err instanceof UserError || err instanceof SurfaceError
+      || errorField<boolean>(err, 'isUserError') === true;
+    const status = known
+      ? (err instanceof UserError || err instanceof SurfaceError ? err.status : errorField<number>(err, 'status')) || 400
+      : 500;
     // 已知错误只记一行（不带栈，日志可读）；未知错误要栈，否则只能靠猜
-    const line = `[req ${reqId}] ${method} ${pathname} → ${status} ${err.message}`;
+    const line = `[req ${reqId}] ${method} ${pathname} → ${status} ${errorMessage(err)}`;
     if (known) console.warn(line);
     else console.error(line, err);
     const body: { error: string; requestId: string; stale?: unknown; snapshot?: unknown } = {
-      error: err.message || '服务器内部错误',
+      error: errorMessage(err, '服务器内部错误'),
       requestId: reqId,
     };
     // 工作台冲突/归档时把最新快照一并带回，前端不用再发一次请求
-    if (err.stale) body.stale = err.stale;
-    if (err.snapshot) body.snapshot = err.snapshot;
+    const stale = errorField<unknown>(err, 'stale');
+    const snapshot = errorField<unknown>(err, 'snapshot');
+    if (stale) body.stale = stale;
+    if (snapshot) body.snapshot = snapshot;
     json(res, status, body);
   }
 }

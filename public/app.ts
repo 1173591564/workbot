@@ -2,6 +2,7 @@
    DeepSeek 聊天助手 — 前端入口：初始化与事件绑定。
    ========================================================= */
 
+import { errorMessage } from './errors.js';
 import { sweepDrafts } from './surface-drafts.js';
 import { state, els, LS, $, hooks, ui } from './store.js';
 import { api, authToken, toast, applyTheme, currentTheme } from './http.js';
@@ -97,7 +98,7 @@ async function loadConfig() {
     els.keyDot.title = state.config.hasKey ? `已配置 ${state.config.keyHint}` : 'API Key 未配置';
     fillSettingsForm();
   } catch (err) {
-    toast(`读取配置失败：${err.message}`, true);
+    toast(`读取配置失败：${errorMessage(err)}`, true);
   }
 }
 
@@ -451,7 +452,7 @@ function bindEvents() {
       toast('API Key 可用');
     } catch (err) {
       btn.textContent = '测试失败';
-      toast(err.message, true);
+      toast(errorMessage(err), true);
     } finally {
       setTimeout(() => {
         btn.textContent = old;

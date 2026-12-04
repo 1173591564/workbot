@@ -1,4 +1,5 @@
 /* 工作台客户端：快照、草稿、动作流、轮询。 */
+import { errorField } from './errors.js';
 import { resolveContext } from './surface-contract.js';
 import {
   draftList,
@@ -376,7 +377,7 @@ export async function pollSurface(surfaceId) {
     }
     await refreshSessionKeepingScroll();
   } catch (err) {
-    if (err?.status === 404) {
+    if (errorField<number>(err, 'status') === 404) {
       // 工作台没了（会话被删）：别再轮询一个不存在的东西
       stopSurfacePoll(surfaceId);
       state.surfaces.delete(surfaceId);

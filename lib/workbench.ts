@@ -2,6 +2,7 @@
  * 工作台运行时：深度锁、Hermes 回合、动作队列。
  * HTTP 路由仍在 server.js。
  */
+import { errorMessage, isAbortError } from './errors.js';
 import type { ChatSession, ChatNode, ServerEvent, Surface } from './types.js';
 import { evictionProtected, addNode, setLeaf, getSession, updateSession, updateNodeContent, flush, findNode } from './sessions.js';
 import { chatDeep } from './hermes.js';
@@ -331,7 +332,7 @@ export async function runDeepTurn({ session, userNode, prompt, browserPreview = 
     send({ type: 'done', usage: result.usage, finishReason: result.finishReason });
   } catch (err) {
     streamError = err;
-    send({ type: 'error', message: err.message || '未知错误', aborted: !!err.aborted });
+    send({ type: 'error', message: errorMessage(err), aborted: isAbortError(err) });
   }
 
   const out = {
@@ -407,7 +408,7 @@ export async function runDeepTurn({ session, userNode, prompt, browserPreview = 
             // 自动修正是协议合规性的最好反馈：落日志，别只留在动作记录里
             if (warnings.length) console.warn(`[surface] ${surface.id} 补丁自动修正 ${warnings.length} 处：`, warnings.join('；'));
           } catch (err) {
-            out.surfaceResult = { ok: false, error: err.message };
+            out.surfaceResult = { ok: false, error: errorMessage(err) };
           }
         }
       } else if (isPlainObject(parsed) && isPlainObject(parsed.patch)) {
@@ -426,7 +427,7 @@ export async function runDeepTurn({ session, userNode, prompt, browserPreview = 
             send({ type: 'notice', text: `工作台已生成（自动修正 ${created.warnings.length} 处）` });
           }
         } catch (err) {
-          send({ type: 'notice', text: `工作台未通过校验，已忽略：${err.message}` });
+          send({ type: 'notice', text: `工作台未通过校验，已忽略：${errorMessage(err)}` });
         }
       }
     }
@@ -489,7 +490,7 @@ export async function runSurfaceAction(session, surface, action, drafts, send, p
     // runDeepTurn 已经兜住 hermes 的错误；走到这里说明服务端自身出错。
     // 锁由 runDeepTurn 的 finally 按引用释放，这里不要再 delete——会误伤队列刚占的下一把锁。
     console.error('[surface] 动作执行异常：', err);
-    const message = err.message || '服务端错误';
+    const message = errorMessage(err, '服务端错误');
     await surfaces.markActionFailed(surface.id, action.id, message);
     send({ type: 'action_end', actionId: action.id, state: 'failed', error: message, surface: surfaces.snapshot(surface.id) });
     return;
@@ -511,7 +512,7 @@ export async function runSurfaceAction(session, surface, action, drafts, send, p
     }
   } catch (err) {
     // 执行期间会话被删了：工作台和动作记录都已经不在，收尾直接跳过
-    console.error('[surface] 动作收尾失败：', err.message);
+    console.error('[surface] 动作收尾失败：', errorMessage(err));
     return;
   }
   send({
