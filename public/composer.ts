@@ -3,6 +3,7 @@ import { ARTIFACT_FENCE, formatArtifactResponse } from './artifact-contract.js';
 import { SURFACE_FENCE } from './surface-contract.js';
 import { state, els, LS, el, fmtNum, hooks, ui } from './store.js';
 import { api, authHeaders, showAuthGate, toast } from './http.js';
+import { capturePhoto, inShell } from './native.js';
 import {
   syncSessionSurfaces,
   applySnapshot,
@@ -98,6 +99,72 @@ export function renderAttachments() {
 }
 
 const MAX_UPLOAD = 100 * 1024 * 1024;
+
+/**
+ * 「+」入口。触屏设备先给两个选项（拍照 / 选文件），桌面直接弹文件框——
+ * 桌面上没有相机，多一层菜单纯属添乱。
+ */
+export function openAttach() {
+  const menu = els.attachMenu;
+  const coarse = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
+  if (!menu || !coarse) {
+    els.filePicker?.click();
+    return;
+  }
+  if (!menu.hidden) {
+    closeAttach();
+    return;
+  }
+  menu.hidden = false;
+  els.btnAttach?.setAttribute('aria-expanded', 'true');
+  // 点外面关掉：菜单是浮层，用户不点它就该消失
+  setTimeout(() => document.addEventListener('pointerdown', onDocPointer, { once: true }), 0);
+}
+
+function onDocPointer(e: PointerEvent) {
+  const target = e.target as Node | null;
+  if (target && els.attachMenu?.contains(target)) return;
+  if (target && els.btnAttach?.contains(target)) return;
+  closeAttach();
+}
+
+export function closeAttach() {
+  if (els.attachMenu) els.attachMenu.hidden = true;
+  els.btnAttach?.setAttribute('aria-expanded', 'false');
+}
+
+export function attachMenuOpen() {
+  return !!els.attachMenu && !els.attachMenu.hidden;
+}
+
+/**
+ * 拍照入口：壳内优先走原生相机。
+ * 自定义 WebChromeClient 不看 `capture` 属性（它只用 params.createIntent()），
+ * 所以壳里点「拍照」只会弹文件管理器——必须走 NativeBridge.takePhoto。
+ * 浏览器里没有桥，退回 <input capture>：移动 Safari/Chrome 会直接开相机。
+ */
+export async function takePhoto() {
+  const picker = els.cameraPicker;
+  if (inShell()) {
+    try {
+      const files = await capturePhoto();
+      if (!files.length) {
+        toast('没拿到照片，重试一次？', true);
+        return;
+      }
+      await addFiles(files);
+      updateSendState();
+      return;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      // 用户自己取消不是错误，别弹红字骂他
+      if (/取消/.test(msg)) return;
+      toast(`相机打不开：${msg}，试试从文件里选`, true);
+      // 继续往浏览器兜底走，不因为原生路径失败就完全没入口
+    }
+  }
+  picker?.click();
+}
 
 export async function addFiles(fileList: FileList | File[]) {
   for (const file of Array.from(fileList)) {

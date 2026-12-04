@@ -21,6 +21,9 @@ interface AndroidBridge {
   pickFile?: (callbackId: string) => void;
   /** 后续原生实现：把一段文本写成文件（下载目录）。现在没有，页面会退回剪贴板 */
   saveText?: (fileName: string, text: string) => boolean;
+  /** 大文件分块读取（offset 起 length 字节，返回 base64）；只在 chunked payload 上用 */
+  readChunk?: (path: string, offset: number, length: number) => string;
+  deleteTemp?: (path: string) => void;
   takePhoto?: (callbackId: string) => void;
 }
 
@@ -119,5 +122,118 @@ export function flushStorage() {
     } catch {
       /* 单个 flusher 失败不影响其它 */
     }
+  }
+}
+
+/* ---------------- 原生相机 / 文件选择 ----------------
+ *
+ * 壳侧（NativeBridge.java）早就有 `takePhoto` / `pickFile`，回调统一走
+ * `window.__nativeResolve(id, {ok, payloads|payload|error})`——但**页面侧从来没实现过
+ * 这个函数**，等于整条原生通路是死的：壳算好了照片，喊了一个不存在的函数。
+ * 这里补上页面这一半：注册回调入口、把 payload 变成 File、分块读大文件。
+ *
+ * 为什么不直接用 <input capture>：我们的 WebChromeClient.onShowFileChooser 是自定义的
+ * （`params.createIntent()`），它不看 isCaptureEnabled()，所以安卓上点「拍照」
+ * 只会弹出文件管理器。壳内必须走原生相机。
+ */
+
+export interface NativeFilePayload {
+  name: string;
+  mime?: string;
+  size?: number;
+  /** 小文件：base64 */
+  data?: string;
+  /** 大文件：私有目录里的临时路径 + chunked=true */
+  path?: string;
+  chunked?: boolean;
+}
+
+type NativeResult = { ok: boolean; payloads?: NativeFilePayload[]; payload?: NativeFilePayload | string; error?: string };
+const pendingNative = new Map<string, (res: NativeResult) => void>();
+let nativeSeq = 0;
+
+/** 壳的结果入口。页面重新加载后迟到的结果直接丢——不能让上一轮的回调复活 */
+export function installNativeResolver() {
+  (window as any).__nativeResolve = (id: string, res: NativeResult) => {
+    const done = pendingNative.get(id);
+    if (!done) return;
+    pendingNative.delete(id);
+    done(res || { ok: false, error: '空结果' });
+  };
+}
+
+function nativeCall(method: 'takePhoto' | 'pickFile'): Promise<NativeFilePayload[]> {
+  const b = bridge();
+  const fn = b?.[method];
+  if (!fn) return Promise.reject(new Error('这个版本的应用不支持'));
+  nativeSeq += 1;
+  const id = `n${Date.now().toString(36)}-${nativeSeq}`;
+  return new Promise((resolve, reject) => {
+    pendingNative.set(id, (res) => {
+      if (!res.ok) {
+        reject(new Error(res.error || '已取消'));
+        return;
+      }
+      const list = res.payloads
+        || (typeof res.payload === 'string' ? [JSON.parse(res.payload)] : res.payload ? [res.payload] : []);
+      resolve(list.filter(Boolean));
+    });
+    try {
+      fn.call(b, id);
+    } catch (err) {
+      pendingNative.delete(id);
+      reject(err instanceof Error ? err : new Error(String(err)));
+    }
+  });
+}
+
+/** 调系统相机拍一张，返回可直接进 addFiles 的 File 列表 */
+export async function capturePhoto(): Promise<File[]> {
+  if (!bridge()?.takePhoto) throw new Error('这个版本的应用不支持拍照');
+  return (await nativeCall('takePhoto')).map(payloadToFile).filter(Boolean) as File[];
+}
+
+/** base64 → 字节；atob 在 WebView 里一直有 */
+function base64Bytes(b64: string): Uint8Array<ArrayBuffer> {
+  const bin = atob(b64);
+  const out = new Uint8Array(new ArrayBuffer(bin.length));
+  for (let i = 0; i < bin.length; i += 1) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+const CHUNK = 4 * 1024 * 1024;
+const MAX_NATIVE_BYTES = 100 * 1024 * 1024;   // 与前端 100MB 上传上限对齐
+
+/**
+ * payload → File。
+ * 小文件 Java 侧已经 base64 好了；大文件只给了私有目录的临时路径，
+ * 得分块读回来再拼——一次性读一个 80MB 的 base64 字符串会把 WebView 撑爆。
+ */
+function payloadToFile(p: NativeFilePayload): File | null {
+  try {
+    const name = p.name || 'photo.jpg';
+    const mime = p.mime || 'application/octet-stream';
+    if (p.chunked && p.path) {
+      const size = Number(p.size || 0);
+      if (!size || size > MAX_NATIVE_BYTES) return null;
+      const b = bridge();
+      if (!b?.readChunk) return null;
+      const parts: Uint8Array<ArrayBuffer>[] = [];
+      for (let offset = 0; offset < size; offset += CHUNK) {
+        const b64 = b.readChunk(p.path, offset, Math.min(CHUNK, size - offset));
+        if (!b64) return null;                       // 读一半失败：整个文件当失败，别交半张图上去
+        parts.push(base64Bytes(b64));
+      }
+      try {
+        b.deleteTemp?.(p.path);
+      } catch {
+        /* 临时文件删不掉不影响这次上传 */
+      }
+      return new File(parts, name, { type: mime });
+    }
+    if (!p.data) return null;
+    return new File([base64Bytes(p.data)], name, { type: mime });
+  } catch {
+    return null;
   }
 }

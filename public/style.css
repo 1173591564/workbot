@@ -976,6 +976,7 @@ html[data-theme="dark"] .tok-f { color: #8fb0c8; }
 }
 .composer {
   pointer-events: auto;
+  position: relative;      /* 「+」的分支菜单以它为定位基准 */
   max-width: var(--reading);
   margin: 0 auto;
   background: var(--surface);
@@ -1541,6 +1542,50 @@ sup.cite:hover { background: color-mix(in srgb, var(--accent) 24%, transparent);
   color: var(--text-faint);
 }
 .attach-btn:hover { color: var(--text); background: var(--surface-2); }
+
+/* 「+」的分支菜单：拍照 / 选择文件。
+   不做成工具栏里并列的第二个按钮——390 宽下那排 pill 已经排满，多一个 34px
+   就把「深度任务 / 深度思考 / 联网搜索」挤成两行。拍照是低频操作，收进菜单更合适。 */
+.attach-menu {
+  position: absolute;
+  left: 10px;
+  bottom: calc(100% - 6px);
+  z-index: 12;
+  min-width: 216px;
+  max-width: calc(100% - 20px);
+  padding: 5px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--surface);
+  box-shadow: 0 12px 32px -12px rgba(24, 19, 12, .38);
+}
+.attach-menu[hidden] { display: none; }
+.attach-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 9px 10px;
+  border: none;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 13.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.attach-menu-item:hover { background: var(--accent-soft); color: var(--accent); }
+.attach-menu-item span:not(.attach-menu-hint) { flex: 0 0 auto; }
+.attach-menu-item .attach-menu-hint {
+  margin-left: auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11.5px;
+  color: var(--text-faint);
+}
 
 /* 中止提示：附在已生成内容末尾，不覆盖正文 */
 .stop-note {

@@ -5,7 +5,7 @@
 import { sweepDrafts } from './surface-drafts.js';
 import { state, els, LS, $, hooks, ui } from './store.js';
 import { api, authToken, toast, applyTheme, currentTheme } from './http.js';
-import { copyText as nativeCopyText, flushStorage, inShell, openExternal, shellVersion } from './native.js';
+import { copyText as nativeCopyText, flushStorage, inShell, installNativeResolver, openExternal, shellVersion } from './native.js';
 import { stopAllSurfacePolls, pollSurface } from './surfaces-client.js';
 import {
   updateSendState,
@@ -25,7 +25,7 @@ import {
   cancelEdit,
   startEdit,
 } from './chat-ui.js';
-import { addFiles, send, stopStreaming, retrySend, refreshSession } from './composer.js';
+import { addFiles, attachMenuOpen, closeAttach, openAttach, send, stopStreaming, retrySend, refreshSession, takePhoto } from './composer.js';
 import { bindBackup } from './backup.js';
 import { initPanel, closePanel } from './panel.js';
 import {
@@ -65,6 +65,9 @@ async function init() {
   els.modelSelect.value = state.model;
 
   // 先绑输入，再拉配置：模块图变大后 init 更慢，等配置会让发送键一直 disabled。
+  // 壳的回调入口（window.__nativeResolve）必须在任何原生调用之前装好：
+  // 照片可能是几百毫秒后才回来的，晚装一步就丢了这一张
+  installNativeResolver();
   bindEvents();
   await loadConfig();
   await loadSessions();
@@ -116,7 +119,15 @@ function bindEvents() {
   });
 
   /* 附件：按钮 / 选择文件 / 粘贴 */
-  els.btnAttach?.addEventListener('click', () => els.filePicker?.click());
+  // 「+」：触屏先给「拍照 / 选择文件」，桌面直接开文件框（见 composer.openAttach）
+  els.btnAttach?.addEventListener('click', () => openAttach());
+  els.attachMenuCamera?.addEventListener('click', () => { closeAttach(); void takePhoto(); });
+  els.attachMenuFile?.addEventListener('click', () => { closeAttach(); els.filePicker?.click(); });
+  els.cameraPicker?.addEventListener('change', async () => {
+    if (els.cameraPicker.files?.length) await addFiles(els.cameraPicker.files);
+    els.cameraPicker.value = '';      // 同一张照片连拍两次也要能触发 change
+    updateSendState();
+  });
   els.filePicker?.addEventListener('change', async () => {
     if (els.filePicker.files?.length) await addFiles(els.filePicker.files);
     els.filePicker.value = '';
@@ -356,6 +367,8 @@ function bindEvents() {
     if (!els.settingsModal.hidden) { closeSettings(); return true; }
     // 面板展开时聊天流被整块让位——不关它就等于「返回键把 app 退了，工作台还开着」
     if (state.panel?.open) { closePanel(); return true; }
+    // 「+」的菜单是最轻的浮层，先关它——别一按返回就把整个抽屉收了
+    if (attachMenuOpen()) { closeAttach(); return true; }
     if (els.app.classList.contains('mobile-open')) { els.app.classList.remove('mobile-open'); return true; }
     if (ui.editSession) { cancelEdit(); return true; }
     return false;

@@ -103,7 +103,9 @@ android-app/
 | `openUrl(url)` | 系统浏览器 | `openExternal()`：壳内所有 `http(s)` 链接（含工作台/引用卡）都走它，否则 `target=_blank` 会在同一个 WebView 里把 app 顶掉 |
 | `copyText(text)` | ClipboardManager | `copyText()`：WebView 里 `navigator.clipboard` 可能被拒，壳内优先走桥 |
 | `getVersionName()` | 版本号 | 设置页底部显示「Android 客户端 x.y.z」，报问题时先问这个 |
-| `pickFile` / `takePhoto` / `readChunk` / `deleteTemp` | 旧的直传链路 | **现行前端不用**（上传在服务器做）。留作兼容，删之前先确认没有旧包在用 |
+| `takePhoto(id)` / `readChunk(path,offset,len)` / `deleteTemp(path)` | 系统相机（FileProvider 输出到私有目录）→ 小文件 base64、大文件分块读 | `public/native.ts` `capturePhoto()`：`+` 菜单里「拍照」→ payload 拼成 `File` → 走服务器上传。分块按 4MB 读，读完删临时文件 |
+| `window.__nativeResolve(id, {ok, payloads\|payload\|error})` | **页面侧必须实现**，壳用它回结果 | `public/native.ts` `installNativeResolver()`（`init()` 里第一个装）。漏装的话壳拍的照会消失得无声无息——这条通路曾经既没实现也没人发现 |
+| `pickFile` | 旧的直传链路 | **现行前端不用**（`+`→「选择文件」走 `<input type=file>` + `onShowFileChooser`）。留作兼容，删之前先确认没有旧包在用 |
 
 ### 改完前端要做的三件事
 
