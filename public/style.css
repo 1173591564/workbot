@@ -1787,6 +1787,10 @@ html[data-theme="dark"] .surface { box-shadow: 0 1px 0 rgba(255, 255, 255, .03);
   z-index: 2;
   background: var(--surface);
 }
+@media (pointer: coarse) {
+  .surface.is-expanded .surface-head { padding: 8px 12px; }
+  .surface-body { padding-bottom: calc(20px + var(--safe-bottom, 0px)); }
+}
 
 /* 展开为独立工作面板：聊天在左作控制通道，面板在右作工作台。
    不搬移 DOM（脚本岛 iframe 会重载丢状态），纯定位放大。 */
@@ -1837,13 +1841,18 @@ html[data-theme="dark"] .surface { box-shadow: 0 1px 0 rgba(255, 255, 255, .03);
   position: fixed;
   top: 44px;
   right: 0;
-  bottom: 0;
+  /* 键盘是「盖」上来的（WebView 布局不收缩），壳把高度写进 --safe-bottom。
+     不跟着抬起来，编辑面板里的字段就是「打字打到键盘底下」。 */
+  bottom: var(--safe-bottom, 0px);
   z-index: 89;
   width: clamp(420px, 55vw, 860px);
   margin: 0;
   border-radius: 0;
   border-right: none;
   overflow-y: auto;
+  /* 滚动落点也留出键盘高度，否则 scrollIntoView 之后字段还贴着键盘边 */
+  scroll-padding-bottom: calc(24px + var(--safe-bottom, 0px));
+  overscroll-behavior: contain;   /* 滚到底别把整页一起带着滚 */
   box-shadow: -24px 0 70px -20px rgba(24, 19, 12, .55);
 }
 /* 宽屏是真并排：聊天列让出面板宽度，输入框一直是活的控制通道——
@@ -2369,7 +2378,9 @@ html[data-theme="dark"] .s-btn.v-primary { color: #1a1710; }
   .msg-actions { gap: 4px; margin-top: 6px; }
   .msg-actions button { padding: 7px 9px; min-height: 34px; }
   .branch-switch button { min-width: 30px; min-height: 30px; }
-  .surface-expand { width: 34px; height: 34px; }
-  .surface-expand svg { width: 16px; height: 16px; }
+  /* 展开/收起是面板唯一的出入口，给到 40px（比其它热区再大一档）：
+     按不中它 = 被困在面板里，只能靠系统返回键 */
+  .surface-expand { width: 40px; height: 40px; margin-right: -8px; }
+  .surface-expand svg { width: 18px; height: 18px; }
   .panel-collapse, .panel-plus { min-width: 32px; min-height: 32px; }
 }

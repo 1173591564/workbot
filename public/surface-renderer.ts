@@ -37,6 +37,7 @@ const ICONS = {
   info: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v5.5M12 7.5v.01"/></svg>',
   conflict: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4 2.8 20h18.4L12 4Z"/><path d="M12 10v4M12 17v.01"/></svg>',
   expand: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M9 4H4v5M15 4h5v5M9 20H4v-5M15 20h5v-5"/></svg>',
+  collapse: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9h16M4 15h16"/></svg>',
 };
 const icon = (name, cls = '') => {
   const node = el('span', `s-ico${cls ? ` ${cls}` : ''}`);
@@ -696,7 +697,14 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
   const expandBtn = el('button', 'surface-expand');
   expandBtn.type = 'button';
   expandBtn.title = '展开为独立面板（Esc 收回）';
-  expandBtn.append(icon('expand'));
+  /* 两个图标都在，靠 hidden 切换。
+     不要用 replaceChildren 在点击过程中换图标：被换掉的那个节点在事件冒泡到
+     头部/根节点时已经不在文档里，`e.target.closest('.surface-expand')` 返回 null，
+     于是「点了收起按钮」被当成「点了别处」→ 立刻又展开，手机上表现就是点了没反应。 */
+  const iconExpand = icon('expand');
+  const iconCollapse = icon('collapse');
+  iconCollapse.hidden = true;
+  expandBtn.append(iconExpand, iconCollapse);
   head.append(headMain, meta, expandBtn);
   const banner = el('p', 'surface-banner');
   const bannerText = el('span');
@@ -996,7 +1004,13 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
     else if (!teardown && expandedSurfaceId === surfaceId) expandedSurfaceId = null;
     root.classList.toggle('is-expanded', on);
     expandBtn.classList.toggle('is-on', on);
-    expandBtn.title = on ? '收回聊天流（Esc）' : '展开为独立面板（Esc 收回）';
+    expandBtn.title = on ? '收起，回到聊天（Esc）' : '展开为独立面板（Esc 收回）';
+    // 读屏与手机上都靠这个说清「按了会回到聊天」，图标本身没有文字
+    expandBtn.setAttribute('aria-label', on ? '收起工作台，回到聊天' : '展开工作台');
+    expandBtn.setAttribute('aria-expanded', on ? 'true' : 'false');
+    // 图标跟着状态换：展开时还挂着「四角箭头」，按钮就在骗自己
+    iconExpand.hidden = on;
+    iconCollapse.hidden = !on;
     // 聊天列压缩由面板外壳统一负责（has-panel-open）——工作台只是面板的一个页型
     if (!teardown) hooks.surfaceExpanded?.(on ? surfaceId : null, { restored });
     if (on) {
@@ -1027,6 +1041,29 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
   root.addEventListener('click', (e) => {
     if (!expanded && !(e.target as Element).closest('.surface-expand')) setExpanded(true);
   });
+  /* 手机上键盘是「盖」上来的（WebView 布局不收缩），壳把键盘高度写进 --safe-bottom。
+     面板若还是 bottom:0，用户点进字段就等于把字段交给键盘盖住——所以：
+     ① CSS 上让 .surface.is-expanded 的 bottom 跟着 --safe-bottom；
+     ② 焦点进来 / 键盘高度变化时，把那个字段滚到可见区中间。 */
+  const keepFocusVisible = (el?: HTMLElement | null) => {
+    if (!el) return;
+    if (!/^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)) return;
+    // 等键盘动画（~250ms）走完再量，否则算出来的是键盘弹起前的位置
+    window.setTimeout(() => {
+      if (!expanded || !el.isConnected) return;
+      el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    }, 260);
+  };
+  body.addEventListener('focusin', (e) => {
+    if (expanded) keepFocusVisible(e.target as HTMLElement);
+  });
+  const onSafeArea = () => {
+    if (!expanded) return;
+    const active = document.activeElement as HTMLElement | null;
+    if (active && body.contains(active)) keepFocusVisible(active);
+  };
+  window.addEventListener('safearea', onSafeArea);
+
   const onKey = (e) => { if (e.key === 'Escape' && expanded) setExpanded(false); };
   document.addEventListener('keydown', onKey);
   // 视图重建后恢复展开（在同一个 microtask 之后，等节点先挂进文档）
