@@ -23,13 +23,42 @@ import type { Db } from './orm/db.js';
 const MAX_SESSIONS = 200;
 
 let store: { sessions: SessionTree[] } = { sessions: [] };
+let hermesFloors: Record<string, number> = {};
+
+function loadHermesFloors(db: Db): void {
+  try {
+    const row = db.get('meta', { key: 'hermes_tombstones' }) as { value?: string } | null;
+    const parsed: unknown = row?.value ? JSON.parse(row.value) : null;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      hermesFloors = {};
+      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+        if (typeof v === 'number' && Number.isInteger(v) && v >= 0) hermesFloors[k] = v;
+      }
+      return;
+    }
+  } catch { /* ignore */ }
+  hermesFloors = {};
+}
+
+export function getHermesFloor(sessionId: string): number {
+  return hermesFloors[sessionId] || 0;
+}
+
+export function bumpHermesFloor(sessionId: string, minGen: number): void {
+  if (!sessionId || !Number.isInteger(minGen) || minGen <= (hermesFloors[sessionId] || 0)) return;
+  hermesFloors[sessionId] = minGen;
+  write((db) => db.upsert('meta', { key: 'hermes_tombstones', value: JSON.stringify(hermesFloors) }));
+}
 
 function load() {
   try {
-    store = { sessions: loadSessionsFromDb(getDb()) };
+    const db = getDb();
+    store = { sessions: loadSessionsFromDb(db) };
+    loadHermesFloors(db);
   } catch (err) {
     console.warn('[sessions] 读取失败，使用空存储：', errorMessage(err));
     store = { sessions: [] };
+    hermesFloors = {};
   }
 }
 
@@ -177,6 +206,15 @@ export function importSessions(incoming: unknown): { imported: number; skipped: 
       continue;
     }
     for (const n of nodes) usedNodeIds.add(n.id);
+    const floor = getHermesFloor(raw.id);
+    let hermesId = typeof raw.hermesId === 'string' ? raw.hermesId : undefined;
+    let hermesGen = typeof raw.hermesGen === 'number' ? raw.hermesGen : undefined;
+    let deepSeedPending = raw.deepSeedPending === true ? true : undefined;
+    if (floor > 0 && (hermesId || hermesGen !== undefined) && (hermesGen || 0) < floor) {
+      hermesGen = floor;
+      hermesId = `cb-${raw.id}-r${floor}`;
+      deepSeedPending = true;
+    }
     staged.push({
       id: raw.id,
       title: String(raw.title || '旧对话').slice(0, 80),
@@ -185,9 +223,9 @@ export function importSessions(incoming: unknown): { imported: number; skipped: 
       updatedAt: typeof raw.updatedAt === 'number' ? raw.updatedAt : now,
       nodes,
       leafId: typeof raw.leafId === 'string' ? raw.leafId : (nodes[nodes.length - 1].id),
-      hermesId: typeof raw.hermesId === 'string' ? raw.hermesId : undefined,
-      hermesGen: typeof raw.hermesGen === 'number' ? raw.hermesGen : undefined,
-      deepSeedPending: raw.deepSeedPending === true ? true : undefined,
+      hermesId,
+      hermesGen,
+      deepSeedPending,
     });
     have.add(raw.id);
     imported += 1;
@@ -333,9 +371,17 @@ export function updateNodeContent(sessionId: string, nodeId: string, content: st
 }
 
 export function deleteSession(id: string): boolean {
+  const target = getSession(id);
   const before = store.sessions.length;
   store.sessions = store.sessions.filter((s) => s.id !== id);
-  if (store.sessions.length !== before) write((db) => dropSessionRows(db, id));
+  if (store.sessions.length !== before) {
+    write((db) => {
+      if (target && (target.hermesId || target.hermesGen)) {
+        bumpHermesFloor(id, (target.hermesGen || 0) + 1);
+      }
+      dropSessionRows(db, id);
+    });
+  }
   return store.sessions.length !== before;
 }
 
@@ -473,27 +519,23 @@ export function setLeaf(sessionId: string, nodeId: string | null): SessionTree |
 /**
  * 构造一条用户消息的 content。
  *
- * 附件分两种走法：
- *   - 图片：本轮带了 data URL 就用 image_url（原图最准）；历史轮次没有 data URL
- *     时退回 fileId —— 官方支持用 Files API 的 file_id 引用图片。
- *     这样 sessions.json 里不用存整张图的 base64。
- *   - 其它文件：{type:'file', file_id}，让官方去解析。
- *
+ * 附件走法（实证 DeepSeek API）：
+ *   - 兜底内联原图：有 data URL (`f.image`) 时走 image_url；
+ *   - 原生图片 (`purpose=user_data`) 与文档：统一走 `{ type: 'file', file_id }`，
+ *     官方视觉模型跨轮直接读取，不用在库里存 base64；
+ *   - 历史遗留旧版图片（`purpose=text_recognition` 或 `imageDropped`）：OCR 对图是文本解析、
+ *     非原图视觉，保留占位说明。
  */
 export function userContent(text = '', files: any[] = []) {
   if (!files || !files.length) return text;
   const parts = [];
-  const notes = [];      // 没带原图、又不是文档的附件，用一句话说明
+  const notes = [];      // 没带原图、又不能用 file_id 复用的历史遗留图片，用一句话说明
   for (const f of files) {
     if (f.image) {
-      // 本轮带了原图：走 image_url 最准
       parts.push({ type: 'image_url', image_url: { url: f.image } });
-    } else if (f.fileId && !isImageFile(f)) {
-      // 文档：交给官方解析
+    } else if (f.fileId && !isLegacyDroppedImage(f)) {
       parts.push({ type: 'file', file_id: f.fileId });
-    } else if (isImageFile(f)) {
-      // 历史轮次的图片：base64 已剥掉，拿 file_id 当文档喂会被官方拒绝
-      // （图片是 text_recognition 解析出来的，不是文档）。这里只留一句占位。
+    } else if (isLegacyDroppedImage(f)) {
       notes.push(`（之前发过一张图片${f.name ? `：${f.name}` : ''}）`);
     }
   }
@@ -504,9 +546,16 @@ export function userContent(text = '', files: any[] = []) {
   return parts;
 }
 
-/** 按 purpose / 文件名判断是不是图片附件 */
-function isImageFile(f: { purpose?: string; name?: string } = {}) {
-  if (f.purpose === 'text_recognition') return true;
+/**
+ * 历史遗留「已省略图片」判定：
+ * - `purpose === 'user_data'` 的图片支持跨轮原生 `file_id` 视觉引用，不省略；
+ * - 旧版上传（无 purpose 或 `text_recognition` 且文件名/isImage 指向图片）或明确 `imageDropped` 的保留占位；
+ * - 未知扩展名的普通文档（`purpose=text_recognition`）不得误判为图片。
+ */
+function isLegacyDroppedImage(f: { purpose?: string; name?: string; imageDropped?: boolean; isImage?: boolean } = {}) {
+  if (f.purpose === 'user_data') return false;
+  if (f.imageDropped) return true;
+  if (f.isImage) return true;
   return /\.(png|jpe?g|webp|gif|bmp|tiff?)$/i.test(String(f.name || ''));
 }
 

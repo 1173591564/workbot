@@ -113,7 +113,7 @@ test('界面上：报错文本带编号，用户念得出来', { skip, timeout: 
   await context.addInitScript((token) => localStorage.setItem('ds.token', token), TOKEN);
   const page = await context.newPage();
   await page.goto(bot.base);
-  await page.waitForSelector('#input');
+  await page.waitForSelector('#messages .welcome');
 
   await page.fill('#input', '这句会失败');
   await page.click('#btnSend');

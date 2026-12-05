@@ -1,93 +1,62 @@
-# 两条架构级问题的设计（等你拍板，还没动代码）
+# 两条架构级问题的实证结论与落地设计（L2-3 / L2-4 已落地）
 
-> 这两条都在**核心链路上**，改错的表现不是「界面难看」而是「历史坏了 / 引用飘了」，
-> 所以按约定先出设计、你点头再写代码。文中的行号以当前分支为准，随时会漂，以函数名为准。
-
----
-
-## L2-3 `annotations` 偏移漂移
-
-### 现在是什么样
-
-1. 模型在回答末尾给出 `annotations`，其中 `url_citation.start_index / end_index` 是
-   **模型原始输出**里的码点偏移（`lib/deepseek.ts` 把这一帧原样透传）。
-2. 客户端在流式过程中会**改写 `content`**：遇到工具调用时 `roundBreak = true`，
-   下一段正文开始前补两个换行（`public/composer.ts` 的 `case 'content'`）。
-   这一步让「正文分段」好看，但它改变了字符数。
-3. 流结束后 `end` 事件带回落库的正文；服务端存的是模型原文，客户端存的是**改写过**的正文
-   （`lib/http-chat.ts` 里 `content` 拼装处）。
-4. 渲染时 `applyAnnotations`（`public/chat-ui.ts`）用「DOM 文本 ↔ 原文」双指针对齐，
-   沿途跳过一批装饰字符（`SKIP` 集合：空白、`**`、`` ` ``、`#`、`|`…），再把偏移映射回 DOM。
-
-### 问题出在哪
-
-- **落库的偏移和实际渲染的正文不是同一份文本。** 补过换行的那一轮，偏移整体后移；
-  指针算法只跳过「装饰字符」，补出来的换行不是装饰字符里被跳的那种位置，于是角标逐轮偏移。
-- 第 4 步的对齐是**启发式**：同一个字符在正文里出现多次时，双指针可能选错位置。
-  它现在能跑，是因为多数回答里引用位置附近的文本足够独特；一旦回答里出现重复短语
-  （表格、并列短句），就会飘到同名的另一处。
-- 症状很隐蔽：角标还在，点开也能跳，只是跳到了相邻的句子——用户不会报 bug，只会觉得「不太准」。
-
-### 三个选项
-
-| 方案 | 做法 | 代价 | 风险 |
-| --- | --- | --- | --- |
-| **A. 锚点原文**（推荐） | 落库时把每个引用存成 `{ quote: 前后各 24 字的原文片段, offset, length }`；渲染时在**当前正文**里搜 `quote`，找到就定位，找不到就退化成「附在段末」。 | 服务端多存几十字节/条；渲染多一次字符串搜索 | 彻底摆脱偏移与改写耦合；引文重复时仍可能选错，但可以加「优先距离 offset 最近的匹配」 |
-| B. 改写不变长 | 去掉补换行这一步，改成让渲染层处理分段（例如按工具调用切成多个 `prose` 块）。 | 要动渲染结构与历史数据 | 老会话里已有的偏移依然是错的，仍需一次迁移 |
-| C. 存两份 | 同时存「渲染正文」与「原文」，偏移只对原文有效，渲染时用原文定位再映射。 | 存储翻倍；两份正文可能再次分叉 | 复杂度最高，收益与 A 接近 |
-
-### 我建议
-
-先做 **A 的最小版**：
-
-1. `lib/sessions.ts` 落库时，对每个 citation 用原文切出 `quote`（前后各 24 字）并保留 `offset`；
-2. `public/chat-ui.ts` 的 `applyAnnotations` 优先按 `quote` 搜索，搜索不到再走现有指针算法（保留兜底，
-   老数据不用迁移）；
-3. 顺带把「补换行」挪到渲染层（`content` 不再被改写），这样**新**数据从一开始就不会漂；
-4. 测试：造一条「工具调用 + 引用」的回答，断言角标位置；再造一条「正文里有重复短语」的，断言选最近的那个。
-
-预计 1–1.5 天。要我按这个做，回一句「L2-3 按方案 A 做」即可。
+> 2026-12-05 实测 DeepSeek 官方 API + 源码全链路审计后，原草案的两条核心假设均被实证纠正，
+> 并直接按以下更彻底、零历史迁移的方案落地。
 
 ---
 
-## L2-4 图片多轮失忆
+## L2-3 `annotations` 偏移漂移 —— 已落地
 
-### 现在是什么样
+### 源码与实测纠偏
 
-- 上传时图片以 base64 内联进请求（`MAX_INLINE_IMAGE` ≈ 0.9MB 以上直接不发，标 `imageDropped`）。
-- 落库时**主动剥掉 base64**（`lib/http-chat.ts` 的 `filesForStore`），只留 `{ name, fileId, imageDropped: true }`。
-- 界面在附件条上把这种标成「已省略」（`public/chat-ui.ts`）。
-- 于是从第二轮起，模型看不到图，只有一段占位——但用户以为它还记着。
-  这就是「失忆」的真实来源：**不是模型忘了，是我们没给**。
+1. **老会话数据库从未错位**：`lib/http-chat.ts` 服务端一直存模型原始 `content` 与原始 `annotations`，
+   没有执行客户端的 `roundBreak`。实测 `api.deepseek.com` 返回的 `url_citation.start_index / end_index`
+   对原始 `content` 的 Unicode 码点精确匹配（老数据零迁移）。
+2. **四个真实 bug**：
+   - **流式期左偏 2 字**：联网搜索首轮 `tool_start` 发生在 `content === ''` 时，原 `public/composer.ts`
+     在首块正文到达前给本地 `content` 头部拼上 `\n\n`（+2 码点），导致流结束瞬间角标整体左偏 2 字，
+     直到 `refreshSession()` 拉回服务端原文才恢复。
+   - **同落点倒序**：多条引用共享同一 `end_index` 时，原 `parent.insertBefore(sup, node.nextSibling)` 循环
+     导致角标倒排成 `[3][2][1]`。
+   - **DOM 渲染后双指针脆弱**：Markdown 销毁标记字符、长 URL（>400 字符）撞破 `guard < 400`、
+     Temml 数学符号（`\alpha` → `α`）压低匹配率（`< 0.85` 触发整段放弃角标），以及链接/表格分隔行字符误撞。
+   - **参考摘要首部杂字符**：相邻引用 `start_index` 常紧接上一句句号，`stripMarkdownNoise` 摘要开头带出 `。- `。
 
-### 关键未知
+### 最终实现
 
-官方 API 能否在后续轮次用 `file_id` 引用早先的图片：
-- 若**能**：落库保留 `fileId`，发请求时用 `file_id` 传，图片就真的跨轮存活（最佳解，但要确认接口与计费）。
-- 若**不能**：就得在产品上说清楚（这正是 D#8 的另一半）。
-
-这件事必须先验证（一条真实请求即可），我无法在这里替你验证——需要一把可用的 key 和一个 file 上传通道。
-
-### 两个方向
-
-**方向 1：真修（依赖上面的验证结果）**
-- 落库保留 `fileId` 与 `purpose`，请求体改用 file 引用而非 base64；
-- 需要处理：file 过期、权限、以及「同一 file 被多轮引用」的计费是否重复。
-
-**方向 2：说清楚（不依赖外部，0.5 天）**
-- 把「已省略」改成能读懂的话：**「图片只在当轮可见」**；
-- 在图片附件条上加一个 `title`/可点开的说明，讲明白第二轮的提问需要重新附图；
-- 顺带在「重新生成 / 编辑旧提问」时提示：这条提问带的图已经不在上下文里。
-
-### 我建议
-
-先做**方向 2**（今天就能做完、没有外部依赖），同时保留 `fileId` 不动；
-等你验证了「官方能否跨轮引用 file_id」，再决定要不要做方向 1。
-这样最坏情况下产品也不撒谎，最好情况下再升级成真·多模态多轮。
+1. **原文零改写**（`public/composer.ts`）：快速模式不再触发 `roundBreak` 正文拼换行（仅深度模式保留分段），
+   使流式正文、落库正文、多轮回传正文 100% 字节一致。
+2. **前置码点注入**（`public/markdown.ts` `renderMarkdownWithCitations` + `public/chat-ui.ts`）：
+   - 在 `Array.from(raw)` 精确码点 `end_index` 处先分组按序注入零冲突私用区哨兵（避开围栏代码，
+     落在公式/行内代码/链接 URL/图片/裸 URL 内时贴齐到闭合符后，落在换行/表格 `|` 后向左贴齐）；
+   - 正常跑完 `renderMarkdown` 再把哨兵替换为正序 `[1][2][3]` `<sup class="cite">` 并绑定点击与键盘焦点事件；
+   - `public/references.ts` 的 `stripMarkdownNoise` 顺带剥离摘要首部多余标点/列表符。
 
 ---
 
-## 需要你拍板的两句
+## L2-4 图片多轮失忆 —— 已落地
 
-1. L2-3 是否按方案 A（锚点原文 + 渲染层分段）做？
-2. L2-4 先做方向 2（文案说实话），方向 1 等 file_id 验证结果？
+### DeepSeek 官方 API 实测结论
+
+1. `POST /files` 使用 `purpose=user_data` **原生支持图片**（JPEG / PNG / GIF / WebP，最大 64 MiB，不收 OCR 费），
+   不传 `expires_after` 时永久保留。
+2. Chat Completions 传入 `{ type: 'file', file_id }`（即与文档完全一致的结构），`deepseek-flash` 原生读取视觉 token；
+   实测 2 轮对话（仅第一轮传 `file_id`，第二轮纯文字追问、全程零 base64）可稳定答出首轮图片内容。
+3. 此前失忆的真正原因是上传端把图片错设为 `purpose=text_recognition`（OCR 幻觉，无视觉 token），
+   迫使 `userContent` 在第二轮跳过 `file_id`。
+4. 边界行为实测：`deepseek-v4-pro` 接收图片 `file_id` 不报错但回复无法看图；
+   `file_id` 被删除/过期/跨账号时上游固定返回 HTTP 400 `.messages: the following file_ids do not exist...`。
+
+### 最终实现
+
+1. **原生 `user_data` 上传**（`public/composer.ts` + `public/store.ts`）：
+   - JPEG/PNG/GIF/WebP 直接用 `purpose=user_data` 上传（64 MiB 上限），不再在请求体里重复塞 base64；
+   - BMP/TIFF 先在客户端转成 JPEG 再按 `user_data` 上传（仅转码失败时保留原 `text_recognition` + base64 兜底）；
+   - 选择 `deepseek-v4-pro` 附带图片时提示切到 `deepseek-flash`。
+2. **跨轮与重生成全打通**（`lib/sessions.ts` + `lib/http-chat.ts` + `public/chat-ui.ts`）：
+   - `userContent` 对 `purpose === 'user_data'` 的图片与所有普通文档统一发 `{ type: 'file', file_id }`，
+     消除「重新生成第一轮丢图」「多轮追问失忆」「未知非图片 `text_recognition` 文档误判为图片」三个 bug；
+   - 对历史遗留 `text_recognition` / `imageDropped` 旧图片保留占位文案与芯片「仅当轮可见」提示；
+     `user_data` 图片刷新后稳定显示「图片」。
+3. **失效 `file_id` 自动降级重试**（`lib/http-chat.ts` `extractMissingFileIds` / `stripMissingFileIds`）：
+   - 捕获上游 400 `file_ids do not exist`（过期或换 Key），发射提示 `notice` 并把失效分片降级为文字占位后自动重试一次，保证老会话不卡死。

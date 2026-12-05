@@ -31,7 +31,7 @@ async function openPage(t, bot, viewport) {
   await context.addInitScript((token) => localStorage.setItem('ds.token', token), TOKEN);
   const page = await context.newPage();
   await page.goto(bot.base);
-  await page.waitForSelector('#input');
+  await page.waitForSelector('#messages .welcome');
   return { page, context };
 }
 
@@ -54,7 +54,7 @@ test('横屏手机：侧栏变浮层、菜单能开关、输入框仍在视野�
   // 侧栏是 transform 过渡进来的，别在动画中途断言
   await waitFor(async () => {
     const left = await page.$eval('#sidebar', (el) => el.getBoundingClientRect().left);
-    return Math.abs(left) < 1 ? left : false;
+    return Math.abs(left) < 1;
   }, { what: '侧栏滑到位' });
   assert.equal(await page.$eval('.scrim', (el) => getComputedStyle(el).display !== 'none'), true, '要有遮罩');
 

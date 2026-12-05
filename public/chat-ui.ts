@@ -4,7 +4,7 @@ import { extractRefs } from './references.js';
 import { openPanel, refreshPanel } from './panel.js';
 import { ARTIFACT_FENCE } from './artifact-contract.js';
 import { clearArtifactValues, createArtifactFrame } from './artifact-form.js';
-import { escapeHtml, renderMarkdown, sanitizeUrl } from './markdown.js';
+import { escapeHtml, renderMarkdown, renderMarkdownWithCitations, sanitizeUrl } from './markdown.js';
 import { state, els, LS, $, el, fmtNum, hooks, ui, type Attachment } from './store.js';
 
 /** 一条工具调用记录（SSE 的 tool_start/tool_result 合起来看） */
@@ -22,6 +22,8 @@ import { api, toast } from './http.js';
 import {
   surfaceFor,
   surfaceBusy,
+  hasPendingSurface,
+  clearSessionInFlight,
   syncSessionSurfaces,
   mountSurface,
   stopAllSurfacePolls,
@@ -139,12 +141,14 @@ export function renderSessionList() {
           state.sessionId = null;
           state.messages = [];
           state.surfaces = new Map();
+          clearSessionInFlight();
           state.surfaceFlashes.clear();
           stopAllSurfacePolls();
           state.browserPreview = null;
           // 深度态必须一并重置——否则 deepLocked 泄漏到下一段对话,
           // 普通新聊天被强制执行分钟级深度任务（对比 newSession 全量清理）
           state.deepLocked = false;
+          state.hermesGen = 0;
           hooks.untrackDeepRun();
           hooks.syncDeepUI();
           LS.set('sessionId', null);
@@ -174,12 +178,14 @@ export async function openSession(id: string) {
     if (openToken !== state.streamToken) return;
     hooks.untrackDeepRun();
     stopAllSurfacePolls();
+    clearSessionInFlight();
     state.sessionId = session.id;
     state.messages = session.messages || [];
     state.branches = session.branches || {};
     syncSessionSurfaces(surfaces);
     state.model = session.model || state.model;
     state.deepLocked = !!session.hermesId;
+    state.hermesGen = session.hermesGen || 0;
     state.browserPreview = null;
     els.btnBrowserPreview.setAttribute('aria-pressed', 'false');
     hooks.syncDeepUI();
@@ -198,9 +204,9 @@ export async function openSession(id: string) {
       els.hintText.textContent = `深度任务执行中（已运行 ${Math.floor(secs / 60)} 分 ${secs % 60} 秒）…`;
       hooks.trackDeepRun(session.id);
     }
-    // 工作台动作同理: 还有排队/执行中的动作就接着轮询
+    // 工作台动作同理: 还有排队/执行中/待核实的动作就接着轮询
     for (const snapshot of state.surfaces.values()) {
-      if (surfaceBusy(snapshot)) startSurfacePoll(snapshot.surfaceId);
+      if (surfaceBusy(snapshot) || hasPendingSurface(snapshot.surfaceId)) startSurfacePoll(snapshot.surfaceId);
     }
   } catch (err) {
     toast(`打开会话失败：${errorMessage(err)}`, true);
@@ -437,8 +443,19 @@ export function addUserMessage(text: string, nodeId: string | null, files: Attac
     for (const f of files) {
       const chip = el('div', 'chip');
       chip.append(el('span', 'c-name', f.name || '文件'));
-      if (f.fileId) chip.append(el('span', 'c-size', f.image ? '图片' : '已解析'));
-      else if (f.imageDropped) chip.append(el('span', 'c-size', '已省略'));
+      const isImg = f.isImage === true || /\.(png|jpe?g|webp|gif|bmp|tiff?)$/i.test(f.name || '');
+      if (isImg) {
+        if (f.image || (f.fileId && f.purpose === 'user_data')) {
+          chip.append(el('span', 'c-size', '图片'));
+        } else {
+          chip.append(el('span', 'c-size', '仅当轮可见'));
+          chip.title = '旧版本上传的图片仅在当轮可见，如需继续追问请重新附图';
+        }
+      } else if (f.fileId) {
+        chip.append(el('span', 'c-size', '已解析'));
+      } else if (f.imageDropped) {
+        chip.append(el('span', 'c-size', '已省略'));
+      }
       box.append(chip);
     }
   } else {
@@ -454,7 +471,7 @@ export function addUserMessage(text: string, nodeId: string | null, files: Attac
       try {
         await api(`/api/sessions/${state.sessionId}/rewind`, {
           method: 'POST',
-          body: JSON.stringify({ nodeId }),
+          body: JSON.stringify({ nodeId, hermesGen: state.hermesGen }),
         });
         // 提问原文回填输入框——回退就是为了换个问法/换个方向
         els.input.value = text;
@@ -464,6 +481,8 @@ export function addUserMessage(text: string, nodeId: string | null, files: Attac
         const { session, surfaces } = await api(`/api/sessions/${state.sessionId}`);
         state.messages = session.messages || [];
         state.branches = session.branches || {};
+        state.hermesGen = session.hermesGen || 0;
+        clearSessionInFlight();
         syncSessionSurfaces(surfaces);
         stopAllSurfacePolls();
         renderMessages();
@@ -742,12 +761,15 @@ export function addAssistantMessage(text = '', reasoning = '', tools: ToolCard[]
     dirty = false;
     clearTimeout(renderTimer);
     renderTimer = null;
-    prose.innerHTML = renderMarkdown(raw) || '<p class="caret-blink"></p>';
     if (anns && anns.length) {
-      const sources = applyAnnotations(prose, anns, raw, (idx: number) => {
+      const { html, sources } = renderMarkdownWithCitations(raw, anns);
+      prose.innerHTML = html || '<p class="caret-blink"></p>';
+      bindCitationEvents(prose, (idx: number) => {
         openPanel('references', { nodeId: nodeId || null, num: idx });
       });
       renderSourcesTrigger(sourcesSlot as HTMLElement, sources, nodeId || null);
+    } else {
+      prose.innerHTML = renderMarkdown(raw) || '<p class="caret-blink"></p>';
     }
     if (!state.streaming) prose.querySelector('.caret-blink')?.remove();
   }
@@ -791,6 +813,23 @@ export function normCite(a: UrlCitationLike | null | undefined): { url: string; 
   };
 }
 
+function bindCitationEvents(container: HTMLElement, onOpenSource?: (num: number) => void) {
+  container.querySelectorAll<HTMLElement>('sup.cite[data-cite]').forEach((sup) => {
+    const num = Number(sup.dataset.cite);
+    if (!num) return;
+    const openIt = (e: Event) => {
+      e.stopPropagation();
+      if (onOpenSource) onOpenSource(num);
+    };
+    sup.addEventListener('click', openIt);
+    sup.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      e.preventDefault();   // 空格不能滚页面
+      openIt(e);
+    });
+  });
+}
+
 /** @returns {Array<{url: string, title?: string}>} 正文里真正挂上角标的来源（顺序即角标编号） */
 export function applyAnnotations(
   container: HTMLElement,
@@ -798,124 +837,9 @@ export function applyAnnotations(
   raw: string,
   onOpenSource: (num: number) => void,
 ) {
-  container.querySelectorAll('.cite, .cite-sources').forEach((n: Element) => n.remove());
-
-  const seen = new Map();
-  const sources = [];
-  for (const rawCite of anns || []) {
-    const c = normCite(rawCite);
-    if (!c) continue;
-    // 非 http(s) 来源不占号——references 面板同口径过滤,
-    // 否则两边编号错一位,正文角标与面板卡片指向不同来源
-    if (!/^https?:\/\//i.test(c.url)) continue;
-    if (!seen.has(c.url)) {
-      seen.set(c.url, sources.length + 1);
-      sources.push(c);
-    }
-  }
-  if (!sources.length) return [];
-
-  // 偏移必须建立在「渲染后的全部文本」上，否则前面有代码块时会整体错位。
-  // 但只有当渲染文本与原文一致时才敢插角标：Markdown 会吞掉标记符号
-  //（`**`、`#`、`|` 等），长度对不上就只显示末尾来源列表。
-  // 官方给的是「模型原始输出」的码点偏移，含换行、`**`、表格竖线这些
-  // 渲染时被吃掉的字符，所以不能要求 DOM 文本与原文等长。
-  // 做法：把 DOM 文本与原文做一次双指针对齐——沿途跳过原文里那些
-  // 在 DOM 中不存在的字符（空白 / Markdown 标记），得到「DOM 位置 → 原文码点」的映射。
-  const SKIP = new Set(['\n', '\r', ' ', '\t', '*', '`', '#', '>', '|', '_', '~', '-', '…']);
-  const domChars = []; // [{node, offset}] 每个码点一项，装饰性节点除外
-  {
-    const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT, null);
-    let n;
-    while ((n = walker.nextNode())) {
-      if ((n.parentNode as Element | null)?.closest?.('.code-head, button, .cite, .cite-sources, .caret-blink')) continue;
-      const cps = Array.from(n.nodeValue);
-      // 注意：offset 必须按「码点」记，取字符也要用同一个码点数组取，
-      // 不能拿它当 UTF-16 下标——一个 emoji 占两个 UTF-16 单元，
-      // 混用会让整段对齐失败，角标全部消失。
-      for (let i = 0; i < cps.length; i += 1) domChars.push({ node: n, offset: i, ch: cps[i] });
-    }
-  }
-  const srcCps = Array.from(String(raw || ''));
-
-  // map[i] = 第 i 个 DOM 码点对应的原文码点下标（找不到则为 -1）
-  const map = new Array(domChars.length).fill(-1);
-  let ri = 0;
-  let skipped = 0;
-  for (let di = 0; di < domChars.length; di += 1) {
-    const ch = domChars[di].ch;
-    const ri0 = ri;
-    let guard = 0;
-    while (ri < srcCps.length && srcCps[ri] !== ch && guard < 400) {
-      if (SKIP.has(srcCps[ri])) skipped += 1;
-      ri += 1;
-      guard += 1;
-    }
-    if (ri >= srcCps.length) break;
-    if (srcCps[ri] !== ch) {
-      // guard 耗尽=这个字符在原文里根本不存在（典型：数学渲染把 \alpha 变成一个码点 α）。
-      // 写映射=钉死在错误位置、后续全部漂移——必须放弃该字符并回退扫描位置
-      ri = ri0;
-      continue;
-    }
-    map[di] = ri;
-    ri += 1;
-  }
-  // 对齐失败（没对上几个字）就放弃正文角标，只留来源列表。
-  // 注意别拿「跳过了多少字符」当门槛：表格和代码块的标记本来就占大半原文，
-  // 只要剩下的 DOM 字符能一路对齐，就是可信的。
-  const matched = map.filter((v) => v >= 0).length;
-  const canInline = matched > 0 && matched >= domChars.length * 0.85;
-
-  if (canInline) {
-    const valid = (anns || [])
-      .map(normCite)
-      .filter((c) => !!c && !!c.url && c.start_index !== null && c.end_index !== null)
-      // 从后往前插，避免前面的插入影响后面的 DOM 结构
-      .sort((a, b) => b.end_index - a.end_index);
-
-    for (const c of valid) {
-      // 角标要贴在「被引用片段的最后一个字符」后面，
-      // 而不是下一个字符前面——否则跨段落时会被塞进下一段开头。
-      let di = -1;
-      for (let i = 0; i < map.length; i += 1) {
-        if (map[i] >= 0 && map[i] < c.end_index) di = i;
-        else if (map[i] >= c.end_index) break;
-      }
-      if (di < 0) continue;
-      const at = domChars[di];
-      if ((at.node.parentNode as Element | null)?.closest?.('pre, code, sup')) continue;
-
-      const num = seen.get(c.url);
-      const sup = el('sup', 'cite');
-      sup.textContent = String(num);
-      sup.title = c.title || c.url;
-      // 角标是打开参考面板的入口，键盘也得能到、能按：
-      // 一个 tabindex=0 + Enter/Space 的按钮语义，读屏才会念出「打开参考来源 2」
-      sup.tabIndex = 0;
-      sup.setAttribute('role', 'button');
-      sup.setAttribute('aria-label', `打开参考来源 ${num}`);
-      const openIt = (e: Event) => {
-        e.stopPropagation();
-        if (onOpenSource) onOpenSource(num);
-      };
-      sup.addEventListener('click', openIt);
-      sup.addEventListener('keydown', (e) => {
-        if (e.key !== 'Enter' && e.key !== ' ') return;
-        e.preventDefault();   // 空格不能滚页面
-        openIt(e);
-      });
-      const val = at.node.nodeValue;
-      const cps = Array.from(val);
-      const before = cps.slice(0, at.offset + 1).join(''); // 含被引用的最后一个字
-      const after = cps.slice(at.offset + 1).join('');
-      const parent = at.node.parentNode;
-      at.node.nodeValue = before;
-      parent.insertBefore(sup, at.node.nextSibling);
-      if (after) parent.insertBefore(document.createTextNode(after), sup.nextSibling);
-    }
-  }
-
+  const { html, sources } = renderMarkdownWithCitations(raw, anns);
+  container.innerHTML = html;
+  bindCitationEvents(container, onOpenSource);
   return sources;
 }
 

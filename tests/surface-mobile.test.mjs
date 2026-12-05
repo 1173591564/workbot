@@ -13,7 +13,7 @@
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { test } from 'node:test';
-import { TOKEN, startChatbot, startFakeHermes, streamText } from './helpers.mjs';
+import { TOKEN, startChatbot, startFakeHermes, streamText, waitFor } from './helpers.mjs';
 
 const require = createRequire(import.meta.url);
 let chromium = null;
@@ -84,8 +84,11 @@ test('展开面板：键盘抬起后面板跟着收，焦点字段仍在可见�
   await page.click('.surface-expand');
   await page.waitForSelector('.surface.is-expanded');
 
-  // 键盘弹起前：面板铺到底
-  const before = await page.evaluate(() => document.querySelector('.surface.is-expanded').getBoundingClientRect().bottom);
+  // 键盘弹起前：面板铺到底（等待首轮 refreshSession 重挂与展开动画落地）
+  const before = await waitFor(async () => {
+    const b = await page.evaluate(() => document.querySelector('.surface.is-expanded')?.getBoundingClientRect().bottom || 0);
+    return b > 800 ? b : false;
+  }, { what: '键盘没弹起时面板铺到底' });
   assert.ok(before > 800, `键盘没弹起时面板该铺到底，实际 ${before}`);
 
   // 弹起 340px（典型中文键盘）：面板底边要抬到 844-340 以上

@@ -56,8 +56,9 @@ export async function handleSurfaces(req: Req, res: Res, { pathname, method }: R
 
       // 归档判断放在校验之前：回退/切分支后的旧工作台一律不能再执行动作
       const onPath = new Set(pathOf(session).map((n) => n.id));
-      if (surface.status !== 'active' || !onPath.has(surface.anchorNodeId)) {
-        if (surface.status === 'active') await surfaces.archiveDetached(session.id, onPath);
+      const genMismatch = surface.hermesGen != null && surface.hermesGen !== (session.hermesGen || 0);
+      if (surface.status !== 'active' || !onPath.has(surface.anchorNodeId) || genMismatch) {
+        if (surface.status === 'active') await surfaces.archiveDetached(session.id, onPath, session.hermesGen || 0);
         throw new SurfaceError(409, '工作台已归档，不能再执行动作', { snapshot: surfaces.snapshot(surfaceId) });
       }
 

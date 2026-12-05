@@ -170,6 +170,7 @@ document.addEventListener('visibilitychange', async () => {
     const { session, surfaces } = await api(`/api/sessions/${state.sessionId}`);
     // await 期间用户切了会话——这份旧会话数据不得覆盖当前视图
     if (state.sessionId !== reconcileSid) return;
+    state.hermesGen = session.hermesGen || 0;
     if (session.deepRunning) {
       if (!state.deepPoll) {
         if (state.streaming) stopStreaming(); // 僵尸流→abort 路径自动转追踪;活流也可弃,无损失

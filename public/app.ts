@@ -7,7 +7,7 @@ import { sweepDrafts } from './surface-drafts.js';
 import { state, els, LS, $, hooks, ui } from './store.js';
 import { api, authToken, toast, applyTheme, currentTheme } from './http.js';
 import { copyText as nativeCopyText, flushStorage, inShell, installNativeResolver, openExternal, shellVersion } from './native.js';
-import { stopAllSurfacePolls, pollSurface } from './surfaces-client.js';
+import { stopAllSurfacePolls, clearSessionInFlight, pollSurface } from './surfaces-client.js';
 import {
   updateSendState,
   autosize,
@@ -175,8 +175,10 @@ function bindEvents() {
     state.sessionId = null;
     state.messages = [];
     state.surfaces = new Map();
+    clearSessionInFlight();
     state.surfaceFlashes.clear();
     state.deepLocked = false;
+    state.hermesGen = 0;
     state.browserPreview = null;
     els.btnBrowserPreview.setAttribute('aria-pressed', 'false');
     syncDeepUI();

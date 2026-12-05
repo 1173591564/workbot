@@ -51,11 +51,13 @@ export const ui = {
   autoRetryCount: 0,
 };
 
-/** 待发送/已发送的附件（已上传到官方 Files API）；image 表示走图片通道 */
+/** 待发送/已发送的附件（已上传到官方 Files API）；isImage / image 表示走图片通道 */
 export interface Attachment {
   name?: string;
   fileId?: string;
-  /** 图片通道：布尔（已判定是图片）或图片的 data URL */
+  /** 图片通道：是否图片附件（user_data 原生视觉或历史图片） */
+  isImage?: boolean;
+  /** 兼容兜底：浏览器转码失败时的图片 data URL */
   image?: string | boolean;
   imageDropped?: boolean;
   imageTooBig?: boolean;
@@ -83,6 +85,7 @@ export const state = {
   deepMode: false,     // 下一条消息是否走深度（hermes agent 后端）
   scriptsMode: localStorage.getItem('ds.scripts') !== '0',  // 深度任务是否允许生成交互应用（脚本岛）
   deepLocked: false,   // 当前会话已绑定 hermes——永久线性深度,不可切回
+  hermesGen: 0,        // 当前深度会话的代际（回退后递增）
   deepPoll: null as number | null,   // 断连恢复轮询的 timer
   browserPreview: null as null | { assistantId: string; image: string },
   surfaces: new Map<string, any>(),   // surfaceId → 服务端快照（权威状态）

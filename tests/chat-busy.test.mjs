@@ -51,7 +51,7 @@ test('另一台设备正在答：这条不发出去，话还回输入框', { ski
   const openPage = async () => {
     const page = await context.newPage();
     await page.goto(bot.base);
-    await page.waitForSelector('#input');
+    await page.waitForSelector('#messages .welcome, .msg');
     return page;
   };
 
@@ -67,15 +67,15 @@ test('另一台设备正在答：这条不发出去，话还回输入框', { ski
   const phone = await openPage();
   await phone.evaluate((id) => localStorage.setItem('ds.sessionId', JSON.stringify(id)), sessionId);
   await phone.reload();
-  await phone.waitForSelector('#input');
+  await phone.waitForSelector('.msg', { timeout: 15_000 });
 
   // 手机上能看到的只是电脑那一问（服务端已落库）；这就是"发送前"的基线
   const before = await phone.$$eval('.msg', (els) => els.length);
+  // 提示要说人话，且不是「生成失败」那种（先挂等待再点发送，避免慢机器上错过 2.6s 短 toast）
+  const toastShown = phone.waitForSelector('.toast.show', { timeout: 15_000 });
   await phone.fill('#input', '手机上同时问的');
   await phone.click('#btnSend');
-
-  // 提示要说人话，且不是「生成失败」那种
-  await phone.waitForSelector('.toast.show', { timeout: 15_000 });
+  await toastShown;
   const toastText = await phone.$eval('#toast', (el) => el.textContent || '');
   assert.match(toastText, /正在处理上一条消息/, `要有解释，实际：${toastText}`);
 

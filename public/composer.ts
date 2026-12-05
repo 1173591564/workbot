@@ -37,15 +37,22 @@ const PURPOSE_MAP = [
   // 纯文本/表格/电子书：不计费，传 user_data
   { re: /\.(txt|md|markdown|csv|json|js|ts|py|java|c|cpp|go|rs|html|css|xml|yml|yaml|log)$/i, purpose: 'user_data' },
   { re: /\.(xlsx|xls|epub|mobi)$/i, purpose: 'user_data' },
+  // 主流图片格式：官方 Files API purpose=user_data 原生支持 JPEG/PNG/GIF/WebP 跨轮视觉引用（不收 OCR 费）
+  { re: /\.(png|jpe?g|webp|gif)$/i, purpose: 'user_data' },
   // 需要解析的文档
   { re: /\.(pdf|doc|docx|ppt|pptx)$/i, purpose: 'rich_layout_recognition' },
-  // 图片
-  { re: /\.(png|jpe?g|webp|gif|bmp|tiff?)$/i, purpose: 'text_recognition' },
+  // 非常规图片（BMP/TIFF 等浏览器无法直出标准格式时兜底）
+  { re: /\.(bmp|tiff?)$/i, purpose: 'text_recognition' },
 ];
+
+export function isImageFileLike(name: string, type?: string): boolean {
+  if (/^image\//i.test(type || '')) return true;
+  return /\.(png|jpe?g|webp|gif|bmp|tiff?)$/i.test(String(name || ''));
+}
 
 export function purposeFor(name: string, type: string | undefined) {
   for (const { re, purpose } of PURPOSE_MAP) if (re.test(name)) return purpose;
-  if (/^image\//.test(type || '')) return 'text_recognition';
+  if (/^image\/(png|jpeg|webp|gif)$/i.test(type || '')) return 'user_data';
   return 'text_recognition';
 }
 
@@ -57,8 +64,8 @@ export function fmtSize(n: number | null | undefined) {
 }
 
 /** 上传一个文件：把原始字节发给后端，后端转发到官方 /files */
-export async function uploadFile(file: File) {
-  const purpose = purposeFor(file.name, file.type);
+export async function uploadFile(file: File, purposeOverride?: string) {
+  const purpose = purposeOverride || purposeFor(file.name, file.type);
   const res = await fetch('/api/files', {
     method: 'POST',
     headers: authHeaders({
@@ -100,6 +107,7 @@ export function renderAttachments() {
 }
 
 const MAX_UPLOAD = 100 * 1024 * 1024;
+const MAX_IMAGE_UPLOAD = 64 * 1024 * 1024;
 
 /**
  * 「+」入口。触屏设备先给两个选项（拍照 / 选文件），桌面直接弹文件框——
@@ -167,32 +175,83 @@ export async function takePhoto() {
   picker?.click();
 }
 
+/** 非常规图片（BMP/TIFF 等）转成 JPEG 文件以便按 purpose=user_data 原生视觉上传 */
+export function convertImageToJpegFile(file: File, maxSpan = 2048, quality = 0.9): Promise<File | null> {
+  return new Promise((resolve) => {
+    if (typeof createImageBitmap !== 'function' || typeof File !== 'function') return resolve(null);
+    const timer = setTimeout(() => resolve(null), 4000);
+    createImageBitmap(file)
+      .then((bmp) => {
+        const scale = Math.min(1, maxSpan / Math.max(bmp.width, bmp.height));
+        const w = Math.max(1, Math.round(bmp.width * scale));
+        const h = Math.max(1, Math.round(bmp.height * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        canvas.getContext('2d').drawImage(bmp, 0, 0, w, h);
+        bmp.close?.();
+        canvas.toBlob(
+          (blob) => {
+            clearTimeout(timer);
+            if (!blob) return resolve(null);
+            const jpgName = file.name.replace(/\.[^.]+$/, '') + '.jpg';
+            resolve(new File([blob], jpgName, { type: 'image/jpeg' }));
+          },
+          'image/jpeg',
+          quality,
+        );
+      })
+      .catch(() => {
+        clearTimeout(timer);
+        resolve(null);
+      });
+  });
+}
+
 export async function addFiles(fileList: FileList | File[]) {
+  let warnedPro = false;
   for (const file of Array.from(fileList)) {
     if (!file) continue;
-    if (file.size > MAX_UPLOAD) {
-      toast(`「${file.name}」超过 100MB，官方接口收不了`, true);
+    const isImg = isImageFileLike(file.name, file.type);
+    const initialPurpose = purposeFor(file.name, file.type);
+    const sizeLimit = isImg && initialPurpose === 'user_data' ? MAX_IMAGE_UPLOAD : MAX_UPLOAD;
+    if (file.size > sizeLimit) {
+      toast(
+        sizeLimit === MAX_IMAGE_UPLOAD
+          ? `「${file.name}」超过 64MB，官方图片接口收不了`
+          : `「${file.name}」超过 100MB，官方接口收不了`,
+        true,
+      );
       continue;
     }
-    const item: {
-      name: string; size: number; purpose: string; uploading: boolean;
-      fileId?: string; image?: string; imageTooBig?: boolean; error?: string;
-    } = { name: file.name, size: file.size, purpose: purposeFor(file.name, file.type), uploading: true };
+    const item: Attachment = {
+      name: file.name,
+      size: file.size,
+      purpose: initialPurpose,
+      isImage: isImg || undefined,
+      uploading: true,
+    };
     state.attachments.push(item);
     renderAttachments();
     try {
-      const r = await uploadFile(file);
+      let uploadTarget: File = file;
+      if (isImg && item.purpose !== 'user_data') {
+        const converted = await convertImageToJpegFile(file);
+        if (converted && converted.size <= MAX_IMAGE_UPLOAD) {
+          uploadTarget = converted;
+          item.purpose = 'user_data';
+        }
+      }
+      const r = await uploadFile(uploadTarget, item.purpose);
       item.fileId = r.fileId;
       item.purpose = r.purpose;
       item.uploading = false;
-      // 图片额外存一份 data URL 用于 image_url 引用。
-      // 必须先压缩：手机照片动辄 3~8MB，base64 后能到 10MB，
-      // 而 /api/chat 的请求体上限是 2MB，不压就会「上传成功但一发送就 413」。
-      if (/^image\//.test(file.type || '')) {
+      // user_data 图片直接靠 file_id 多轮原生视觉引用，无需额外内联 base64；
+      // 仅非常规图片且转码失败落回 text_recognition 时，才保留首轮 data URL 兜底
+      if (isImg && item.purpose !== 'user_data') {
         let url = await shrinkImage(file);
         if (!url) url = await fileToDataUrl(file);
         if (url) {
-          // 仍然过大就放弃内联，只靠已上传的 fileId（服务端会按文档解析）
           const bytes = Math.round((url.length * 3) / 4);
           if (bytes > 1.2 * 1024 * 1024) {
             item.imageTooBig = true;
@@ -201,6 +260,10 @@ export async function addFiles(fileList: FileList | File[]) {
             item.image = url;
           }
         }
+      }
+      if (isImg && state.model === 'deepseek-v4-pro' && !warnedPro) {
+        warnedPro = true;
+        toast('当前模型 deepseek-v4-pro 不支持看图，切到 deepseek-flash 即可识别图片');
       }
     } catch (err) {
       item.uploading = false;
@@ -406,12 +469,20 @@ export async function send(regenNodeId: string | null = null, artifactResponse: 
         model: state.model,
         useSearch: state.useSearch,
         thinking: state.thinking,
-        ...(useDeep ? { deep: true, scripts: state.scriptsMode } : {}),
+        ...(useDeep ? { deep: true, scripts: state.scriptsMode, ...(state.sessionId && !optimisticLock ? { hermesGen: state.hermesGen } : {}) } : {}),
         ...(wantsBrowserPreview ? { browserPreview: true } : {}),
         ...(editing ? { parentId } : {}),
         ...(regenNodeId ? { regenFrom: regenNodeId } : {}),
         ...(files.length
-          ? { files: files.map((f) => ({ name: f.name, fileId: f.fileId, image: f.image || undefined })) }
+          ? {
+              files: files.map((f) => ({
+                name: f.name,
+                fileId: f.fileId,
+                purpose: f.purpose,
+                ...(f.isImage ? { isImage: true } : {}),
+                ...(f.image ? { image: f.image } : {}),
+              })),
+            }
           : {}),
       }),
     });
@@ -477,11 +548,11 @@ export async function send(regenNodeId: string | null = null, artifactResponse: 
           handle.setReasoning(reasoning);
           break;
         case 'content':
-          // 工具调用之后模型会开启新一轮输出，补两个换行让 Markdown 分段
-          if (roundBreak && !/\n\s*\n$/.test(content)) {
+          // 仅深度模式保留工具后分段（hermes 无位置化 annotations）；快速模式保持正文零改写，确保码点偏移精确
+          if (useDeep && roundBreak && content.trim().length > 0 && !/\n\s*\n$/.test(content)) {
             content = content.replace(/\s+$/, '') + '\n\n';
-            roundBreak = false;
           }
+          roundBreak = false;
           content += evt.text;
           els.hintText.textContent = '正在生成…';
           // 深度轮的围栏（表单/工作台）先不显示：流结束后由 end 事件带回去掉围栏的正文
@@ -489,7 +560,7 @@ export async function send(regenNodeId: string | null = null, artifactResponse: 
           handle.setContent(fence ? content.slice(0, fence.index) : content);
           break;
         case 'tool_start': {
-          roundBreak = true;
+          if (useDeep) roundBreak = true;
           const label = evt.label || '联网';
           currentTool = handle.addTool({ tool: evt.tool, label });
           toolsSeen.push({ tool: evt.tool, label, status: 'running' });

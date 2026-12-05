@@ -12,7 +12,9 @@ import { onSessionDrop,
   importSessions,
   exportSessions,
   truncatePathFrom,
+  bumpHermesFloor,
 } from './sessions.js';
+import { isSessionBusy } from './session-lock.js';
 import {
   UserError,
   MODELS,
@@ -122,6 +124,7 @@ export async function handleSessions(req: Req, res: Res, { pathname, method }: R
           updatedAt: s.updatedAt,
           leafId: s.leafId || null,
           hermesId: s.hermesId || null,
+          hermesGen: s.hermesGen || 0,
           deepRunning: deepRuns.has(s.id)
             ? (() => {
                 const r = deepRuns.get(s.id);
@@ -194,6 +197,9 @@ export async function handleSessions(req: Req, res: Res, { pathname, method }: R
       const body = await readJsonBody(req);
       if (!s.hermesId) throw new UserError('只有深度会话支持回退', 400);
       if (deepRuns.has(id)) throw new UserError('任务还在执行中，等它跑完再回退', 409);
+      if (typeof body.hermesGen === 'number' && body.hermesGen !== (s.hermesGen || 0)) {
+        throw new UserError('会话已回退到新代际，请刷新页面后重试', 409);
+      }
       const targetId = String(body.nodeId || '');
       const result = inTx(() => {
         const removed = truncatePathFrom(id, targetId);
@@ -204,17 +210,19 @@ export async function handleSessions(req: Req, res: Res, { pathname, method }: R
         const base = `cb-${id}`;
         const gen = (s.hermesGen || 0) + 1;
         updateSession(id, { hermesId: `${base}-r${gen}`, hermesGen: gen, forceHermes: true, deepSeedPending: true });
+        bumpHermesFloor(id, gen);
+        surfaceQueue.delete(id);
         // 被回退掉的消息上的工作台随之归档（含还在排队的动作）
         const archivedSurfaces = surfaces.archiveDetached(id, new Set(pathOf(getSession(id)).map((n) => n.id)), gen);
-        return { removed, hermesId: `${base}-r${gen}`, archivedSurfaces };
+        return { removed, hermesId: `${base}-r${gen}`, hermesGen: gen, archivedSurfaces };
       });
-      return json(res, 200, { ok: true, removed: result.removed.length, hermesId: result.hermesId, archivedSurfaces: result.archivedSurfaces });
+      return json(res, 200, { ok: true, removed: result.removed.length, hermesId: result.hermesId, hermesGen: result.hermesGen, archivedSurfaces: result.archivedSurfaces });
     }
 
     if (method === 'DELETE') {
-      // 与 rewind 同口径：任务执行中拒绝删除——否则 agent 继续消耗资源执行,
+      // 与 rewind 同口径：任务执行中（含快速通道在跑）拒绝删除——否则继续消耗资源执行,
       // 且重导入同 id 会话后任务收尾会把回答写进不是原来那棵树的会话
-      if (deepRuns.has(id)) throw new UserError('这个会话的深度任务还在执行中，等它跑完再删', 409);
+      if (deepRuns.has(id) || isSessionBusy(id)) throw new UserError('这个会话还有任务正在执行中，等它跑完再删', 409);
       inTx(() => {
         deleteSession(id);
         surfaces.removeSession(id);

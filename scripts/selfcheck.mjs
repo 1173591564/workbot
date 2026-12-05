@@ -157,12 +157,18 @@ try {
   /* ---------- 5. 端口 ---------- */
   const port = Number(flag('port', env('PORT') || '3000'));
   const host = flag('host', env('HOST') || '0.0.0.0');
-  const bindable = await new Promise((resolve) => {
+  const tryBind = (h) => new Promise((resolve) => {
     const srv = net.createServer();
     srv.once('error', (err) => resolve(err.code || 'ERROR'));
     srv.once('listening', () => srv.close(() => resolve(true)));
-    srv.listen(port, host);
+    srv.listen(port, h);
   });
+  let bindable = await tryBind(host);
+  // Windows 允许 0.0.0.0 与 127.0.0.1 同时绑定同一端口；若 0.0.0.0 没冲突，再查 127.0.0.1
+  if (bindable === true && host === '0.0.0.0') {
+    const loopback = await tryBind('127.0.0.1');
+    if (loopback !== true) bindable = loopback;
+  }
 
   // 令牌要早点算出来：/api/health 本身也要鉴权（全局拦截），不带令牌只会拿到 401，
   // 于是「有个能用的实例在跑」会被误报成「端口被别的程序占着」——自己坑自己一次。

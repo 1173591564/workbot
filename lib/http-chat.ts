@@ -47,6 +47,47 @@ import {
 import type { Req, Res, RouteCtx } from './http-util.js';
 
 
+/** 从上游 400 错误里提取已失效的 file_id（仅针对 file_ids do not exist 错误） */
+export function extractMissingFileIds(err: unknown): Set<string> | null {
+  const status = (err as { status?: number } | null)?.status;
+  if (status !== 400) return null;
+  const msg = errorMessage(err, '');
+  if (!/file_ids?\s+do not exist/i.test(msg)) return null;
+  const after = msg.split(/file_ids?\s+do not exist[^:]*:/i)[1] || msg;
+  const body = after.replace(/\(request_id:[\s\S]*$/i, '');
+  const matches = body.match(/\bfile-[a-zA-Z0-9_-]+\b/g);
+  return matches?.length ? new Set(matches) : null;
+}
+
+/** 摘掉失效的 { type: 'file', file_id } 分片并补一句文字占位，让其余对话仍能继续 */
+export function stripMissingFileIds(messages: any[], missing: Set<string>): any[] {
+  return (messages || []).map((m) => {
+    if (!m || m.role !== 'user' || !Array.isArray(m.content)) return m;
+    let dropped = 0;
+    const kept: any[] = [];
+    for (const part of m.content) {
+      if (part && part.type === 'file' && typeof part.file_id === 'string' && missing.has(part.file_id)) {
+        dropped += 1;
+        continue;
+      }
+      kept.push(part);
+    }
+    if (!dropped) return m;
+    const note = dropped > 1 ? `（有 ${dropped} 个历史附件已失效，无法读取）` : '（历史附件已失效，无法读取）';
+    const textIdx = kept.findIndex((p) => p && p.type === 'text');
+    if (textIdx >= 0) {
+      const prev = String(kept[textIdx].text || '');
+      kept[textIdx] = { type: 'text', text: prev ? `${prev}\n${note}` : note };
+    } else {
+      kept.push({ type: 'text', text: note });
+    }
+    if (kept.length === 1 && kept[0].type === 'text') {
+      return { ...m, content: kept[0].text };
+    }
+    return { ...m, content: kept };
+  });
+}
+
 export async function handleChat(req: Req, res: Res, { pathname, method }: RouteCtx) {
   /* ---------- 核心：流式聊天 ---------- */
   if (pathname === '/api/chat' && method === 'POST') {
@@ -120,6 +161,12 @@ export async function handleChat(req: Req, res: Res, { pathname, method }: Route
     if (resumed && session.hermesId && !deep && !artifactResponse) {
       throw new UserError('这个会话已绑定深度任务线程——请开启深度模式继续，或另开新会话', 400);
     }
+    if (resumed && deep && typeof body.hermesGen === 'number' && body.hermesGen !== (session.hermesGen || 0)) {
+      throw new UserError('会话已回退到新代际，请刷新页面后重试', 409);
+    }
+    if (Array.isArray(body.files) && body.files.length > 20) {
+      throw new UserError(`一次最多带 20 个附件（这次传了 ${body.files.length} 个）`, 400);
+    }
 
     // 接在哪条消息下面：编辑旧提问时前端会传被编辑提问的父节点，
     // 这样新提问是「同一父节点的另一个分支」，旧问答仍保留在树里。
@@ -157,12 +204,13 @@ export async function handleChat(req: Req, res: Res, { pathname, method }: Route
     /* 会话级互斥：同一个会话同时只允许一轮在跑。
        没有它，两台设备（或两个标签页）同时按发送会各自按「当前 leafId」挂节点，
        造出 user → user 链——siblingsOf 的角色检查认不出来，历史顺序就此坏掉。
-       释放挂在 res 的 close 上：正常结束、客户端断开、中途抛错都会触发。 */
+       释放放在覆盖整轮落盘（含 abort 后的 addNode/setLeaf）的 finally 里，
+       避免客户端刚点停止 res.close 就放锁、第二条请求抢在落盘前读到旧 leafId。 */
     const lock = acquireTurnLock(session.id, deep ? 'deep' : 'fast');
     if (!lock.ok) {
       throw new UserError('这条会话正在处理上一条消息，等它答完再发（也可能是另一台设备正在用）', 409);
     }
-    res.once('close', lock.release);
+    try {
 
     /* SSE 头：注意必须立刻 flush，且关闭代理缓冲 */
     res.writeHead(200, {
@@ -223,15 +271,13 @@ export async function handleChat(req: Req, res: Res, { pathname, method }: Route
     // 不限制大小会把「一张手机照片」原样写进 sessions.json，还会在后续每一轮
     // 都被重新塞回请求体——文件会越滚越大，因此这里做两道闸。
     const MAX_INLINE_IMAGE = 1_200_000; // 约 0.9MB 原始字节
-    if (Array.isArray(body.files) && body.files.length > 20) {
-      throw new UserError(`一次最多带 20 个附件（这次传了 ${body.files.length} 个）`, 400);
-    }
     const files = (Array.isArray(body.files) ? body.files : [])
       .filter((f) => f && typeof f === 'object')
       .map((f) => {
-        const out: { name: string; fileId?: string; purpose?: string; image?: string; imageDropped?: boolean } = { name: String(f.name || 'file').slice(0, 180) };
+        const out: { name: string; fileId?: string; purpose?: string; isImage?: boolean; image?: string; imageDropped?: boolean } = { name: String(f.name || 'file').slice(0, 180) };
         if (f.fileId) out.fileId = String(f.fileId);
         if (f.purpose) out.purpose = String(f.purpose);
+        if (f.isImage === true) out.isImage = true;
         if (typeof f.image === 'string' && f.image.startsWith('data:image/')) {
           if (f.image.length <= MAX_INLINE_IMAGE) out.image = f.image;
           else out.imageDropped = true;
@@ -387,14 +433,31 @@ export async function handleChat(req: Req, res: Res, { pathname, method }: Route
           }
     };
 
-    try {
-      const result = await runChat({
-        messages,
+    const invokeChat = (msgs: unknown[]) =>
+      runChat({
+        messages: msgs,
         model,
         cfg,                     // 带上本轮覆盖过的配置（useSearch 等）
         signal: abort.signal,
         emit: emitFn,
       });
+
+    try {
+      let result;
+      try {
+        result = await invokeChat(messages);
+      } catch (firstErr) {
+        // 历史轮次的 file_id 可能已被删除、过期或属于另一把 API Key：
+        // 若还没吐出任何内容，摘掉失效 file_id 降级为文本占位后自动重试一次。
+        const missing = !content && !reasoning && !toolLog.length ? extractMissingFileIds(firstErr) : null;
+        if (missing && missing.size) {
+          const cleaned = stripMissingFileIds(messages, missing);
+          trySend({ type: 'notice', text: '部分历史附件已失效，已自动跳过并继续回答' });
+          result = await invokeChat(cleaned);
+        } else {
+          throw firstErr;
+        }
+      }
       trySend({ type: 'done', usage: result.usage, finishReason: result.finishReason });
     } catch (err) {
       streamError = err;
@@ -456,6 +519,9 @@ export async function handleChat(req: Req, res: Res, { pathname, method }: Route
 
       res.end();
       return true;
+    } finally {
+      lock.release();
+    }
     }
 
   return false;

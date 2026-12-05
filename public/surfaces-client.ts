@@ -52,11 +52,13 @@ export function syncSessionSurfaces(list: SurfaceSnapshot[] | null | undefined) 
     // 动作终态反射不能系在轮询时序上：ORM 写穿透让动作毫秒级完成，聊天结束的
     // 会话同步往往比 4s 轮询先看到终态。无论哪条路径先看到「忙→终态」迁移，
     // 反馈都在这个漏斗里落成 flash——静默对账吃掉完成提示的竞态不存在第二条命。
+    const mine = inFlight.get(snapshot.surfaceId);
+    const mineSettled = !!(mine && settled(snapshot, mine.eventId));
     if (prev && !state.surfaceFlashes.has(snapshot.surfaceId)) {
       const wasBusy = prev.actions.some((a: { state: string }) => a.state === 'queued' || a.state === 'running');
       const changed = prev.actions.length !== snapshot.actions.length || prev.revision !== snapshot.revision;
       const last = snapshot.actions.at(-1);
-      if (wasBusy && changed && last) {
+      if ((wasBusy || mineSettled) && changed && last) {
         if (last.state === 'failed' || last.state === 'unverified') {
           setSurfaceFlash(snapshot.surfaceId, last.error || '待核实', true);
         } else if (last.state === 'done') {
@@ -68,8 +70,10 @@ export function syncSessionSurfaces(list: SurfaceSnapshot[] | null | undefined) 
     }
     next.set(snapshot.surfaceId, snapshot);
     mergeSnapshot(snapshot.surfaceId, snapshot);
+    if (mineSettled) clearInFlight(snapshot.surfaceId);
   }
   state.surfaces = next;
+  restorePendingInFlight();
 }
 
 /** 任何途径拿到的新快照（动作结果、轮询对账、流式结束）都走这里：版本不回退 */
@@ -92,7 +96,7 @@ export function mountSurface(msgNode: HTMLElement, snapshot: SurfaceSnapshot) {
   const view = createSurfaceView({
     snapshot,
     drafts: getDrafts(surfaceId),
-    isBusy: () => state.surfaceRuns.has(surfaceId),
+    isBusy: () => state.surfaceRuns.has(surfaceId) || inFlight.has(surfaceId),
     onDraft: (path, value) => {
       view.setDrafts(setDraft(surfaceId, current(), path, value), path);
       if (draftStorageFull()) toastOnce('draft-full', '本地存储已满，工作台草稿在刷新后会丢失', true);
@@ -148,12 +152,64 @@ export function newEventId() {
 
 /**
  * 断线「不确定期」的那一次动作：请求可能已经落地，也可能根本没发出去。
- * 不再用「动作条数/版本变了」这种旁证猜自己的动作有没有被受理——快照里的
- * briefAction 带 eventId，直接按 id 认领；认领不到且锁空着，才断定没落地。
+ * 持久化到 localStorage（刷新也不丢锁），用 briefAction.eventId 精确认领；
+ * 认领不到且确认没落地才放锁并记录 lastLostIntents，供用户再点时复用同一 eventId。
  */
-const inFlight = new Map<string, { eventId: string; at: number }>();
+interface InFlightIntent {
+  eventId: string;
+  action: string;
+  sourceComponentId: string;
+  baseRevision: number;
+  at: number;
+  uncertain?: boolean;
+}
+const PENDING_PREFIX = 'ds.surface.pending.';
+const inFlight = new Map<string, InFlightIntent>();
+const lastLostIntents = new Map<string, Omit<InFlightIntent, 'at' | 'uncertain'>>();
 
-/** 快照里有没有我这一次动作（可能已从 briefAction 列表里被裁掉，故 up-to-date 侧也算） */
+function saveInFlight(surfaceId: string, info: InFlightIntent) {
+  inFlight.set(surfaceId, info);
+  try { localStorage.setItem(PENDING_PREFIX + surfaceId, JSON.stringify(info)); } catch { /* ignore */ }
+}
+
+function clearInFlight(surfaceId: string) {
+  inFlight.delete(surfaceId);
+  try { localStorage.removeItem(PENDING_PREFIX + surfaceId); } catch { /* ignore */ }
+}
+
+export function hasPendingSurface(surfaceId: string): boolean {
+  return inFlight.has(surfaceId);
+}
+
+export function clearSessionInFlight() {
+  inFlight.clear();
+}
+
+function restorePendingInFlight() {
+  for (const snapshot of state.surfaces.values()) {
+    const sid = snapshot.surfaceId;
+    if (inFlight.has(sid)) continue;
+    try {
+      const raw = localStorage.getItem(PENDING_PREFIX + sid);
+      if (!raw) continue;
+      const p = JSON.parse(raw) as Partial<InFlightIntent>;
+      if (!p || typeof p.eventId !== 'string') { clearInFlight(sid); continue; }
+      if (settled(snapshot, p.eventId)) { clearInFlight(sid); continue; }
+      inFlight.set(sid, {
+        eventId: p.eventId,
+        action: String(p.action || ''),
+        sourceComponentId: String(p.sourceComponentId || ''),
+        baseRevision: Number(p.baseRevision || 0),
+        at: Number(p.at || Date.now()),
+        uncertain: true,
+      });
+    } catch {
+      clearInFlight(sid);
+    }
+  }
+}
+
+/** 快照里有没有我这一次动作 */
 function settled(surface: any, eventId: string) {
   return !!surface?.actions?.some((a: any) => a.eventId === eventId);
 }
@@ -177,11 +233,19 @@ export async function runSurfaceAction(surfaceId: string, button: any) {
   // 视图每次现取：动作执行期间消息区可能重画（聊天轮结束、轮询对账），旧视图已经 detached
   const live = () => state.surfaceViews.get(surfaceId);
   if (!snapshot || snapshot.status !== 'active') return;
-  if (state.surfaceRuns.has(surfaceId) || surfaceBusy(snapshot)) return;
+  if (state.surfaceRuns.has(surfaceId) || inFlight.has(surfaceId) || surfaceBusy(snapshot)) return;
 
+  const lost = lastLostIntents.get(surfaceId);
+  const reuseId = lost && lost.action === button.action &&
+    lost.sourceComponentId === button.id && lost.baseRevision === snapshot.revision
+    ? lost.eventId
+    : null;
+  if (lost) lastLostIntents.delete(surfaceId);
+
+  const eventId = reuseId || newEventId();
   const drafts = getDrafts(surfaceId);
   const body = {
-    eventId: newEventId(),
+    eventId,
     baseRevision: snapshot.revision,
     action: button.action,
     sourceComponentId: button.id,
@@ -194,7 +258,13 @@ export async function runSurfaceAction(surfaceId: string, button: any) {
 
   state.surfaceFlashes.delete(surfaceId);
   state.surfaceRuns.add(surfaceId);
-  inFlight.set(surfaceId, { eventId: body.eventId, at: Date.now() });
+  saveInFlight(surfaceId, {
+    eventId: body.eventId,
+    action: String(button.action || ''),
+    sourceComponentId: String(button.id || ''),
+    baseRevision: snapshot.revision,
+    at: Date.now(),
+  });
   live()?.setProgress('等待 Hermes 响应…');
   live()?.setBusy?.(true);
   const ctrl = new AbortController();
@@ -207,16 +277,20 @@ export async function runSurfaceAction(surfaceId: string, button: any) {
       body: JSON.stringify(body),
     });
     if (res.status === 401) {
+      clearInFlight(surfaceId);
       showAuthGate();
       return;
     }
     if (!res.ok) {
+      // 服务端明确拒绝（400/409/500）：本次动作未受理，必须清掉 inFlight，否则后续轮询会误报「没送达」
+      clearInFlight(surfaceId);
       const err = await res.json().catch(() => ({}));
       if (err.snapshot) applySnapshot(err.snapshot);
       toast(err.error || `HTTP ${res.status}`, true);
       return;
     }
     if (res.status === 202) {
+      clearInFlight(surfaceId);
       const queued = await res.json();
       applySnapshot(queued.surface);
       startSurfacePoll(surfaceId);
@@ -225,26 +299,32 @@ export async function runSurfaceAction(surfaceId: string, button: any) {
     // 200 + JSON = 幂等重放的受理回执（同一 eventId 已受理过），不是 SSE 流。
     // 当成流去读会 0 字节 EOF，白白报一次「连接中断，动作可能已提交」。
     if (res.headers.get('content-type')?.includes('application/json')) {
+      clearInFlight(surfaceId);
       const ack = await res.json();
       if (ack?.surface) applySnapshot(ack.surface);
       if (surfaceBusy(ack.surface || snapshot)) startSurfacePoll(surfaceId);
-      completed = true;
+      else completed = true;
       return;
     }
     await readSurfaceStream(res, surfaceId, ctrl);
+    clearInFlight(surfaceId);
     completed = true;
   } catch {
-    // 断网/掉线/静默超时：动作可能已经被受理并执行了。绝不重发，只轮询对账。
+    // 断网/掉线/静默超时：动作可能已经被受理并执行了。锁定并发并保留 eventId，只轮询对账。
+    const cur = inFlight.get(surfaceId);
+    if (cur && cur.eventId === body.eventId) saveInFlight(surfaceId, { ...cur, uncertain: true });
     toast('连接中断，动作可能已提交；正在核实结果…', true);
     startSurfacePoll(surfaceId);
   } finally {
     state.surfaceRuns.delete(surfaceId);
-    live()?.setProgress(null);
-    live()?.setBusy?.(false);
-    // 认领到就清掉；没认领到先留着，交给轮询判定是「没落地」还是「还没来得及写」
+    // 认领到就清掉；没认领到（断线不确定期）继续保持 busy 锁，交给轮询对账解开
     const mine = inFlight.get(surfaceId);
-    if (!mine || mine.eventId !== body.eventId) { /* 被后来的一次覆盖了 */ }
-    else if (settled(state.surfaces.get(surfaceId), body.eventId)) inFlight.delete(surfaceId);
+    if (mine && mine.eventId === body.eventId && settled(state.surfaces.get(surfaceId), body.eventId)) {
+      clearInFlight(surfaceId);
+    }
+    const stillUncertain = inFlight.has(surfaceId);
+    live()?.setProgress(stillUncertain ? '连接中断，正在核实动作状态…' : null);
+    live()?.setBusy?.(stillUncertain);
     // 动作轮在消息树里留下了自己的节点：拉一次会话把「动作 + 回答」接上
     if (completed) await refreshSessionKeepingScroll();
   }
@@ -374,15 +454,24 @@ export async function pollSurface(surfaceId: string) {
       return;
     }
     stopSurfacePoll(surfaceId);
-    view?.setProgress(null);
     // 不确定期结束：服务端没有我这一次 eventId → 请求真的没落地，说清楚，
-    // 让用户自己再点一次（绝不由客户端重发，重发会把同一件事做两遍）
+    // 记录下来供用户手动再点时复用同一 eventId（绝不由客户端自动重发）
     if (mine && !mineLanded) {
-      inFlight.delete(surfaceId);
+      clearInFlight(surfaceId);
+      lastLostIntents.set(surfaceId, {
+        eventId: mine.eventId,
+        action: mine.action,
+        sourceComponentId: mine.sourceComponentId,
+        baseRevision: mine.baseRevision,
+      });
+      view?.setProgress(null);
+      view?.setBusy?.(false);
       toast('上次点击没有送达服务端，可以重新点一次', true);
       return;
     }
-    if (mine) inFlight.delete(surfaceId);
+    if (mine) clearInFlight(surfaceId);
+    view?.setProgress(null);
+    view?.setBusy?.(false);
     if (!wasBusy && !unseen) return;
     const last = surface.actions.at(-1);
     if (last?.state === 'failed' || last?.state === 'unverified') {

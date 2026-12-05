@@ -512,17 +512,23 @@ function createScriptIsland(c: Component, ctx: RenderCtx) {
      最小权限在这里不是洁癖，是「模型写的代码」这四个字本身决定的。 */
   const readsMode = () => (state.config?.scriptReads === 'legacy' ? 'legacy' : 'strict');
   const islandPaths = () => scriptReadPaths({ reads: c.reads, edits: c.edits || [] });
+  // 只有未声明 reads 的老归档工作台走兼容窗口；新工作台（显式声明了 reads）归档后依然保持最小下发
+  const isLegacyArchived = () => ctx.getSnapshot().status !== 'active' && c.reads === undefined;
+  const isLimited = () => readsMode() !== 'legacy' && !isLegacyArchived();
   const islandData = () => {
-    if (readsMode() === 'legacy') return ctx.getData();
-    // 兼容窗口：归档/冻结的老工作台照旧给全量（它们的 reads 是历史遗留的空），
-    // 但新建的工作台一律走严格模式——提示词已经要求声明 reads
-    if (ctx.getSnapshot().status !== 'active') return ctx.getData();
+    if (!isLimited()) return ctx.getData();
     return sliceData(ctx.getData(), islandPaths());
   };
   const islandMeta = () => ({
-    readsLimited: readsMode() !== 'legacy' && ctx.getSnapshot().status === 'active',
-    reads: readsMode() === 'legacy' ? null : islandPaths(),
+    readsLimited: isLimited(),
+    reads: isLimited() ? islandPaths() : null,
   });
+  const visibleDraftPaths = () => {
+    const all = Object.keys(ctx.getDrafts());
+    if (!isLimited()) return all;
+    const allowed = islandPaths();
+    return all.filter((p) => allowed.some((a) => p === a || p.startsWith(`${a}/`) || a.startsWith(`${p}/`)));
+  };
 
   const sendState = () => {
     // 还没挂进文档时什么都别发，但绝不能顺手把自己从登记表删掉：
@@ -534,7 +540,7 @@ function createScriptIsland(c: Component, ctx: RenderCtx) {
       type: 'state',
       data: islandData(),
       meta: islandMeta(),
-      draftPaths: Object.keys(ctx.getDrafts()),
+      draftPaths: visibleDraftPaths(),
       revision: ctx.getSnapshot().revision,
       readonly: ctx.getSnapshot().status !== 'active' || ctx.isBusy(),
       theme: document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light',

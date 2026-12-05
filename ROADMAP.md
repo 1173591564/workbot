@@ -21,13 +21,13 @@
 「改不动、发不稳」这一层**已经解决**：改动全部落成提交、CI 三条矩阵在跑（node 20/file、22/file、22/sqlite）、
 三方版本标识上线、审计 12 条 + 安卓适配 + L3 两项 + 沙箱 A/B 都已落地（全量测试全绿、`skipped=0`）。
 
-现在真正剩的是三类：
-1. **架构级两条**（还没动）：`annotations` 偏移漂移、图片多轮失忆（快速通道互斥已落地）；
-2. **产品补全三项**：移动端拍照直传、工作台移动体验、多设备在线提示；
-3. **长期还债**：L4 打磨 + `strict` 继续收（`scripts/check-strict.mjs` 是闸门：
+现在真正剩的是两类：
+1. **长期安全增强**（L2-1 沙箱 D：激活票据 / 独立 origin，可选，长期）；
+2. **长期还债**：`strict` 全量收口（`scripts/check-strict.mjs` 是闸门：
    `noImplicitAny` 已从 788 收到 **0**、`useUnknownInCatchVariables` 也是 0——
    现在两项都是「只防回退」，新代码再漏一个隐式 any 门禁就红）。
    部署自检：`scripts/selfcheck.mjs`；错误可诊断：每个响应带 `X-Request-Id`。
+   （L2-2 快速通道互斥、L2-3 `annotations` 偏移漂移、L2-4 图片多轮失忆均已落地，见 `docs/ARCH-NOTES.md`。）
 
 ---
 
@@ -105,10 +105,13 @@ tsc --noEmit  →  npm run build  →  node --test tests/（装 chromium，断�
    不同会话互不影响，客户端断开即放锁，15 分钟泄漏兜底。设计取舍写在 `docs/SESSION-CONCURRENCY.md`
    （为什么不用乐观并发、为什么不做自动排队、多实例部署时要改哪里）。
    测试：`tests/session-lock.test.mjs`（服务端契约）、`tests/chat-busy.test.mjs`（界面收场）。
-3. **`annotations` 偏移漂移**。`roundBreak` 会重写 `content`，服务端存的码点偏移从此错位，角标会飘。
-   要么存「锚点原文 + 版本」在渲染时重新定位，要么让重写保持长度不变。→ 1–2 天
-4. **图片多轮失忆**。落库时 `imageDropped: true`，从第二轮起只剩占位文本。取决于官方 API 能否回传历史图；
-   若不能，产品上就该**明说**（UI 上标注「图片只在当轮可见」），而不是让用户以为模型忘了。→ 0.5 天（若只是文案）
+3. **`annotations` 偏移漂移 —— 已完成**。快速模式取消 `roundBreak` 正文改写；
+   `public/markdown.ts` 改为前置按精确码点注入私用区哨兵再跑 Markdown 渲染，同落点按序输出 `[1][2][3]`，
+   免疫长 URL/Temml 公式/重复短语失配；`tests/annotations.test.mjs` 与 `tests/panel-browser.test.mjs` 回归钉住。
+4. **图片多轮失忆 —— 已完成**。实测官方 `/files` `purpose=user_data` 原生支持 JPEG/PNG/GIF/WebP
+   通过 `{ type: 'file', file_id }` 跨轮视觉读取（无 OCR 费且无需存 base64）。上传端改用 `user_data`、
+   `userContent` 多轮与重新生成直传 `file_id`、失效 `file_id` 400 自动降级重试，并区分旧版「仅当轮可见」芯片提示；
+   `tests/image-multiturn.test.mjs` 与 `tests/panel-browser.test.mjs` 回归钉住。
 
 ### L3 产品补全（用户能直接感知）
 
@@ -167,7 +170,6 @@ L1 strict 收口 / L4 打磨             ← 长期还债
 | 产品优先级：先做哪两个？ | 数据备份 + 会话搜索 | ✅ `23f2a97` / `6e0b9c1` |
 
 | L2-2：先设计还是先写码？ | 先短设计（`docs/SESSION-CONCURRENCY.md`），再落地 | ✅ 锁 + 前端收场 + 两份测试 |
+| L2-3 / L2-4：先实测再落地 | 实测 API + 审计纠偏后按根治方案落地 | ✅ 已全部落地（`docs/ARCH-NOTES.md`） |
 
-**还开着的选择**：L2-3（`annotations` 偏移漂移）、L2-4（图片多轮失忆）仍是架构级，设计已成文
-→ `docs/ARCH-NOTES.md`（含三个方案对比、我的建议、以及「需要你拍板的两句」）。
-L3 三项与 L4 主要条目已落地。
+L2 核心四项（除可选长期项沙箱 D）、L3 三项与 L4 主要条目均已落地。

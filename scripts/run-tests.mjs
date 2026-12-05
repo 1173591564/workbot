@@ -13,11 +13,17 @@
  *   PLAYWRIGHT_MODULE=/path/to/playwright node scripts/run-tests.mjs
  */
 import { spawn } from 'node:child_process';
+import { readdirSync } from 'node:fs';
 import { join } from 'node:path';
 
 const ROOT = join(import.meta.dirname, '..');
 const targets = process.argv.slice(2);
-const args = ['--test', '--test-reporter=tap', ...(targets.length ? targets : ['tests/'])];
+const defaultTargets = () => readdirSync(join(ROOT, 'tests'))
+  .filter((f) => f.endsWith('.test.mjs'))
+  .sort()
+  .map((f) => join('tests', f));
+const concurrency = Number(process.env.TEST_CONCURRENCY) || 4;
+const args = ['--test', `--test-concurrency=${concurrency}`, '--test-reporter=tap', ...(targets.length ? targets : defaultTargets())];
 
 const child = spawn(process.execPath, args, { cwd: ROOT, stdio: ['ignore', 'pipe', 'inherit'] });
 

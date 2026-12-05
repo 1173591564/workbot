@@ -42,6 +42,7 @@ export function stripMarkdownNoise(text: unknown): string {
     .replace(/[*_`#]+/g, '')
     .replace(/^\s*>+\s*/gm, '')
     .replace(/\s{2,}/g, ' ')
+    .replace(/^[。，；：、.!?,;:\-\s]+/, '')
     .trim();
 }
 

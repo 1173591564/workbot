@@ -305,6 +305,7 @@ export async function runDeepTurn({ session, userNode, prompt, browserPreview = 
   try {
 
   // 回退后的第一轮要把压缩摘要播种进新线程——必须在清掉 deepSeedPending 之前判断
+  const startGen = session.hermesGen || 0;
   const firstDeep = !session.hermesId;
   const seeded = buildDeepPrompt(session, userNode, prompt, firstDeep || !!session.deepSeedPending);
   const hermesIdForRun = session.hermesId || `cb-${sessionId}`;
@@ -387,6 +388,13 @@ export async function runDeepTurn({ session, userNode, prompt, browserPreview = 
     snapshot: undefined as any,   // 客户端形状的快照（surfaces.snapshot()），不是库里的 Surface
     surfaceResult: null as any,   // 动作轮：{ ok, changedPaths, warnings } 或 { ok:false, error }
   };
+
+  // 若在异步执行期间会话被删除或被回退换代，禁止把旧代际结果落库
+  const liveSession = getSession(sessionId);
+  if (!liveSession || (liveSession.hermesGen || 0) !== startGen) {
+    send({ type: 'end', assistantId: null });
+    return out;
+  }
 
   // 助手回答挂到刚才那条提问下面，并把「当前分支」移到新回答。
   // setLeaf 必须在 send 之前完成——客户端中途断开时 send 会抛，
