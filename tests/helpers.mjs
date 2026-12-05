@@ -66,7 +66,8 @@ export function gate() {
 export async function startChatbot(t, { hermesUrl, env = {}, home = null }) {
   const dir = home || (await mkdtemp(join(tmpdir(), 'chatbot-surface-test-')));
   if (!home) {
-    for (const file of ['server.js', 'lib', 'public']) {
+    // package.json 要带上：/api/health 的 version 取自它（生产也是整仓部署）
+    for (const file of ['server.js', 'lib', 'public', 'package.json']) {
       await cp(join(ROOT, file), join(dir, file), { recursive: true });
     }
   }
@@ -119,6 +120,8 @@ export async function startChatbot(t, { hermesUrl, env = {}, home = null }) {
     home: dir,
     headers,
     get base() { return base; },
+    /** 服务进程的 stdout+stderr（诊断相关断言要看日志） */
+    get log() { return output; },
     start,
     stop,
     chat: (body) => fetch(`${base}/api/chat`, { method: 'POST', headers, body: JSON.stringify(body) }),

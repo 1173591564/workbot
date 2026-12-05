@@ -70,6 +70,21 @@ const JOBS = {
   },
 };
 
+/*
+ * 动态选项：options 是数据路径（{ path: '/opts' }），补丁落地时整组 radio 会被重建。
+ * 「再加一个」这个动作就是专门用来改选项清单的。
+ */
+const PICKER = {
+  title: '方案选择器',
+  components: [
+    { id: 'root', type: 'Column', children: ['head', 'pick', 'more'] },
+    { id: 'head', type: 'Heading', text: '方案' },
+    { id: 'pick', type: 'Choice', label: '方案', bind: '/selected', options: { path: '/opts' } },
+    { id: 'more', type: 'Button', label: '再加一个', action: 'more', context: {}, variant: 'primary' },
+  ],
+  data: { opts: [{ value: 'a', label: '方案 A' }, { value: 'b', label: '方案 B' }], selected: 'a' },
+};
+
 const reply = (payload) => `好的。\n\n\`\`\`surface\n${JSON.stringify(payload)}\n\`\`\`\n`;
 const patch = (data) => reply({ patch: { data } });
 
@@ -327,6 +342,60 @@ test('workbench in the browser: a different task renders a different structure',
   assert.deepEqual(errors, []);
 });
 
+test('workbench in the browser: after an action rebuilds the choice list, focus goes back to the user', { skip, timeout: 90_000 }, async (t) => {
+  // 动作期间控件和脚本岛一起只读（这是有意的），浏览器会把正在聚焦的元素踢给 body；
+  // 跑完必须还回去，而且选项组可能已经被补丁重建过——所以要按 value 认人，不按节点。
+  const opts3 = [...PICKER.data.opts, { value: 'c', label: '方案 C' }];
+  const opts4 = [...opts3, { value: 'd', label: '方案 D' }];
+  const hermes = await startFakeHermes(t, (entry, i, res) => streamText(res, i === 0
+    ? reply(PICKER)
+    : patch({ '/opts': i === 1 ? opts3 : opts4 })));
+  const bot = await startChatbot(t, { hermesUrl: hermes.url });
+  const { page, errors } = await openPage(t, bot);
+
+  await page.click('#btnDeep');
+  await page.fill('#input', '给我几个方案');
+  await page.click('#btnSend');
+  await page.waitForSelector('.surface');
+  // 内联态只是锚点卡（pointer-events 全关），交互在展开面板里
+  await expandSurface(page);
+  const radios = `${field('/selected')} input[type=radio]`;
+  await page.waitForSelector(radios);
+  assert.equal(await page.locator(radios).count(), 2);
+
+  // 焦点在字段里（选中「方案 B」）时动作被触发：跑完焦点要按 value 回到 B
+  await page.locator(radios).nth(1).check();
+  assert.equal(await page.evaluate(() => document.activeElement.value), 'b', '选中之后焦点落在该选项上');
+  await page.evaluate(() => document.querySelector('button[data-action="more"]').click());
+  await status(page, '已更新到 v2');
+
+  const after = await page.evaluate(() => {
+    const active = document.activeElement;
+    return {
+      isRadio: !!active?.matches?.('.s-choice-opt input[type=radio]'),
+      value: active?.value ?? null,
+      onBody: active === document.body,
+      opts: [...document.querySelectorAll('.s-choice-opt')].map((label) => {
+        const input = label.querySelector('input');
+        return { value: input?.value, checked: !!input?.checked, on: label.classList.contains('is-on') };
+      }),
+    };
+  });
+  assert.deepEqual(after.opts.map((o) => o.value), ['a', 'b', 'c'], '补丁把选项从 2 条加到 3 条');
+  assert.equal(after.onBody, false, '动作跑完焦点不能掉到 body 上');
+  assert.equal(after.isRadio, true);
+  assert.equal(after.value, 'b', '组里的 radio 是重建过的，焦点要按 value 认回「方案 B」');
+  assert.equal(after.opts[1].checked && after.opts[1].on, true, '选中态跟着落回重建后的 label 上');
+
+  // 键盘从按钮触发的那一路：跑完焦点回到按钮本身
+  await page.locator('button[data-action="more"]').focus();
+  await page.keyboard.press('Enter');
+  await status(page, '已更新到 v3');
+  assert.equal(await page.evaluate(() => document.activeElement?.dataset?.action), 'more', '动作跑完焦点要回到触发它的按钮');
+  assert.equal(await page.locator('.s-choice-opt').count(), 4);
+  assert.deepEqual(errors, []);
+});
+
 test('workbench in the browser: a queued action waits for the running turn, and a rewound workbench goes read-only', { skip, timeout: 90_000 }, async (t) => {
   const held = gate();
   const hermes = await startFakeHermes(t, async (entry, i, res) => {
@@ -393,4 +462,36 @@ test('workbench in the browser: a queued action waits for the running turn, and 
   assert.equal(hermes.requests.length, 3, '归档后的工作台不能再跑动作');
   await shot(page, 'surface-archived-mobile.png');
   assert.deepEqual(errors, []);
+});
+
+test('workbench in the browser: inputs go read-only while an action runs, then come back', { skip, timeout: 120_000 }, async (t) => {
+  const held = gate();
+  const hermes = await startFakeHermes(t, async (entry, i, res) => {
+    if (i === 0) return streamText(res, reply(RESUME));
+    if (i === 1) await held.opened;
+    return streamText(res, patch({ '/resume/p1': '第一段：重写 1' }));
+  });
+  const bot = await startChatbot(t, { hermesUrl: hermes.url });
+  const { page } = await openPage(t, bot);
+  await page.click('#btnDeep');
+  await page.fill('#input', '帮我改简历');
+  await page.click('#btnSend');
+  await expandSurface(page);
+
+  // 动作卡在执行中：输入组件必须跟脚本岛同一口径（只读），
+  // 否则同一块工作台一半锁死一半还能改，草稿和补丁继续互相踩
+  await page.click('button[data-action="rewrite_selected"]');
+  await page.waitForFunction(
+    (sel) => document.querySelector(sel)?.disabled === true,
+    `${field('/resume/p1')} textarea`,
+    { timeout: 30_000 },
+  );
+  held.release();
+  await status(page, '已更新到 v2');
+  await page.waitForFunction(
+    (sel) => document.querySelector(sel)?.disabled === false,
+    `${field('/resume/p1')} textarea`,
+    { timeout: 30_000 },
+  );
+  assert.equal(await page.isEnabled(`${field('/resume/p1')} textarea`), true);
 });

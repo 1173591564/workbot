@@ -1,255 +1,317 @@
-# 🐋 DeepSeek 聊天机器人
+<div align="center">
 
-带**联网搜索**、**阅读链接**、**文件解析**的 DeepSeek 聊天界面。零第三方依赖（Node 20+ 原生实现），单进程跑起来就能用。
+# 🐋 Workbot
 
-```
-node server.js      # 然后打开 http://localhost:3000
-```
+**自托管双通道 AI 助手与 Generative UI 工作台**
 
-> 本项目现在完全走 **DeepSeek 官方「全家桶」API**：搜索、抓网页、解析文件都由 `api.deepseek.com`
-> 服务端完成，本地不再跑爬虫，也不再自己实现 function calling 循环。用的是官方模型名
-> `deepseek-flash` / `deepseek-v4-pro`（旧的 `deepseek-chat` / `deepseek-reasoner` 已于 2026-07-24 停用）。
+集成 **DeepSeek 官方全家桶**（快速对话 / 联网搜索 / 网页阅读 / 原生多轮视觉）、**Hermes Agent**（长耗时深度任务）与 **多轮交互工作台（Surface）**，由单一 TypeScript 服务端与多端统一界面承载，编译后零第三方运行时依赖。
+
+![Node.js](https://img.shields.io/badge/Node.js-20%2B-brightgreen?style=flat-square)
+![TypeScript](https://img.shields.io/badge/TypeScript-6.0-blue?style=flat-square)
+![Runtime Deps](https://img.shields.io/badge/Runtime_Deps-0-teal?style=flat-square)
+![Storage](https://img.shields.io/badge/Storage-SQLite_%2F_JSON-blueviolet?style=flat-square)
+![Clients](https://img.shields.io/badge/Client-Web_%2B_Android-orange?style=flat-square)
+
+[架构总览](#架构总览) ·
+[核心特性](#核心特性) ·
+[快速开始](#快速开始) ·
+[配置参考](#配置参考) ·
+[API 文档](#api-文档) ·
+[开发与门禁](#开发与门禁) ·
+[移动端与桌面端](#移动端与桌面端)
+
+</div>
 
 ---
 
-## 功能
+## 架构总览
 
-**聊天**
-- DeepSeek 流式输出（SSE），逐字显示
-- 双模型切换：`deepseek-flash`（快，支持联网 / 文件 / 图片）/ `deepseek-v4-pro`（复杂推理，不支持联网工具）
-- **思考过程**独立成可折叠卡片实时展示（设置里开「深度思考」）
-- Markdown 渲染：标题、列表、表格、引用、代码块 + 语法高亮 + 一键复制
-- **数学公式**：Temml（LaTeX→MathML）渲染，支持 `$…$` `\(...\)` 行内、`$$…$$` `\[...\]` 块级（含多行），解析失败回退显示原文；货币写法 `$5 和 $10` 不会误判
-- 多轮上下文，会话自动命名、本地持久化，可新建 / 切换 / 删除
-- 停止生成（保留已生成内容）、重新生成、token 用量统计
-- **编辑历史提问**：任意一轮的提问都能改，改完作为新版本，旧问答原样保留
-- **分支切换**：同一位置的多个版本用 `‹ 1/2 ›` 左右翻页，重新生成也走这套（一个提问多个回答）
-- 深浅色自适应（纸 / 墨两套）
-- 每次请求自动注入当前日期，「今天 / 最新」类问题不会再瞎编
+Workbot 将「低延迟日常问答」「异步长耗时 Agent 任务」与「结构化人机协作工作台」收拢在同一进程、同一份会话树与同一套跨端 UI 中：
 
-**官方工具（服务端执行，模型自主决定何时用）**
-- `deepseek_web_search` —— 联网搜索，结果以卡片展示（标题 / 链接 / 摘要），可点开
-- `deepseek_read_url` —— 打开网页读正文；也支持在页面内查找
-- **引用角标**：`annotations` 里的 `url_citation` 会渲染成正文里的上标编号 `1`、`2`，
-  点击跳转，回答末尾附来源列表（去重）
-- 工具调用过程实时可视化：调用中 → 成功 / 失败 + 耗时
-- 顶部「联网」开关可随时关闭
+```mermaid
+flowchart LR
+  Web["Web 前端 (Desktop / Mobile)"] --> Auth["Workbot Server (Node 20+ / Bearer Auth / SSE / Session Lock)"]
+  Android["Android WebView 壳"] --> Auth
+  Auth --> Fast["DeepSeek 官方 API (deepseek-flash / deepseek-v4-pro / Search / Files Vision)"]
+  Auth --> Deep["Hermes Agent (Detached Runs / Tools / Generative UI Surface)"]
+  Auth --> ORM["Single-Process ORM (node:sqlite on Node 22+ / JSON Engine on Node 20)"]
+```
 
-**文件与图片**
-- 点输入框左侧 `＋`、拖拽文件到输入框、或直接粘贴，都能添加附件
-- 自动选 `purpose`：纯文本 / 表格 / 电子书 → `user_data`（不计费）；PDF / Office → `rich_layout_recognition`；图片 → `text_recognition`
-- 只发附件不写字也能发（自动补一句「请看看这些内容。」）
-- 图片额外走 `image_url` 保住原图，其余文件走 `{type:'file', file_id}`
+### 双通道定位
+
+| 维度 | 快速模式（Fast Mode） | 深度模式（Deep Mode） |
+|---|---|---|
+| **执行后端** | DeepSeek 官方直通（`lib/deepseek.ts`） | Hermes Agent 桥接（`lib/hermes.ts`） |
+| **典型场景** | 秒级问答、联网查证、网页阅读、图文多轮对话 | 分钟级研究、多步工具链、本地/扩展技能、生成工作台 |
+| **生命周期** | SSE 实时直通，客户端断开即中止 | **连接解耦后台执行**：锁屏或断连后服务端持续消费流并落库，重开自动轮询恢复 |
+| **会话拓扑** | 完整树形结构，支持任意节点编辑与 `‹ 1/2 ›` 分支切换 | 绑定 `hermesId` 后锁定为线性线程，支持「换线播种」回退 |
+| **交互交付** | 富文本、LaTeX 公式、引用角标、工具调用卡片 | 支持交付 **Generative UI 工作台（`surface`）** 或一次性 **`html-form`** |
+
+---
+
+## 核心特性
+
+### 1. 快速对话与多模态
+- **双模型协同**：支持 `deepseek-flash`（高速响应，支持联网工具与原生看图）与 `deepseek-v4-pro`（深度推理）；已全面迁移至官方 2026-07 现行模型与服务端工具体系。
+- **富文本与公式排版**：支持代码语法高亮、一键复制、可折叠深度思考卡片，以及基于 `public/temml.js` 的 LaTeX → MathML 实时渲染（行内 `$…$` / `\(...\)` 与块级 `$$…$$` / `\[...\]`，免疫 `$5` 类货币误判）。
+- **零漂移引用角标**：官方 `deepseek_web_search` 与 `deepseek_read_url` 过程实时可视化；`public/markdown.ts` 在前置阶段按精确 Unicode 码点注入私用区哨兵，规避流式分段、长 URL、公式渲染与重复短语偏移，同落点正序展示 `[1][2][3]` 并支持键盘焦点跳转。
+- **原生多轮视觉与文档解析**：
+  - 支持 `+` 选择、拖拽、粘贴及移动端原生拍照上传。
+  - **图片跨轮可见**：JPEG / PNG / GIF / WebP 通过 `purpose=user_data` 上传，跨轮与重新生成统一发送 `{ type: 'file', file_id }`（零 base64 冗余、免收 OCR 费）；BMP / TIFF 客户端自动转码为 JPEG；上游返回失效 `file_id`（HTTP 400）时自动剥离并降级重试一次；兼容历史 `text_recognition` 旧记录标记。
+  - **文档分级路由**：纯文本 / 表格 / 电子书走 `user_data`；PDF / Office 走 `rich_layout_recognition`。
+- **树形历史与并发保护**：支持编辑任意历史提问生成分支；`lib/session-lock.ts` 对快速通道实施会话级并发互斥，第二发并发请求返回 `409` 并安全退回草稿。
+
+### 2. 长耗时深度任务（Hermes Agent）
+- **断连续跑与进度镜像**：提问落库即推进叶节点，`deepRuns` 在内存中持续镜像内容、思考与工具事件；客户端重连后通过会话详情接口自动轮询对账并在完成后重载。
+- **上下文桥接与换线回退**：由快速会话切入深度模式时自动压缩近期历史作为背景；回退（`POST /api/sessions/:id/rewind`）通过本地截断、新一代 `hermesId` 绑定及下轮摘要重播实现线程一致性。
+- **浏览器视角预览（可选）**：启用 `HERMES_BROWSER_PREVIEW=1` 后，每轮任务可附带 Hermes 浏览器工作区截图用于观测进度，聊天页不落盘保存图像。
+
+### 3. Generative UI 工作台与交互表单
+- **多轮可交互面板**：模型可在回复末尾输出 `surface` 代码块，渲染为由可信组件（布局、展示、表格、输入控件、按钮、受限脚本岛）构成的任务工作台；用户可在面板内完成「编辑草稿 → 触发动作 → 接收局部补丁」闭环，无需反复切回聊天输入框。
+- **草稿持久化与三方合并**：未提交表单值存于浏览器 `localStorage`（`public/surface-drafts.ts`），刷新或断线重连不丢失；服务端与本地并发修改同一字段时触发显式冲突提示，由用户决策保留版本。
+- **动作排队与幂等恢复**：工作台动作与深度对话共享执行锁（忙时返回 `202` 自动排队，过期/归档返回 `409` 与最新快照），按 `eventId` 去重；服务异常重启时，未决动作统一标记为「待核实」，绝不盲目重放。
+- **默认安全边界**：默认按 `Script.reads ∪ edits` 最小路径切片下发数据，脚本自触发动作需经用户确认条点选「允许执行」后转发（设计详见 [docs/WORKBENCH-SANDBOX.md](docs/WORKBENCH-SANDBOX.md)）；设置 `WORKBENCH=0` 可整体降级为一次性 `html-form`。
+- **移动端与无障碍打磨**：小屏与横屏自适应断点、工作台抽屉输入法键盘避让，以及动作锁释放后的控件/选项焦点自动还原。
+
+### 4. 多端同步、持久化与可观测性
+- **统一鉴权**：全部 `/api/*` 接口校验 `Authorization: Bearer <token>`（优先读取 `AUTH_TOKEN`，否则首次启动生成至 `data/auth-token`）。
+- **零外部依赖 ORM**（`lib/orm/index.ts`）：Node.js 22+ 使用内置 `node:sqlite` 持久化至 `data/workbot.db`，Node.js 20 自动降级为同构多表文件引擎 `data/workbot.db.json`；启动时自动迁移历史 JSON 数据，且会话/工作台变更走事务保障一致性。
+- **多端协同与备份**：空闲时段通过 `public/session-watch.ts` 检测其余设备的增量更新并温和提示；支持会话标题与当前分支全文检索（`?q=`）及设置页全量 JSON 导入/导出。
+- **诊断与版本追踪**：全链路注入 6 位 `X-Request-Id`（如 `a1b2c3`）并关联服务端简洁日志；`/api/health` 提供版本三元组，并在设置页与网页端、安卓壳版本并列展示；`npm run selfcheck` 提供只读部署体检。
 
 ---
 
 ## 快速开始
 
-### 1. 环境
+### 环境要求
 
-Node.js **20 或以上**（用到原生 `fetch`、`FormData`、`AbortController`，无需 `npm install`）。
+- **Node.js 20+**（推荐使用 **Node.js 22+** 以启用 `node:sqlite`）
+- **零运行时依赖**：`package.json` 仅包含编译与类型检查所需的开发依赖（`typescript`、`@types/node`）
 
-### 2. 填 API Key
+### 本地构建与启动
 
-两种方式，任选其一：
-
-**A. 页面里填**（最省事）
-启动后打开页面 → 左下角「设置」→ 粘贴 `sk-…` → 保存。Key 会写到 `data/config.json`（该目录已被 git 忽略）。
-
-**B. 环境变量**
 ```bash
+# 1. 安装开发依赖并编译 TypeScript 源码
+npm ci
+npm run build
+
+# 2. （可选）预配置环境变量
 cp .env.example .env
-# 编辑 .env，填入 DEEPSEEK_API_KEY=sk-xxxx
-```
 
-### 3. 启动
-
-```bash
+# 3. 启动服务（默认监听 0.0.0.0:3000）
 node server.js
-# 或
-npm start
 ```
 
-打开 <http://localhost:3000>。
+启动后访问 <http://localhost:3000>：
+1. 根据提示输入访问令牌（见终端输出或 `data/auth-token`，也可通过 `AUTH_TOKEN` 预设）。
+2. 在左下角「设置」中填入 `DEEPSEEK_API_KEY`（`sk-...`）即可开始对话，或预先写入 `.env`。
 
-### 深度模式交互表单
+### Docker 部署
 
-例如请 Hermes「生成一张投递前审阅表单，包含职位、城市和备注；不要投递」。Hermes 用 `html-form` 代码块交付 HTML；聊天页只渲染允许的控件，不执行生成的脚本，也不载入外部资源。填完先预览，再在聊天页确认发送；字段会成为当前 Hermes 会话的下一条用户消息。表单随会话保存，未提交的填写内容不保存。不要在表单输入密码或验证码；发送表单也不等于授权对外提交。
-
-### 深度模式工作台（多轮）
-
-需要用户判断时，Hermes 会在回答里交付一个任务专用的小工作台（`surface` 代码块）：表格、卡片、输入框、单选、开关、按钮都由模型按任务决定，页面只用可信组件渲染，不执行生成的脚本，也不载入外部资源。工作台挂在生成它的那条回答下面，可以反复「改 → 点按钮 → Hermes 更新」，不用回到输入框。
-
-- 按钮只是「请 Hermes 做一件事」，不会替你对外提交；工作台里填的内容会作为草稿一起发给 Hermes。不要在里面输入密码或验证码。
-- 没提交的草稿只存在本机浏览器（localStorage），服务端更新、刷新、断线重连都不会丢；服务端改过同一个字段时会显示冲突，由你选「用 Hermes 的」或「保留我的」，不会静默覆盖。
-- 动作和深度对话共用一把执行锁：对话在跑时动作排队，结束后自动执行；回退或切分支后，旧工作台自动归档、不能再执行。
-- 断线不重发：动作按 `eventId` 去重，页面只轮询对账；服务重启时没跑完的动作标成「待核实」，不会自动重跑。
-
-`WORKBENCH=0` 可整体关掉工作台，退回一次性交互表单。会话和工作台走 `lib/orm/`（Node 22 用 `data/workbot.db`，否则同构的 `data/workbot.db.json`）；旧的 `sessions.json` / `surfaces/*.json` 启动时迁一次。
-
-测试：`node --test tests/`（协议 + 服务端）。浏览器回归需要 Playwright：
-`PLAYWRIGHT_MODULE=/path/to/node_modules/playwright node --test tests/surface-browser.test.mjs`（手机视口 + 触屏）。
-
----
-
-## 计费须知
-
-官方工具按调用次数计费，**搜索 / 抓取各 5 元 / 1000 次**（下文为 2026-11 的公开价，若有调整以官网为准）。
-旧版本用自研爬虫是免费的，现在换成了官方工具，这部分会产生费用。
-不想花钱就把设置里的「联网搜索」「阅读链接」关掉，模型只用自身知识回答。
-
-文件解析：纯文本 / 表格 / 电子书走 `user_data`，官方标注**不计费**；PDF / Office 走版面识别，占用 token 额度。
-
----
-
-## 项目结构
-
-```
-server.js               HTTP 服务：REST + SSE 流式接口 + /api/files 上传代理 + 静态文件
-lib/
-  config.js             API Key / 系统提示词 / 各功能开关（.env + data/config.json）
-  orm/                  表结构 + SQLite/文件引擎；会话树和工作台按行落盘
-  deepseek.js           流式请求 + 官方工具事件解析（server_tool_event / annotations）
-  sessions.js           会话（消息树 + 分支）+ 日期注入
-  hermes.js             深度模式桥接（Hermes /v1/chat/completions，SSE）
-  surfaces.js           工作台状态（版本 / 字段修订 / 动作记录 / 归档）
-public/                 网页前端（index.html / style.css / app.js / temml.js）
-  surface-contract.js   工作台协议：组件目录、补丁、三方合并、动作校验（前后端共用）
-  surface-drafts.js     本地草稿（localStorage）与冲突标记
-  surface-renderer.js   可信组件渲染器（桌面与安卓 WebView 共用）
-android-app/            安卓 WebView 壳（assets/www/ 与网页版同一套 UI）
-  app/src/main/assets/www/   前端（md.js 独立渲染器 + temml.js）
-  app/src/main/java/.../     MainActivity（安全区/键盘避让/开屏动画/WebView 调试）
-scripts/                Windows 桌面启动器
-  start-web.ps1         幂等启动：3000 未监听才拉 node server.js，然后开浏览器
-  launch.vbs            无窗口入口：经系统 wscript.exe 调 start-web.ps1（无黑窗）
-  make-shortcut.ps1     重建「DeepSeek Chat」桌面快捷方式
-  make-icon.ps1         重新生成 pelican.ico（16/32/48/64 DIB）
-tests/
-  mock-deepseek.mjs     假 DeepSeek 全家桶服务（含 /files），用于无 key 时验证全链路
-```
-
-> 已删除：`lib/tools.js`、`lib/websearch.js`、`lib/webfetch.js`、`lib/extract.js`
-> —— 自研搜索 / 抓取 / 正文提取随官方工具上线一并移除。
-
-## API
-
-| 方法 | 路径 | 说明 |
-|---|---|---|
-| GET | `/api/config` | 读取配置（密钥返回掩码） |
-| POST | `/api/config` | 更新 `apiKey` / `baseUrl` / `webSearch` / `readUrl` / `thinking` / `safety` / `title` / `systemPrompt` |
-| POST | `/api/test-key` | 验证密钥可用性（请求 `/models`） |
-| POST | `/api/files` | **上传代理**：原始字节 + `X-Filename`（encodeURIComponent）/ `X-Purpose` 头 → 官方 `POST /files` |
-| GET | `/api/sessions` | 会话列表 |
-| POST | `/api/sessions` | 新建会话 |
-| GET | `/api/sessions/:id` | 会话详情（当前分支消息 + `branches` + 当前分支上的 `surfaces`） |
-| PATCH | `/api/sessions/:id` | 改标题 / 模型 / 切换分支（`leafId` 或 `leafId:'prev'/'next'`） |
-| DELETE | `/api/sessions/:id` | 删除会话 |
-| POST | `/api/chat` | **SSE 流式对话**（可带 `parentId` / `regenFrom` / `files[]` / `deep`） |
-| GET | `/api/surfaces/:id` | 工作台快照 + 正在执行的动作（断线对账用） |
-| POST | `/api/surfaces/:id/actions` | 执行工作台动作：`{eventId, baseRevision, action, sourceComponentId, context, drafts}`；锁空闲回 SSE，锁被占回 `202` 排队，过期 / 归档回 `409` + 最新快照 |
-| GET | `/api/health` | 健康检查 |
-
-### SSE 事件
-
-```jsonc
-{"type":"session",     "sessionId":"…", "model":"deepseek-flash"}
-{"type":"user",        "id":"…", "parentId":null}     // 提问已落库
-{"type":"reasoning",   "text":"…"}                     // 思考增量
-{"type":"content",     "text":"…"}                     // 正文增量
-{"type":"tool_start",  "key":"0:0", "tool":"search_web", "label":"搜索「…」"}
-{"type":"tool_result", "key":"0:0", "ok":true, "ms":211, "items":[…], "page":{…}}
-{"type":"step_done",   "step":0}                       // 一轮工具调用收尾
-{"type":"annotations", "list":[{ "type":"url_citation", "url_citation":{…} }]}
-{"type":"done",        "usage":{…}, "finishReason":"stop"}
-{"type":"error",       "message":"…", "aborted":false}
-{"type":"end",         "assistantId":"…", "surfaceId":"sf-…", "surface":{…}}   // 深度轮交付工作台时附带
-{"type":"title",       "title":"…"}                    // 服务端自动生成标题
-```
-
-工作台动作的 SSE：`action`（已受理）/ `reasoning` / `content` / `tool_start` / `tool_result` / `notice` / `error` / `action_end`（`state` + 最新 `surface` + `changedPaths`）。
-
-`tool` 取值：`search_web` / `fetch_url` / `image_search`（由官方 `action.type` 映射）。
-
-### 请求体的构造（`lib/deepseek.js:buildBody`）
-
-```jsonc
-{
-  "model": "deepseek-flash",
-  "messages": [...],
-  "stream": true,
-  "stream_options": { "include_usage": true },
-  "thinking":      { "type": "enabled" },     // 设置里开「深度思考」才有
-  "safety_check":  { "level": "high" },       // 开「内容安全审核」才有
-  "title":         { "enabled": true },       // 开「自动生成标题」才有
-  "tools": [
-    { "type": "deepseek_web_search" },
-    { "type": "deepseek_read_url" }
-  ],
-  "tool_choice": "auto"
-}
-```
-
-两条硬约束（踩过坑）：
-1. 官方工具**只支持 `deepseek-flash`**。切到 `deepseek-v4-pro` 时必须不传 `tools`，否则 400。
-2. 声明了 `tools` 时**不能再传** `web_search_options` / `response_format≠text` / `logprobs`，否则 400。
-
-多轮对话必须把上一轮的 `server_tool_calls`（含每个 call 的 `kind` + `signature`）和 `annotations`
-**原样回传**，否则模型会重复搜索、引用编号对不上。这一层在 `lib/sessions.js:toApiMessages` 里做。
-
-上传文件的 multipart 里，`purpose` 字段**必须排在 `file` 之前**，否则 400。
-
----
-
-## 无 Key 时跑测试
-
-用 mock 服务验证整条链路（工具事件 → 引用角标 → 附件 → 富文本回答）：
+由于仓库不提交编译产物（`*.js` 已被 `.gitignore` 忽略），**构建镜像前务必先执行 `npm run build`**：
 
 ```bash
-node tests/mock-deepseek.mjs     # 终端 A，监听 :3999
-node server.js                   # 终端 B
-# 设置里把 API 地址改成 http://127.0.0.1:3999，Key 随便填 sk-mock
+npm ci && npm run build
+docker build -t workbot .
+docker run -d --name workbot \
+  -p 3000:3000 \
+  -v $(pwd)/data:/app/data \
+  --env-file .env \
+  workbot
 ```
 
-mock 支持 `MOCK_MODE=tools|text|slow|error` 三种场景，并会校验
-「`tools` 与 `web_search_options` 不能并存」「assistant 历史必须回传 `signature`」
-「`purpose` 必须先于 `file`」，违反就按官方行为返回 400。
+### 部署自检与问题定位
+
+```bash
+npm run selfcheck
+# 常用参数：--root /srv/bot --port 3100 --json
+```
+
+`scripts/selfcheck.mjs` 以只读方式核查 Node 版本、`node:sqlite` 可用性、环境变量与配置、令牌、`data/` 读写权限、端口占用、在跑实例健康度与局域网地址，并给出可执行修复建议。
+
+当接口返回错误时，前端会附带 6 位请求编号（例如 `Key 无效（401）（编号 a1b2c3）`），可直接在服务端日志中按 `X-Request-Id` 检索：
+
+```text
+[req a1b2c3] POST /api/chat → 400 深度模式暂时不支持附件
+```
 
 ---
 
-## 说明
+## 配置参考
 
-- **密钥安全**：只存在本机 `data/config.json`，接口返回时永远是掩码；不会写入日志。如需要多人使用，建议在前面加一层登录。
-- **文件安全**：`/api/files` 只做转发，单文件上限 100 MiB，purpose 只接受官方三个值。
-- 会话数据与配置都在 `data/` 下，直接删掉该目录即可重置。
+所有配置项均支持通过 `.env` 或进程环境变量注入：
 
-## 安卓版
-
-`android-app/` 是一个 WebView 壳，内嵌 `assets/www/` 下与网页版同设计语言的前端，
-**WebView 内直连官方 API**（不经本地服务器），API Key 存在手机本地。
-
-构建：`cd android-app && gradle assembleDebug` → `app/build/outputs/apk/debug/app-debug.apk`
-
-安卓端特有的移动交互：
-
-- **原生开屏动画**：鹈鹕图标淡入 + 加载条，跟随系统深浅色，`onPageFinished` 后淡出
-- **手势**：页面中部右滑拉出会话抽屉（左缘留给系统返回），抽屉开着时左滑收起
-- 会话列表按「今天 / 更早」分组、可搜索；删除会话有居中确认弹窗防误触
-- 输入框随文字自动增高（132px 封顶），发送后收回
-- 安全区 / 键盘避让（`typing` 锁定防弹键盘顶飞布局）
-- Debug 包开了 `WebContentsDebugging`：`chrome://inspect` 可直接调 WebView
-
-| | 网页版 | 安卓版 |
+| 变量名 | 默认值 | 说明 |
 |---|---|---|
-| 联网 / 阅读 / 文件 | 浏览器 → 本机 Node 代理 → 官方 API | WebView 内直连官方 API |
-| API Key | 存在服务器 `data/config.json` | 存在手机本地（App 内设置） |
-| 引用角标 / 工具卡 / 文件上传 / 分支编辑 / 数学公式 | 有 | 有 |
-| 缓存 | 服务端自动加 `?v=<mtime>`，不用手动清 | 跟随 APK 版本 |
-| TTS / ASR / 导入导出 / Mermaid | 无 | 无 |
+| `DEEPSEEK_API_KEY` | 空（也可页面填写） | DeepSeek 官方 API Key |
+| `DEEPSEEK_BASE_URL` | `https://api.deepseek.com` | 上游服务地址（仅允许 `http://` 或 `https://`） |
+| `SYSTEM_PROMPT` | 内置中文助手提示词 | 默认系统提示词（可通过页面设置覆盖或清空） |
+| `PORT` / `HOST` | `3000` / `0.0.0.0` | HTTP 服务监听端口与绑定地址 |
+| `AUTH_TOKEN` | 读取或生成 `data/auth-token` | `/api/*` Bearer 访问令牌 |
+| `HERMES_URL` | `http://127.0.0.1:8642` | Hermes Agent 服务地址 |
+| `HERMES_API_KEY` | 空 | 配置后解锁前端深度模式与工作台能力 |
+| `HERMES_BROWSER_PREVIEW` | 未开启 | 设为 `1` 且配置 Hermes 时按轮附带浏览器截图预览 |
+| `WORKBENCH` | 开启 | 设为 `0` 关闭工作台能力，退回一次性 `html-form` |
+| `WORKBENCH_SCRIPT_ACTIONS` | `confirm` | 脚本岛动作授权策略（`auto` 可应急退回自动转发） |
+| `WORKBENCH_SCRIPT_READS` | `strict` | 脚本岛数据可见范围（`legacy` 可应急退回全量 `data`） |
+| `ORM_ENGINE` | 自动探测 | 设为 `file` 强制使用 JSON 多表引擎（用于兜底回归验证） |
 
-## Windows 桌面启动器
+---
 
-`scripts/` 提供一键启动：双击「DeepSeek Chat」快捷方式 →
-检测 `localhost:3000` 未监听则静默拉起 `node server.js` → 自动打开浏览器。
-重建方式见 `scripts/make-shortcut.ps1`；图标文件 `pelican.ico`（鹈鹕线稿）由
-`make-icon.ps1` 生成；快捷方式目标是系统自带的 `wscript.exe`（微软签名，不触发 SmartScreen）。
+## API 文档
+
+> 全部 `/api/*` 端点均要求请求头携带 `Authorization: Bearer <token>`。
+
+| 方法 | 路径 | 用途 |
+|---|---|---|
+| `GET` | `/api/config` | 读取配置（Key 掩码返回，附带可用模型列表与 `browserPreview` 标志） |
+| `POST` | `/api/config` | 更新 `apiKey` / `baseUrl` / `webSearch` / `readUrl` / `thinking` / `safety` / `title` / `systemPrompt` |
+| `POST` | `/api/test-key` | 请求上游 `/models` 验证 API Key 连通性 |
+| `POST` | `/api/files` | 文件上传代理（原始字节 + `X-Filename` / `X-Purpose`，单文件上限 100 MiB） |
+| `GET` | `/api/sessions` | 获取会话列表（可选 `?q=` 检索标题与当前分支正文） |
+| `POST` | `/api/sessions` | 创建新会话 |
+| `GET` | `/api/sessions/:id` | 获取会话详情（当前分支消息、分支点映射、工作台快照与运行中状态） |
+| `PATCH` | `/api/sessions/:id` | 修改标题 / 模型或切换分支（`leafId` 或 `'prev'` / `'next'`） |
+| `DELETE` | `/api/sessions/:id` | 删除会话（运行中的深度会话或工作台会被安全拦截） |
+| `POST` | `/api/sessions/:id/rewind` | 深度会话换线回退（本地截断并重置新一代 `hermesId`） |
+| `GET` | `/api/export` | 全量导出会话树与工作台数据 |
+| `POST` | `/api/import` | 事务导入全量备份（上限 30 MB，含树完整性校验与孤儿工作台过滤） |
+| `POST` | `/api/chat` | SSE 流式对话（支持 `parentId` / `regenFrom` / `files[]` / `deep`） |
+| `GET` | `/api/surfaces/:id` | 查询指定工作台最新快照与当前运行状态 |
+| `POST` | `/api/surfaces/:id/actions` | 提交工作台动作（`{eventId, baseRevision, action, sourceComponentId, context, drafts}`） |
+| `GET` | `/api/health` | 健康检查与版本三元组（`node`、`version`、`commit`、`builtAt`） |
+
+<details>
+<summary><b>展开查看 SSE 事件与 DeepSeek 上游契约细节</b></summary>
+
+#### 1. SSE 事件协议
+- **对话通道**（`/api/chat`）：
+  `session` · `user` · `reasoning` · `content` · `tool_start` · `tool_result` · `step_done` · `annotations` · `notice` · `done` · `error` · `end`（交付或变更工作台时携带 `surfaceId` / `surface`）· `title`
+- **工作台动作**（`/api/surfaces/:id/actions`）：
+  `action`（已受理）· `reasoning` · `content` · `tool_start` · `tool_result` · `notice` · `error` · `action_end`（含 `state`、`surface` 与 `changedPaths`）
+
+#### 2. DeepSeek 上游约束（由 `lib/deepseek.ts`、`lib/sessions.ts` 与 `lib/http-files.ts` 保证）
+1. 官方联网/阅读工具与原生看图仅支持 `deepseek-flash`；请求 `deepseek-v4-pro` 时必须省略 `tools`。
+2. 声明官方 `tools` 时不可同时传递 `web_search_options`、非 `text` 的 `response_format` 或 `logprobs`。
+3. 多轮工具对话必须原样回传上一轮 `server_tool_calls`（含 `kind` 与 `signature`）及 `annotations`。
+4. `POST /files` 的 `multipart/form-data` 中 `purpose` 字段必须位于 `file` 之前。
+
+</details>
+
+---
+
+## 开发与门禁
+
+项目全部核心代码为 TypeScript（`server.ts`、`lib/*.ts`、`public/*.ts`），请只修改 `.ts` 源文件，切勿手动修改编译产物。
+
+| 命令 | 说明 |
+|---|---|
+| `npm run build` | 编译全部 TypeScript 源码为运行时 JS |
+| `npm run dev` | 监听文件改动并增量编译 |
+| `npm run typecheck` | 纯类型检查（零错误门禁） |
+| `npm run check` | 依次执行 CSS 体检、文档引用体检（`scripts/check-roadmap.mjs`）与严格度棘轮（`scripts/check-strict.mjs`） |
+| `npm run gate` | `check` + `typecheck` + `build` 完整发布前门禁 |
+| `npm test` | 通过 `scripts/run-tests.mjs` 并发运行全套测试，**强制校验 `skipped=0`** |
+| `npm run selfcheck` | 只读检查当前部署环境与端口状态 |
+
+### 回归测试与 Mock 联调
+
+```bash
+# 运行完整测试套件（需通过 PLAYWRIGHT_MODULE 指定本地 playwright 路径以覆盖浏览器 E2E）
+PLAYWRIGHT_MODULE=/path/to/node_modules/playwright npm test
+
+# 验证 Node 20 文件引擎兜底路径
+ORM_ENGINE=file node --test tests/image-multiturn.test.mjs tests/sync-fixes.test.mjs
+```
+
+无 API Key 时可启动内置 Mock 服务验证工具卡片、引用角标、文件上传与流式异常状态机：
+
+```bash
+node tests/mock-deepseek.mjs     # 终端 A（支持 MOCK_MODE=tools|text|slow|error）
+node server.js                   # 终端 B（设置中将 API 地址指向 http://127.0.0.1:3999）
+```
+
+GitHub Actions（[.github/workflows/ci.yml](.github/workflows/ci.yml)）在每次 Push / PR 上运行三组矩阵校验：`Node 20 · file`、`Node 22 · file`、`Node 22 · sqlite`。
+
+<details>
+<summary><b>展开查看仓库目录结构</b></summary>
+
+```text
+server.ts                     HTTP 服务入口、Token 初始化、启动期工作台对账与优雅落盘
+lib/
+  build-info.ts               版本三元组读取（package.json / git commit / 构建时间戳）
+  config.ts                   .env 与 data/config.json 配置管理
+  deepseek.ts                 DeepSeek 官方流式客户端与参数约束实现
+  hermes.ts                   Hermes Agent 深度任务桥接客户端
+  sessions.ts                 会话树、分支导航、图文消息编译与深度回退播种
+  session-lock.ts             快速通道会话级并发锁与泄漏兜底
+  surfaces.ts / workbench.ts  工作台状态机、排队调度、重启恢复与 SSE 推送
+  surface-hints.ts            html-form 与 surface 协议系统提示词与安全开关
+  http-routes.ts              总路由、Bearer 鉴权、X-Request-Id 与统一异常处理
+  http-chat.ts                双通道对话流式处理与失效 file_id 重试兜底
+  http-files.ts               /api/files 上传转发代理
+  http-sessions.ts            会话 CRUD、搜索、分支切换、深度回退、导出与导入
+  http-surfaces.ts            工作台快照查询与动作执行接口
+  http-util.ts                请求体解析与带 mtime 缓存指纹的静态资源服务
+  errors.ts / types.ts        错误提取工具与前后端 SSE/领域联合类型契约
+  orm/                        单进程多表 ORM（SQLite / JSON 文件双引擎与迁移器）
+public/
+  index.html / style.css / Temml-Local.css / temml.js
+  app.ts                      应用初始化、设置管理、搜索、分支与会话切换
+  composer.ts                 输入区控制、模型/模式切换、文件与图片上传、流消费
+  chat-ui.ts / references.ts  消息渲染、引用交互绑定与去噪参考来源栏
+  markdown.ts                 Markdown/Temml 渲染与精确码点前置引用哨兵注入
+  panel.ts                    深度任务 / 工作台侧边抽屉与键盘/焦点适配
+  surface-contract.ts         工作台组件白名单、补丁、三方合并与动作校验（前后端共享）
+  surface-drafts.ts / surface-renderer.ts / surfaces-client.ts
+  artifact-contract.ts / artifact-form.ts
+  session-watch.ts / backup.ts / native.ts
+  http.ts / store.ts / shell.ts / layout.ts / errors.ts
+android-app/                  Android WebView 原生壳工程
+  app/src/main/assets/www/migrate.html      旧版离线记录一次性迁移与跳转入口
+  app/src/main/java/com/arena/deepseekchat/ MainActivity / NativeBridge / FileUtils
+docs/                         ARCH-NOTES.md / SESSION-CONCURRENCY.md / WORKBENCH-SANDBOX.md
+scripts/                      selfcheck、质量门禁、安卓自动化验证与 Windows 启动脚本
+tests/                        单元测试、HTTP 契约测试、Mock 服务与 Playwright E2E 回归
+```
+
+</details>
+
+---
+
+## 移动端与桌面端
+
+### Android WebView 壳（`android-app/`）
+
+Android 端采用**统一托管前端**架构：安装后首次进入先经 `android-app/app/src/main/assets/www/migrate.html` 检查并迁移历史本地记录，随后无缝跳转至服务端托管的统一界面，保障手机端与桌面端的会话、深度任务与工作台实时同步。
+
+- **原生桥接能力（`AndroidBridge`）**：原生相机拍照直传（`takePhoto`）、大文件分块读取（`readChunk`）、外链安全拉起系统浏览器、深浅主题状态栏联动，以及向页面暴露壳版本号以便排查对账。
+- **移动交互与稳定性**：原生鹈鹕开屏动画、中部防误触侧滑抽屉手势、安全区与键盘避让、`onReceivedError` 弱网退避重试。
+- **构建与分发**：
+  ```bash
+  cd android-app && gradle assembleDebug
+  # 输出路径：android-app/app/build/outputs/apk/debug/app-debug.apk
+  ```
+  将生成包同步至 `public/app-debug.apk` 即可更新服务端直接下载入口；Debug 包默认开启 `WebView` 远程调试（`chrome://inspect`）。
+
+### Windows 桌面启动器（`scripts/`）
+
+针对桌面本地使用场景，提供零黑窗一键启动器：`scripts/launch.vbs` 通过系统签名 `wscript.exe` 调用 `scripts/start-web.ps1`，在 `localhost:3000` 未就绪时静默拉起服务并打开浏览器；可通过 `scripts/make-shortcut.ps1` 与 `scripts/make-icon.ps1` 重新生成桌面快捷方式与图标。
+
+---
+
+## 计费说明
+
+- **官方联网工具**：`deepseek_web_search` 与 `deepseek_read_url` 由官方服务端按次计费（2026-11 公开参考价约 5 元 / 1000 次，具体以 DeepSeek 官方文档为准）；可在设置中关闭对应开关停用工具。
+- **文件与图片上传**：JPEG/PNG/GIF/WebP 图片、纯文本、表格与电子书走 `purpose=user_data`，**免收 OCR 识别费**（按正常对话上下文 token 计费）；PDF 与 Office 文档走 `rich_layout_recognition`。
+
+---
+
+## 相关文档
+
+| 文档 | 内容说明 |
+|---|---|
+| [ROADMAP.md](ROADMAP.md) | 架构演进路线图、已落地功能账本与工程基建目标 |
+| [docs/ARCH-NOTES.md](docs/ARCH-NOTES.md) | L2-3（引用偏移漂移）与 L2-4（多轮图片失忆）的实测验证结论与落地设计 |
+| [docs/WORKBENCH-SANDBOX.md](docs/WORKBENCH-SANDBOX.md) | 工作台脚本岛安全边界评估与方案设计 |
+| [docs/SESSION-CONCURRENCY.md](docs/SESSION-CONCURRENCY.md) | 快速通道会话级并发互斥锁的取舍与多实例扩展说明 |

@@ -76,6 +76,26 @@ html[data-theme="dark"] {
 }
 
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+
+/* 首屏骨架：只在 JS 还没画出任何消息时存在，渲染首条消息时整块被替换掉 */
+.boot-skeleton { display: flex; flex-direction: column; gap: 12px; padding: 34px 0 0; }
+.boot-skeleton .boot-line {
+  height: 11px;
+  border-radius: 99px;
+  background: var(--surface-2);
+  animation: boot-pulse 1.5s ease-in-out infinite;
+}
+.boot-skeleton .w-40 { width: 40%; }
+.boot-skeleton .w-70 { width: 70%; }
+.boot-skeleton .w-55 { width: 55%; animation-delay: .18s; }
+@keyframes boot-pulse { 0%, 100% { opacity: .5; } 50% { opacity: 1; } }
+
+/* 键盘焦点必须看得见（:where 保持零特异性，具体组件仍可覆盖） */
+:where(button, a, select, input, textarea, summary, [tabindex]):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
 html { -webkit-text-size-adjust: 100%; }
 .chat-scroll, .sidebar, .session-list { overscroll-behavior: contain; }
 [hidden] { display: none !important; }
@@ -217,12 +237,67 @@ button { cursor: pointer; background: none; border: 0; padding: 0; }
 .session-item:hover { background: var(--surface-2); color: var(--text); }
 .session-item.active { background: var(--accent-soft); color: var(--text); }
 .session-item.active .s-title { font-weight: 500; }
-.session-item .s-title {
+.session-item .s-main {
   flex: 1;
+  min-width: 0;          /* 不写这条，ellipsis 在 flex 子项里不生效 */
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.session-item .s-title {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.session-item .s-snippet {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.session-item.active .s-snippet { color: var(--text-dim); }
+
+/* 侧栏搜索 */
+.session-search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 10px 6px;
+  padding: 0 8px;
+  height: 30px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  color: var(--text-faint);
+  background: transparent;
+  transition: border-color .14s, color .14s;
+}
+.session-search:focus-within { border-color: var(--accent); color: var(--text-dim); }
+.session-search svg { flex: 0 0 auto; }
+.session-search input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+}
+.session-search input::placeholder { color: var(--text-faint); }
+/* Safari 自带清除按钮会和我们那个打架 */
+.session-search input::-webkit-search-cancel-button { display: none; }
+.session-search .s-clear {
+  flex: 0 0 auto;
+  color: var(--text-faint);
+  font-size: 15px;
+  line-height: 1;
+  padding: 0 2px;
+  border-radius: 3px;
+}
+.session-search .s-clear[hidden] { display: none; }
+.session-search .s-clear:hover { color: var(--text); }
 .session-item .s-badge {
   font-family: var(--mono);
   font-size: 9.5px;
@@ -275,6 +350,51 @@ button { cursor: pointer; background: none; border: 0; padding: 0; }
 
 /* ---------- 主区 ---------- */
 .main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: relative; }
+
+/* 别的设备动过这条对话：只是提示，不自动重画（用户可能正在读上面的内容） */
+.remote-notice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 12px 0;
+  padding: 8px 10px 8px 12px;
+  border: 1px solid var(--accent-line, var(--line));
+  border-radius: var(--r-md, 9px);
+  background: var(--accent-soft);
+  color: var(--text);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.remote-notice[hidden] { display: none; }
+.remote-notice > svg { flex: 0 0 auto; color: var(--accent); }
+.remote-notice > span { flex: 1; min-width: 0; }
+.remote-notice-apply {
+  flex: 0 0 auto;
+  border: 1px solid var(--accent);
+  border-radius: 99px;
+  background: var(--surface);
+  color: var(--accent);
+  font: inherit;
+  font-size: 12.5px;
+  padding: 4px 12px;
+  cursor: pointer;
+}
+.remote-notice-apply:hover { background: var(--accent); color: #fff; }
+.remote-notice-close {
+  flex: 0 0 auto;
+  border: none;
+  background: transparent;
+  color: var(--text-faint);
+  font-size: 16px;
+  line-height: 1;
+  padding: 2px 4px;
+  cursor: pointer;
+}
+.remote-notice-close:hover { color: var(--text); }
+@media (pointer: coarse) {
+  .remote-notice-apply { min-height: 32px; padding: 4px 14px; }
+  .remote-notice-close { min-width: 32px; min-height: 32px; }
+}
 
 .topbar {
   height: 48px;
@@ -921,6 +1041,7 @@ html[data-theme="dark"] .tok-f { color: #8fb0c8; }
 }
 .composer {
   pointer-events: auto;
+  position: relative;      /* 「+」的分支菜单以它为定位基准 */
   max-width: var(--reading);
   margin: 0 auto;
   background: var(--surface);
@@ -1024,7 +1145,9 @@ html[data-theme="dark"] .send-btn { color: #1a1710; }
   background: rgba(20, 17, 12, .38);
   display: grid;
   place-items: center;
-  padding: 20px;
+  /* 安卓壳把键盘高度写进 --safe-bottom（WebView 布局不随键盘收缩，键盘是「盖」上来的）：
+     底部不留这个量，设置页的「保存」正好落在键盘底下——手指点不到保存，只能先收键盘。 */
+  padding: 20px 20px calc(20px + var(--safe-bottom));
   z-index: 90;
   animation: fade .15s ease;
   backdrop-filter: blur(2px);
@@ -1032,7 +1155,9 @@ html[data-theme="dark"] .send-btn { color: #1a1710; }
 @keyframes fade { from { opacity: 0; } }
 .modal {
   width: min(540px, 100%);
-  max-height: min(86dvh, 720px);
+  /* 键盘高度（--safe-bottom）要从可用高度里扣掉，否则 max-height 会把整个弹层
+     撑到键盘底下——遮罩留了边距也没用，内容本身还是被盖住 */
+  max-height: min(calc(86dvh - var(--safe-bottom)), 720px);
   background: var(--bg);
   border: 1px solid var(--line);
   border-radius: var(--r-lg);
@@ -1107,6 +1232,14 @@ html[data-theme="dark"] .send-btn { color: #1a1710; }
   max-height: 340px;
 }
 .input-row { display: flex; gap: 7px; }
+/* 数据备份：两个按钮并排，手机上窄到放不下就换行 */
+.backup-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+.backup-row .btn-ghost.small { flex: 0 1 auto; }
+.backup-row .btn-ghost.small[disabled] { opacity: .5; }
 .input-row input { flex: 1; }
 .btn-ghost.small {
   border: 1px solid var(--line);
@@ -1198,7 +1331,9 @@ input[type="checkbox"]:checked::after { left: 17px; }
 .scrim { display: none; }
 
 /* ================= 响应式 ================= */
-@media (max-width: 820px) {
+/* 查询串必须与 public/layout.ts 的 NARROW_QUERY 一致：
+   窄 = 宽度不够 **或** 屏幕很矮（手机横过来是 844×390，宽度过了阈值但侧栏常驻会吃掉三成宽度）。 */
+@media (max-width: 820px), (max-height: 520px) {
   :root { --sidebar-w: 276px; }
   .sidebar {
     position: fixed;
@@ -1232,6 +1367,21 @@ input[type="checkbox"]:checked::after { left: 17px; }
   .jump-latest { bottom: calc(140px + var(--safe-bottom)); }
   .reasoning-body { max-height: 220px; }
   .prose { font-size: 14.2px; }
+}
+
+/* 横屏手机 / 很矮的窗口：横向有地方，纵向没有——
+   把竖向间距压掉，别让一条回合就占满整屏，也别让输入框被顶出可见区。 */
+@media (max-height: 520px) {
+  .topbar { height: 42px; }
+  .chat-inner { padding-top: 12px; padding-bottom: 140px; }
+  .composer-wrap { padding-bottom: calc(6px + var(--safe-bottom)); }
+  .welcome { padding-top: 2vh; }
+  .welcome h1 { font-size: 22px; }
+  .welcome p { margin-top: 6px; }
+  .msg { margin-bottom: 16px; }
+  .msg-actions { margin-top: 4px; }
+  .jump-latest { bottom: calc(104px + var(--safe-bottom)); }
+  .reasoning-body { max-height: 140px; }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -1333,6 +1483,11 @@ sup.cite {
   user-select: none;
 }
 sup.cite:hover { background: color-mix(in srgb, var(--accent) 24%, transparent); }
+sup.cite:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  background: color-mix(in srgb, var(--accent) 24%, transparent);
+}
 
 /* ============ 来源入口与右侧抽屉 ============ */
 .sources-trigger {
@@ -1474,6 +1629,50 @@ sup.cite:hover { background: color-mix(in srgb, var(--accent) 24%, transparent);
   color: var(--text-faint);
 }
 .attach-btn:hover { color: var(--text); background: var(--surface-2); }
+
+/* 「+」的分支菜单：拍照 / 选择文件。
+   不做成工具栏里并列的第二个按钮——390 宽下那排 pill 已经排满，多一个 34px
+   就把「深度任务 / 深度思考 / 联网搜索」挤成两行。拍照是低频操作，收进菜单更合适。 */
+.attach-menu {
+  position: absolute;
+  left: 10px;
+  bottom: calc(100% - 6px);
+  z-index: 12;
+  min-width: 216px;
+  max-width: calc(100% - 20px);
+  padding: 5px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--surface);
+  box-shadow: 0 12px 32px -12px rgba(24, 19, 12, .38);
+}
+.attach-menu[hidden] { display: none; }
+.attach-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 9px 10px;
+  border: none;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 13.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.attach-menu-item:hover { background: var(--accent-soft); color: var(--accent); }
+.attach-menu-item span:not(.attach-menu-hint) { flex: 0 0 auto; }
+.attach-menu-item .attach-menu-hint {
+  margin-left: auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11.5px;
+  color: var(--text-faint);
+}
 
 /* 中止提示：附在已生成内容末尾，不覆盖正文 */
 .stop-note {
@@ -1675,6 +1874,10 @@ html[data-theme="dark"] .surface { box-shadow: 0 1px 0 rgba(255, 255, 255, .03);
   z-index: 2;
   background: var(--surface);
 }
+@media (pointer: coarse) {
+  .surface.is-expanded .surface-head { padding: 8px 12px; }
+  .surface-body { padding-bottom: calc(20px + var(--safe-bottom, 0px)); }
+}
 
 /* 展开为独立工作面板：聊天在左作控制通道，面板在右作工作台。
    不搬移 DOM（脚本岛 iframe 会重载丢状态），纯定位放大。 */
@@ -1725,13 +1928,18 @@ html[data-theme="dark"] .surface { box-shadow: 0 1px 0 rgba(255, 255, 255, .03);
   position: fixed;
   top: 44px;
   right: 0;
-  bottom: 0;
+  /* 键盘是「盖」上来的（WebView 布局不收缩），壳把高度写进 --safe-bottom。
+     不跟着抬起来，编辑面板里的字段就是「打字打到键盘底下」。 */
+  bottom: var(--safe-bottom, 0px);
   z-index: 89;
   width: clamp(420px, 55vw, 860px);
   margin: 0;
   border-radius: 0;
   border-right: none;
   overflow-y: auto;
+  /* 滚动落点也留出键盘高度，否则 scrollIntoView 之后字段还贴着键盘边 */
+  scroll-padding-bottom: calc(24px + var(--safe-bottom, 0px));
+  overscroll-behavior: contain;   /* 滚到底别把整页一起带着滚 */
   box-shadow: -24px 0 70px -20px rgba(24, 19, 12, .55);
 }
 /* 宽屏是真并排：聊天列让出面板宽度，输入框一直是活的控制通道——
@@ -1946,6 +2154,31 @@ html[data-theme="dark"] .s-choice-opt.is-on { color: #1a1710; }
 .s-conflict-text { margin: 0; font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
 .s-conflict-actions { grid-column: 2; display: flex; flex-wrap: wrap; gap: 8px; }
 .s-conflict-actions .s-btn { min-height: 32px; padding: 4px 12px; font-size: 12.5px; }
+
+/* 脚本岛/无主字段的冲突兜底条：输入组件之外没有别的地方能选边 */
+.s-clash-bar { display: flex; flex-direction: column; gap: 8px; padding: 0 16px 10px; }
+.s-clash-bar[hidden] { display: none; }
+
+/* 脚本动作的确认条：岛是模型写的代码，它发起的动作必须由人按一下才执行 */
+.s-consent-bar {
+  display: flex; flex-direction: column; gap: 10px;
+  margin: 0 16px 12px; padding: 12px 14px;
+  border: 1px solid var(--accent-line, var(--line));
+  border-radius: var(--r-md, 9px);
+  background: var(--accent-soft, var(--surface-2));
+}
+.s-consent-bar[hidden] { display: none; }
+.s-consent { display: flex; flex-direction: column; gap: 6px; }
+.s-consent-title { margin: 0; font-size: 13px; color: var(--text); }
+.s-consent-title strong { font-weight: 600; margin-right: 4px; }
+.s-consent-payload {
+  margin: 0; font-family: var(--mono); font-size: 11.5px; line-height: 1.5;
+  color: var(--text-dim); background: var(--surface); border: 1px solid var(--line-soft);
+  border-radius: 6px; padding: 5px 8px; max-height: 96px; overflow: auto; white-space: pre-wrap; word-break: break-all;
+}
+.s-consent-hint { margin: 0; font-size: 11.5px; color: var(--text-faint); }
+.s-consent-note { margin: 0; font-size: 12px; color: var(--text-dim); }
+.s-consent-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 
 /* ---------- 按钮 ---------- */
 .s-btn {
@@ -2222,3 +2455,19 @@ html[data-theme="dark"] .s-btn.v-primary { color: #1a1710; }
   white-space: nowrap;
 }
 .panel-plus-hint { flex: 0 0 auto; font-size: 11.5px; color: var(--text-faint); }
+
+/* 触屏热区：安卓上这些都是手指点的，不是鼠标。18px 的删除叉、22px 高的
+   「编辑/复制」在 48dp 的推荐尺寸面前差得太远——手指按下去十次有三次打空，
+   而打空的后果在会话列表里是「想删没删掉、想切结果删了」（叉和整行只差几像素）。
+   视觉尺寸基本不动，只把 padding/最小边长撑到 34px 以上。 */
+@media (pointer: coarse) {
+  .session-item .s-del { padding: 5px; min-width: 34px; min-height: 34px; display: inline-grid; place-items: center; }
+  .msg-actions { gap: 4px; margin-top: 6px; }
+  .msg-actions button { padding: 7px 9px; min-height: 34px; }
+  .branch-switch button { min-width: 30px; min-height: 30px; }
+  /* 展开/收起是面板唯一的出入口，给到 40px（比其它热区再大一档）：
+     按不中它 = 被困在面板里，只能靠系统返回键 */
+  .surface-expand { width: 40px; height: 40px; margin-right: -8px; }
+  .surface-expand svg { width: 18px; height: 18px; }
+  .panel-collapse, .panel-plus { min-width: 32px; min-height: 32px; }
+}

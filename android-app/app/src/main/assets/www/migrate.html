@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <title>迁移本地记录</title>
 <style>
   :root { --accent: #9E5330; --text: #2A2620; --dim: #6A6358; --line: #E3DED4; }
@@ -21,9 +21,15 @@
   .ok { color: #4a7c4e; }
 </style>
 <script>
-// 首行内联判定：没数据或已完成就立刻跳走，用户无感
+/* 服务器地址只在这里定义一次：两段脚本 + 跳过链接都读它。
+   历史教训：曾经一边写 https://shixizhi.asia、一边写 http://10.47.0.1:3000
+   （WireGuard 内网地址，7a93cac 之后已经不要求开隧道了），于是「迁移」按钮和
+   「跳过」链接各通一半，用户看到的是「网络错误」却又不知道错在哪。 */
+window.__DS_SERVER = 'https://shixizhi.asia';
+
+// 首帧判定：没数据或已完成就立刻跳走，用户无感
 (function () {
-  var SERVER = 'https://shixizhi.asia/';
+  var SERVER = window.__DS_SERVER + '/';
   try {
     if (localStorage.getItem('ds.migrateDone')) { location.replace(SERVER); return; }
     var raw = localStorage.getItem('ds.sessions');
@@ -40,27 +46,33 @@
 <body>
   <h1>发现本地对话记录</h1>
   <p id="desc">旧版本存在手机本地的对话可以并入服务器。输入访问令牌（就是进 app 时填的那个）一次完成迁移。</p>
-  <input id="token" type="password" placeholder="访问令牌" autocomplete="off">
+  <input id="token" type="password" placeholder="访问令牌" autocomplete="off" enterkeyhint="go">
   <button id="go">开始迁移</button>
   <div class="status" id="status"></div>
-  <a class="skip" href="http://10.47.0.1:3000/" id="skip">跳过，不迁移</a>
+  <a class="skip" id="skip">跳过，不迁移</a>
 <script>
 (function () {
-  var SERVER = 'http://10.47.0.1:3000';
+  var SERVER = window.__DS_SERVER;
   var raw = localStorage.getItem('ds.sessions');
   var list = [];
   try { list = JSON.parse(raw) || []; } catch (e) {}
   list = list.filter(function (s) { return s && s.nodes && s.nodes.length; });
+
+  var skip = document.getElementById('skip');
+  skip.href = SERVER + '/';   // 跟迁移同一个服务器，别写死第二份地址
   document.getElementById('desc').textContent =
     '找到 ' + list.length + ' 个会话。输入访问令牌（进 app 时填的那个）一次完成迁移，原数据保留不删。';
 
   var btn = document.getElementById('go');
   var st = document.getElementById('status');
-  btn.addEventListener('click', function () {
-    var t = document.getElementById('token').value.trim();
+  var input = document.getElementById('token');
+
+  function run() {
+    var t = input.value.trim();
     if (!t) { st.className = 'status err'; st.textContent = '先填令牌'; return; }
     btn.disabled = true;
-    st.className = 'status'; st.textContent = '上传中…';
+    st.className = 'status';
+    st.textContent = '上传中…';
     fetch(SERVER + '/api/import', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + t },
@@ -72,13 +84,22 @@
     }).then(function (d) {
       localStorage.setItem('ds.migrateDone', String(Date.now()));
       st.className = 'status ok';
-      st.textContent = '完成：导入 ' + d.imported + ' 个' + (d.skipped ? '，跳过重复/空 ' + d.skipped + ' 个' : '') + '，正在进入…';
+      st.textContent = '完成：导入 ' + d.imported + ' 个' +
+        (d.skipped ? '，跳过重复/空 ' + d.skipped + ' 个' : '') + '，正在进入…';
       setTimeout(function () { location.replace(SERVER + '/'); }, 900);
     }).catch(function (e) {
       btn.disabled = false;
       st.className = 'status err';
-      st.textContent = e.message + + '（WireGuard 隧道开着吗）';
+      // 以前这里写的是 e.message + + '（WireGuard 隧道开着吗）'：多打一个加号，
+      // 字符串被当成 NaN 相加，用户看到的是「NaN（…）」，真正的原因反而没显示。
+      var msg = (e && e.message) ? e.message : '网络错误';
+      st.textContent = msg + '（检查网络后重试，或点下面的「跳过」直接进 app）';
     });
+  }
+
+  btn.addEventListener('click', run);
+  input.addEventListener('keydown', function (e) {
+    if (e.key === 'Enter') { e.preventDefault(); run(); }
   });
 })();
 </script>

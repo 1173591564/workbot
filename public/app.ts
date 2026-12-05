@@ -1,0 +1,567 @@
+/* =========================================================
+   DeepSeek 聊天助手 — 前端入口：初始化与事件绑定。
+   ========================================================= */
+
+import { errorMessage } from './errors.js';
+import { sweepDrafts } from './surface-drafts.js';
+import { state, els, LS, $, hooks, ui } from './store.js';
+import { api, authToken, toast, applyTheme, currentTheme } from './http.js';
+import { copyText as nativeCopyText, flushStorage, inShell, installNativeResolver, openExternal, shellVersion } from './native.js';
+import { stopAllSurfacePolls, clearSessionInFlight, pollSurface } from './surfaces-client.js';
+import {
+  updateSendState,
+  autosize,
+  scrollToBottom,
+  applyAccurateCV,
+  syncJumpLatest,
+  isNarrowViewport,
+} from './layout.js';
+import {
+  loadSessions,
+  bindSessionSearch,
+  clearSessionSearch,
+  renderSessionList,
+  openSession,
+  renderWelcome,
+  renderMessages,
+  cancelEdit,
+  startEdit,
+} from './chat-ui.js';
+import { addFiles, attachMenuOpen, closeAttach, openAttach, send, stopStreaming, retrySend, refreshSession, takePhoto } from './composer.js';
+import { bindBackup } from './backup.js';
+import { applyRemoteUpdate, markSessionSynced, startSessionWatch, stopSessionWatch } from './session-watch.js';
+import { initPanel, closePanel } from './panel.js';
+import {
+  fillSettingsForm,
+  openSettings,
+  closeSettings,
+  saveSettings,
+  syncSearchBtn,
+  syncThinkBtn,
+  syncDeepUI,
+  trackDeepRun,
+  untrackDeepRun,
+} from './shell.js';
+
+hooks.applyAccurateCV = applyAccurateCV;
+hooks.refreshSession = (opts) => refreshSession(opts);
+hooks.send = send;
+hooks.retrySend = retrySend;
+hooks.stopStreaming = stopStreaming;
+hooks.trackDeepRun = trackDeepRun;
+hooks.untrackDeepRun = untrackDeepRun;
+hooks.syncDeepUI = syncDeepUI;
+
+async function init() {
+  initPanel();
+  // 一次性迁移：旧版本收起后没有任何入口能展开，这里强制恢复为展开并清掉旧状态，
+  // 用户之后可以正常用汉堡按钮收起。
+  if (LS.get<boolean>('collapsedMigrated', false) !== true) {
+    LS.set('collapsed', false);
+    LS.set('collapsedMigrated', true);
+  }
+  els.app.classList.toggle('collapsed', LS.get('collapsed', false));
+  sweepDrafts();   // 清掉太久没碰过的工作台草稿
+  state.model = LS.get('model', 'deepseek-flash');
+  // 老版本存下来的已停用模型名，直接兜底到新模型
+  if (!['deepseek-flash', 'deepseek-v4-pro'].includes(state.model)) state.model = 'deepseek-flash';
+  els.modelSelect.value = state.model;
+
+  // 先绑输入，再拉配置：模块图变大后 init 更慢，等配置会让发送键一直 disabled。
+  // 壳的回调入口（window.__nativeResolve）必须在任何原生调用之前装好：
+  // 照片可能是几百毫秒后才回来的，晚装一步就丢了这一张
+  installNativeResolver();
+  bindEvents();
+  await loadConfig();
+  await loadSessions();
+  syncDeepUI();
+
+  const last = LS.get('sessionId', null);
+  if (last && state.sessions.some((s) => s.id === last)) {
+    await openSession(last);
+  } else {
+    renderWelcome();
+  }
+
+  autosize();
+  // 手机端不抢焦点：键盘弹起吃掉半屏，用户多半是想先读/先翻，不是自己打字
+  if (!matchMedia('(pointer: coarse)').matches) els.input.focus();
+}
+
+async function loadConfig() {
+  try {
+    state.config = await api('/api/config');
+    state.useSearch = state.config.webSearch;
+    state.thinking = state.config.thinking;
+    syncSearchBtn();
+    syncThinkBtn();
+    els.keyDot.classList.toggle('ok', state.config.hasKey);
+    els.keyDot.title = state.config.hasKey ? `已配置 ${state.config.keyHint}` : 'API Key 未配置';
+    fillSettingsForm();
+  } catch (err) {
+    toast(`读取配置失败：${errorMessage(err)}`, true);
+  }
+}
+
+function bindEvents() {
+  syncDeepUI();
+  els.input.addEventListener('input', () => {
+    autosize();
+    updateSendState();
+  });
+  const coarse = matchMedia('(pointer: coarse)').matches;
+  els.input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !coarse) {
+      e.preventDefault();
+      if (!state.streaming) send();
+    }
+  });
+  els.btnSend.addEventListener('click', () => {
+    if (state.streaming) stopStreaming();
+    else send();
+  });
+
+  /* 附件：按钮 / 选择文件 / 粘贴 */
+  // 「+」：触屏先给「拍照 / 选择文件」，桌面直接开文件框（见 composer.openAttach）
+  els.btnAttach?.addEventListener('click', () => openAttach());
+  els.attachMenuCamera?.addEventListener('click', () => { closeAttach(); void takePhoto(); });
+  els.attachMenuFile?.addEventListener('click', () => { closeAttach(); els.filePicker?.click(); });
+  els.cameraPicker?.addEventListener('change', async () => {
+    if (els.cameraPicker.files?.length) await addFiles(els.cameraPicker.files);
+    els.cameraPicker.value = '';      // 同一张照片连拍两次也要能触发 change
+    updateSendState();
+  });
+  els.filePicker?.addEventListener('change', async () => {
+    if (els.filePicker.files?.length) await addFiles(els.filePicker.files);
+    els.filePicker.value = '';
+    updateSendState();
+  });
+  els.input.addEventListener('paste', async (e) => {
+    const picked = [...(e.clipboardData?.items || [])]
+      .filter((it) => it.kind === 'file')
+      .map((it) => it.getAsFile())
+      .filter(Boolean);
+    if (!picked.length) return;
+    e.preventDefault();
+    await addFiles(picked);
+    updateSendState();
+  });
+  els.composer?.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    els.composer.classList.add('dragging');
+  });
+  els.composer?.addEventListener('dragleave', () => els.composer.classList.remove('dragging'));
+  els.composer?.addEventListener('drop', async (e) => {
+    e.preventDefault();
+    els.composer.classList.remove('dragging');
+    const dropped = e.dataTransfer?.files;
+    if (dropped?.length) {
+      await addFiles(dropped);
+      updateSendState();
+    }
+  });
+
+  /* 新建对话 */
+  function newSession() {
+    if (state.streaming) stopStreaming();
+    // 搜索态下新建会话：过滤条件还在的话新会话不满足就被藏起来，
+    // 用户会以为没建成——先清搜索词，再把全量列表拉回来（state.sessions 里
+    // 现在装的还是上一次搜索结果）
+    clearSessionSearch();
+    void loadSessions('');
+    untrackDeepRun();
+    stopAllSurfacePolls();
+    state.streamToken += 1;
+    state.sessionId = null;
+    state.messages = [];
+    state.surfaces = new Map();
+    clearSessionInFlight();
+    state.surfaceFlashes.clear();
+    state.deepLocked = false;
+    state.hermesGen = 0;
+    state.browserPreview = null;
+    els.btnBrowserPreview.setAttribute('aria-pressed', 'false');
+    syncDeepUI();
+    LS.set('sessionId', null);
+    // 统一走 renderMessages——直接 renderWelcome 会绕过工作台视图销毁与面板清理,
+    // 旧会话的引用页/展开工作台/标签条会残留在新会话里
+    renderMessages();
+    renderSessionList();
+    els.app.classList.remove('mobile-open');
+    if (!matchMedia('(pointer: coarse)').matches) els.input.focus();
+  }
+  bindSessionSearch();
+  bindBackup();
+  // 多设备：空闲时用会话列表当哨兵，发现别处改过就摆提示条（不自动重画）
+  hooks.sessionBaseline = markSessionSynced;
+  startSessionWatch();
+  els.remoteNoticeApply?.addEventListener('click', () => void applyRemoteUpdate());
+  els.remoteNoticeClose?.addEventListener('click', () => {
+    markSessionSynced();     // 忽略 = 以当前服务器状态为准，别再弹同一次
+  });
+  $('#btnNew').addEventListener('click', newSession);
+  $('#btnNewTop')?.addEventListener('click', newSession);
+
+  /* 模型切换 */
+  els.modelSelect.addEventListener('change', async () => {
+    state.model = els.modelSelect.value;
+    LS.set('model', state.model);
+    if (state.sessionId) {
+      await api(`/api/sessions/${state.sessionId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ model: state.model }),
+      }).catch(() => {});
+      state.sessions = state.sessions.map((s) =>
+        s.id === state.sessionId ? { ...s, model: state.model } : s
+      );
+    }
+    toast(
+      state.model === 'deepseek-v4-pro'
+        ? '已切到 V4 Pro（不联网，深度推理）'
+        : '已切到 Flash（支持联网与图片）'
+    );
+  });
+
+  /* 联网开关 */
+  els.btnSearch.addEventListener('click', () => {
+    state.useSearch = !state.useSearch;
+    syncSearchBtn();
+    api('/api/config', { method: 'POST', body: JSON.stringify({ webSearch: state.useSearch }) }).catch(
+      () => {}
+    );
+  });
+
+  /* 深度思考开关：按轮生效，同时同步全局默认值 */
+  els.btnThink.addEventListener('click', () => {
+    state.thinking = !state.thinking;
+    syncThinkBtn();
+    api('/api/config', { method: 'POST', body: JSON.stringify({ thinking: state.thinking }) }).catch(
+      () => {}
+    );
+  });
+  els.btnDeep?.addEventListener('click', () => {
+    if (state.deepLocked) {
+      toast('这个会话已经是深度任务线程，线性执行到底');
+      return;
+    }
+    state.deepMode = !state.deepMode;
+    syncDeepUI();
+    if (state.deepMode) toast('深度任务模式：agent 在服务器端自主执行，分钟级，可锁屏等待');
+  });
+  els.btnBrowserPreview.addEventListener('click', () => {
+    const pressed = els.btnBrowserPreview.getAttribute('aria-pressed') === 'true';
+    els.btnBrowserPreview.setAttribute('aria-pressed', String(!pressed));
+  });
+  els.btnScripts?.addEventListener('click', () => {
+    state.scriptsMode = !state.scriptsMode;
+    localStorage.setItem('ds.scripts', state.scriptsMode ? '1' : '0');
+    els.btnScripts.setAttribute('aria-pressed', String(state.scriptsMode));
+    toast(state.scriptsMode ? '交互应用已开启：可生成本地可操作的界面' : '交互应用已关闭：只用文字和简单面板回答');
+  });
+
+  /* 明暗切换 */
+  $('#btnTheme').addEventListener('click', () => {
+    applyTheme(currentTheme() === 'dark' ? 'light' : 'dark');
+  });
+  // 跟随系统（用户未手动选过时）
+  matchMedia('(prefers-color-scheme: dark)').addEventListener('change', (e) => {
+    if (LS.get('theme', null) === null) applyTheme(e.matches ? 'dark' : 'light');
+  });
+
+  /* 侧栏折叠 / 展开 */
+  /** expanded: true 展开 / false 收起 / 不传则切换 */
+  function toggleSidebar(expanded?: boolean) {
+    if (isNarrowViewport()) {
+      els.app.classList.toggle('mobile-open', expanded === undefined ? undefined : expanded);
+      return;
+    }
+    const collapsed = els.app.classList.contains('collapsed');
+    const next = expanded === undefined ? !collapsed : !expanded;
+    els.app.classList.toggle('collapsed', next);
+    LS.set('collapsed', next);
+  }
+
+  $('#btnCollapse').addEventListener('click', () => toggleSidebar(false));
+  $('#btnMenu').addEventListener('click', () => toggleSidebar());
+
+  // 快捷键：Ctrl/Cmd + B 切换侧栏（和常见编辑器一致）
+  document.addEventListener('keydown', (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'b') {
+      e.preventDefault();
+      toggleSidebar();
+    }
+  });
+  els.scrim.addEventListener('click', () => els.app.classList.remove('mobile-open'));
+
+  // ===== 移动端交互层（移植自旧安卓前端） =====
+  // 打字锁：键盘可见且焦点在主输入框时锁死滚动——否则下拉会把布局拖偏、输入框脱离键盘上沿。
+  // 判定必须看键盘实际可见(vv 高度差)，WebView 里按返回收键盘后 DOM focus 仍在，单信 focus 不可靠。
+  function updateTypingLock() {
+    const vv = window.visualViewport;
+    const kbOpen = vv ? (window.innerHeight - vv.height) > 100 : false;
+    // 只锁主输入框：编辑态也是 textarea 聚焦，但编辑必须能滚动看上下文
+    document.body.classList.toggle('typing', !!(kbOpen && document.activeElement === els.input));
+  }
+  document.addEventListener('focusin', updateTypingLock);
+  document.addEventListener('focusout', () => setTimeout(updateTypingLock, 0));
+  window.addEventListener('safearea', updateTypingLock);
+  // 旋转/分屏改变宽度后立刻重测 cv 高度（不等下次渲染，估算失真期间滚动会跳）
+  let cvResizeTimer = 0;
+  window.addEventListener('resize', () => {
+    clearTimeout(cvResizeTimer);
+    cvResizeTimer = window.setTimeout(() => { if (state.messages.length) applyAccurateCV(); }, 220);
+  });
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', () => {
+      updateTypingLock();
+      // 键盘弹收改变可视高度时，把编辑中的气泡重新送回可视区中部
+      // 编辑态是 ui.editSession（state.editing 只在点发送那一瞬短暂存在），
+      // 写成 state.editing 的话这段「把编辑中的气泡送回可视区」永远不会跑
+      const ed = ui.editSession && document.querySelector('.msg.editing');
+      if (ed) ed.scrollIntoView({ block: 'center' });
+    });
+    window.visualViewport.addEventListener('scroll', updateTypingLock);
+  }
+
+  // 边缘手势：中部右滑拉出侧栏；侧栏开着时任何位置左滑收起。
+  // 起势让开左缘 40px（系统返回手势区）；落在可横向滚动元素上（代码块）不抢。
+  let edgeSwipe: { x: number; id: number; close?: boolean } | null = null;
+  document.addEventListener('touchstart', (e) => {
+    edgeSwipe = null;
+    if (e.touches.length !== 1) return;
+    const t = e.touches[0];
+    if (els.app.classList.contains('mobile-open')) {
+      edgeSwipe = { x: t.clientX, id: t.identifier, close: true };
+      return;
+    }
+    if (t.clientX <= 40 || t.clientX > window.innerWidth * 0.7) return;
+    for (let p = e.target as HTMLElement | null; p && p !== document.body; p = p.parentElement) {
+      if (p.scrollWidth > p.clientWidth + 8 && p.scrollLeft > 4) return;
+    }
+    edgeSwipe = { x: t.clientX, id: t.identifier };
+  }, { passive: true });
+  document.addEventListener('touchmove', (e) => {
+    if (!edgeSwipe) return;
+    for (const t of e.changedTouches) {
+      if (t.identifier !== edgeSwipe.id) continue;
+      const dx = t.clientX - edgeSwipe.x;
+      if (edgeSwipe.close) {
+        if (dx < -72) { els.app.classList.remove('mobile-open'); edgeSwipe = null; }
+      } else if (dx > 72) {
+        els.app.classList.add('mobile-open');
+        edgeSwipe = null;
+      }
+    }
+  }, { passive: true });
+  document.addEventListener('touchend', () => { edgeSwipe = null; }, { passive: true });
+  document.addEventListener('touchcancel', () => { edgeSwipe = null; }, { passive: true });
+
+  // 视口跨过断点时清理移动端专属状态，避免残留遮罩
+  let wasNarrow = isNarrowViewport();
+  window.addEventListener('resize', () => {
+    const narrow = isNarrowViewport();
+    if (wasNarrow !== narrow) {
+      els.app.classList.remove('mobile-open');
+      els.app.classList.toggle('collapsed', LS.get('collapsed', false));
+      wasNarrow = narrow;
+    }
+  });
+
+  /* 设置 */
+  $('#btnSettings').addEventListener('click', openSettings);
+  $('#btnCloseSettings').addEventListener('click', closeSettings);
+  $('#btnSaveSettings').addEventListener('click', saveSettings);
+  /* 安卓壳返回键委派：能关 UI 就关 UI，没事可关才退出 app。
+     MainActivity.onBackPressed 只看这个函数的返回值——返回 false 就 finish()。
+     顺序按「离用户最近的浮层先关」排，并且必须覆盖所有会盖住聊天流的层级：
+     设置弹层 > 工作台/引用面板 > 浏览器预览 > 手机端抽屉 > 编辑态。 */
+  window.__handleBack = function () {
+    if (!els.settingsModal.hidden) { closeSettings(); return true; }
+    // 面板展开时聊天流被整块让位——不关它就等于「返回键把 app 退了，工作台还开着」
+    if (state.panel?.open) { closePanel(); return true; }
+    // 「+」的菜单是最轻的浮层，先关它——别一按返回就把整个抽屉收了
+    if (attachMenuOpen()) { closeAttach(); return true; }
+    if (els.app.classList.contains('mobile-open')) { els.app.classList.remove('mobile-open'); return true; }
+    if (ui.editSession) { cancelEdit(); return true; }
+    return false;
+  };
+
+  /* 壳在 onPause（可能随后被系统杀掉）时调：把所有待写盘状态立刻落地 */
+  window.__flushStorage = function () { flushStorage(); };
+
+  /* 版本三元组：客户端 / 服务端各是哪一版，一眼可见。
+     用户报「点不动」时，第一句话就能问清他装的是哪个壳、连的是哪次部署；
+     部署完也能在这里确认页面真的换成了新文件（前端靠 ?v= 破缓存，光看页面看不出来）。 */
+  const showVersion = (sel: string, text: string) => {
+    const box = $(sel);
+    if (!box || !text) return;
+    box.textContent = text;
+    box.hidden = false;
+  };
+  showVersion('#shellVersion', inShell() ? `Android 客户端 ${shellVersion() || '未知版本'}` : '网页版');
+
+  api('/api/health')
+    .then((health) => {
+      const bits = [health.version ? `服务端 v${health.version}` : '服务端版本未知'];
+      if (health.commit) bits.push(health.commit);
+      if (health.builtAt) bits.push(new Date(health.builtAt).toLocaleString('zh-CN', { hour12: false }));
+      showVersion('#serverVersion', bits.join(' · '));
+    })
+    .catch(() => { /* 版本信息取不到不影响使用 */ });
+
+  /* 壳内点外链一律交给系统浏览器：WebView 里 setSupportMultipleWindows(false)，
+     target=_blank 会在同一个 WebView 里把 app 自己顶掉（或干脆没反应）。 */
+  if (inShell()) {
+    document.addEventListener('click', (e) => {
+      const a = (e.target as Element)?.closest?.('a[href]') as HTMLAnchorElement | null;
+      if (!a) return;
+      const href = a.getAttribute('href') || '';
+      if (!/^https?:/i.test(href)) return;
+      // 面板里的引用卡/正文链接都要走系统浏览器，app 自己不进外站
+      e.preventDefault();
+      openExternal(a.href);
+    }, true);
+  }
+
+  els.settingsModal.addEventListener('click', (e) => {
+    if (e.target === els.settingsModal) closeSettings();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      if (ui.editSession) {
+        cancelEdit();
+        return;
+      }
+      if (!els.settingsModal.hidden) closeSettings();
+      els.app.classList.remove('mobile-open');
+    }
+  });
+  $('#btnToggleKey').addEventListener('click', () => {
+    const isPw = els.apiKeyInput.type === 'password';
+    els.apiKeyInput.type = isPw ? 'text' : 'password';
+    $('#btnToggleKey').textContent = isPw ? '隐藏' : '显示';
+  });
+  $('#btnTestKey').addEventListener('click', async () => {
+    const btn = $<HTMLButtonElement>('#btnTestKey');
+    const old = btn.textContent;
+    btn.textContent = '测试中…';
+    btn.disabled = true;
+    try {
+      // 若表单里填了新 key，先临时保存
+      const key = els.apiKeyInput.value.trim();
+      if (key) await api('/api/config', { method: 'POST', body: JSON.stringify({ apiKey: key }) });
+      await api('/api/test-key', { method: 'POST' });
+      btn.textContent = '连接正常 ✓';
+      toast('API Key 可用');
+    } catch (err) {
+      btn.textContent = '测试失败';
+      toast(errorMessage(err), true);
+    } finally {
+      setTimeout(() => {
+        btn.textContent = old;
+        btn.disabled = false;
+      }, 1800);
+    }
+  });
+
+  /* 消息操作（事件委托） */
+  els.messages.addEventListener('click', async (e) => {
+    const copyBtn = (e.target as Element).closest<HTMLElement>('.copy-code');
+    if (copyBtn) {
+      const code = copyBtn.closest('pre')?.querySelector('code')?.textContent || '';
+      await nativeCopyText(code);
+      copyBtn.textContent = '已复制';
+      setTimeout(() => (copyBtn.textContent = '复制'), 1400);
+      return;
+    }
+    const actCopy = (e.target as Element).closest('.act-copy');
+    if (actCopy) {
+      const msg = actCopy.closest<HTMLElement>('.msg');
+      const text = msg.querySelector<HTMLElement>('.prose')?.innerText || '';
+      await nativeCopyText(text);
+      const label = actCopy.querySelector('.act-label');
+      if (label) label.textContent = '已复制';
+      actCopy.classList.add('done');
+      setTimeout(() => {
+        if (label) label.textContent = '复制';
+        actCopy.classList.remove('done');
+      }, 1400);
+      return;
+    }
+    const actRegen = (e.target as Element).closest<HTMLElement>('.act-regen');
+    if (actRegen) {
+      const msg = actRegen.closest<HTMLElement>('.msg');
+      const aid = msg?.dataset.id;
+      if (!aid) { toast('这条回答还没保存，暂时不能重新生成', true); return; }
+      if (state.streaming) { toast('正在生成，先停止再重试', true); return; }
+      // 两条提问夹着一个回答：往上找最近一条提问
+      const i = state.messages.findIndex((m) => m.id === aid);
+      let qid = null;
+      for (let k = i - 1; k >= 0; k--) {
+        if (state.messages[k].role === 'user') { qid = state.messages[k].id; break; }
+      }
+      if (!qid) { toast('找不到这条回答对应的提问', true); return; }
+      send(qid);
+      return;
+    }
+    const actEdit = (e.target as Element).closest<HTMLElement>('.act-edit');
+    if (actEdit) {
+      const msg = actEdit.closest<HTMLElement>('.msg');
+      const id = msg?.dataset.id;
+      if (!id) {
+        toast('这条提问还没保存，暂时不能编辑', true);
+        return;
+      }
+      if (state.streaming) {
+        toast('正在生成，先停止再编辑', true);
+        return;
+      }
+      startEdit(id);
+    }
+  });
+
+  /* 双击提问也能进编辑 */
+  els.messages.addEventListener('dblclick', (e) => {
+    const bubble = (e.target as Element).closest<HTMLElement>('.msg.user .bubble');
+    const id = bubble?.closest<HTMLElement>('.msg')?.dataset.id;
+    if (id && !state.streaming) startEdit(id);
+  });
+
+  /* 移动端输入时避免被键盘遮挡：只在原本就贴着底部时才贴底，
+     否则会把锚定阅读中的用户拽走（与安卓端同一语义） */
+  els.input.addEventListener('focus', () => {
+    const near = els.scroll.scrollHeight - els.scroll.scrollTop - els.scroll.clientHeight < 120;
+    if (near) setTimeout(() => scrollToBottom(true), 260);
+  });
+
+  /* 回到底部 */
+  els.scroll.addEventListener('scroll', syncJumpLatest, { passive: true });
+  els.btnJumpLatest.addEventListener('click', () => {
+    els.scroll.scrollTo({ top: els.scroll.scrollHeight, behavior: 'smooth' });
+  });
+}
+
+
+
+/* ============ 启动 ============ */
+init();
+
+/* ---------------- 访问令牌输入层 ---------------- */
+(function initAuthGate() {
+  const gate = document.getElementById('authGate');
+  if (!gate) return;
+  const input = document.getElementById('authTokenInput') as HTMLInputElement;
+  const btn = document.getElementById('authTokenBtn') as HTMLButtonElement;
+  const submit = () => {
+    const t = (input.value || '').trim();
+    if (!t) return;
+    localStorage.setItem('ds.token', t);
+    location.reload();
+  };
+  btn.addEventListener('click', submit);
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') submit();
+  });
+  // 已有 token 但 401 时多半是输错了——进层时清空重输
+  if (authToken() && !gate.hidden) input.value = authToken();
+})();

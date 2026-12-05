@@ -1,0 +1,111 @@
+/* 滚动、发送键、content-visibility 高度缓存。 */
+import { state, els, ui } from './store.js';
+
+/**
+ * 什么时候算「窄屏」（侧栏要变成浮层，而不是常驻一列）。
+ *
+ * 只看宽度是不够的：手机横过来是 844×390，宽度过了 820 的阈值，于是被当成桌面——
+ * 侧栏常驻 252px 占掉三成宽度，正文只剩一小条，纵向还挤。
+ * 所以补一条「屏幕很矮」的判断，CSS 里用的是同一个查询串（别各写各的，
+ * 两边一旦不一致，就会出「JS 以为在展开、CSS 以为在浮层」的错位）。
+ */
+export const NARROW_QUERY = '(max-width: 820px), (max-height: 520px)';
+
+export function isNarrowViewport(): boolean {
+  return typeof matchMedia === 'function' ? matchMedia(NARROW_QUERY).matches : false;
+}
+
+const cvHeights: Record<string, number> = {};
+let cvWidth = 0;
+export function applyAccurateCV() {
+  const w = els.messages.clientWidth;
+  if (w !== cvWidth) {
+    cvWidth = w;
+    for (const k in cvHeights) delete cvHeights[k];
+    els.messages.querySelectorAll<HTMLElement>('.msg.cv').forEach((n) => {
+      n.classList.remove('cv');
+      n.style.containIntrinsicSize = '';
+    });
+  }
+  const nodes = els.messages.querySelectorAll<HTMLElement>('.msg[data-id]');
+  for (const n of nodes) {
+    const h = Math.round(n.getBoundingClientRect().height);
+    const id = n.getAttribute('data-id') as string;
+    if (h > 0) cvHeights[id] = h;
+  }
+  for (const n of nodes) {
+    const h = cvHeights[n.getAttribute('data-id') as string];
+    if (h > 0) {
+      n.classList.add('cv');
+      n.style.containIntrinsicSize = 'auto ' + h + 'px';
+    }
+  }
+}
+
+/** 给每条消息挂上「同一位置有几个版本」的切换器 */
+
+export function updateSendState() {
+  // 流式期间告诉读屏器「这块在变，先别念」——结束再放开，
+  // 否则逐字插播会把整段回答念成噪音
+  els.messages.setAttribute('aria-busy', state.streaming ? 'true' : 'false');
+  const has = els.input.value.trim().length > 0 || state.attachments.some((f) => f.fileId && !f.error);
+  (els.btnSend as HTMLButtonElement).disabled = state.streaming ? false : !has;
+  els.btnSend.classList.toggle('stop', state.streaming);
+  els.btnSend.title = state.streaming ? '停止生成' : '发送';
+}
+
+export function autosize() {
+  els.input.style.height = 'auto';
+  els.input.style.height = `${Math.min(els.input.scrollHeight, 200)}px`;
+}
+
+export function scrollToBottom(force = false) {
+  const near = els.scroll.scrollHeight - els.scroll.scrollTop - els.scroll.clientHeight < 180;
+  if (force || near) els.scroll.scrollTop = els.scroll.scrollHeight;
+  syncJumpLatest();
+}
+
+export function syncJumpLatest() {
+  const far = els.scroll.scrollHeight - els.scroll.scrollTop - els.scroll.clientHeight > 240;
+  els.btnJumpLatest.hidden = !far || !!ui.editSession;
+}
+
+/* ---- 提问锚定：发送后把提问固定在视口顶部，流式期间不追滚 ----
+   追滚会跟着 SSE 输出不停改 scrollTop，整个页面持续重排，观感就是抖。
+   改为：发送时一次性把提问滚到顶部，回答在下方生长，滚动位置完全不动。
+   尾部补位（spacer）保证提问「够得着」顶部：随着回答变长补位缩小，
+   总高度恒等于「提问置顶所需的最小高度」，不产生多余空白。 */
+export function anchorQuestion(msgEl: HTMLElement | null) {
+  if (!msgEl) return;
+  // 先清掉上轮残留补位再测量——它还夹在消息中间，会污染 target
+  els.messages.querySelector('.stream-spacer')?.remove();
+  const sc = els.scroll;
+  const target = Math.max(0,
+    msgEl.getBoundingClientRect().top - sc.getBoundingClientRect().top + sc.scrollTop - 12);
+  ui.streamAnchor = { top: target };
+  updateAnchorSpacer();
+  sc.scrollTop = target;
+  syncJumpLatest();
+}
+
+export function updateAnchorSpacer() {
+  if (!ui.streamAnchor) return;
+  const sc = els.scroll;
+  let sp = els.messages.querySelector<HTMLElement>('.stream-spacer');
+  if (!sp) {
+    sp = document.createElement('div');
+    sp.className = 'stream-spacer';
+    sp.style.pointerEvents = 'none';
+  }
+  // 必须在末尾：上一轮的残留补位可能夹在消息中间，appendChild 兼具移动语义
+  els.messages.appendChild(sp);
+  sp.style.height = '0px';
+  const deficit = ui.streamAnchor.top + sc.clientHeight - sc.scrollHeight;
+  sp.style.height = `${Math.max(0, deficit)}px`;
+  syncJumpLatest();
+}
+
+export function clearStreamAnchor() {
+  ui.streamAnchor = null;
+  els.messages.querySelector('.stream-spacer')?.remove();
+}

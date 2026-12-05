@@ -1,0 +1,528 @@
+import { errorMessage, isAbortError } from './errors.js';
+import type { ServerEvent } from './types.js';
+import { getConfig } from './config.js';
+import { acquireTurnLock } from './session-lock.js';
+import { deepestLeaf,
+  getSession,
+  createSession,
+  updateSession,
+  addNode,
+  setLeaf,
+  pathOf,
+  findNode,
+  toApiMessages,
+  userContent,
+} from './sessions.js';
+import {
+  runChat,
+  UserError,
+  MODELS,
+  supportsServerTools,
+} from './deepseek.js';
+import {
+  browserPreviewEnabled,
+  hermesConfigured,
+} from './hermes.js';
+import {
+  formatArtifactResponse,
+  validArtifactFields,
+} from '../public/artifact-contract.js';
+import {
+  ARTIFACT_HINT,
+  WORKBENCH_ENABLED,
+  SURFACE_HINT_HAS,
+  SURFACE_HINT_OPEN,
+  SURFACE_HINT_OPEN_SCRIPTS,
+} from './surface-hints.js';
+import {
+  surfaces,
+  deepRuns,
+  runDeepTurn,
+  describeCall,
+} from './workbench.js';
+import {
+  json,
+  readJsonBody,
+} from './http-util.js';
+import type { Req, Res, RouteCtx } from './http-util.js';
+
+
+/** 从上游 400 错误里提取已失效的 file_id（仅针对 file_ids do not exist 错误） */
+export function extractMissingFileIds(err: unknown): Set<string> | null {
+  const status = (err as { status?: number } | null)?.status;
+  if (status !== 400) return null;
+  const msg = errorMessage(err, '');
+  if (!/file_ids?\s+do not exist/i.test(msg)) return null;
+  const after = msg.split(/file_ids?\s+do not exist[^:]*:/i)[1] || msg;
+  const body = after.replace(/\(request_id:[\s\S]*$/i, '');
+  const matches = body.match(/\bfile-[a-zA-Z0-9_-]+\b/g);
+  return matches?.length ? new Set(matches) : null;
+}
+
+/** 摘掉失效的 { type: 'file', file_id } 分片并补一句文字占位，让其余对话仍能继续 */
+export function stripMissingFileIds(messages: any[], missing: Set<string>): any[] {
+  return (messages || []).map((m) => {
+    if (!m || m.role !== 'user' || !Array.isArray(m.content)) return m;
+    let dropped = 0;
+    const kept: any[] = [];
+    for (const part of m.content) {
+      if (part && part.type === 'file' && typeof part.file_id === 'string' && missing.has(part.file_id)) {
+        dropped += 1;
+        continue;
+      }
+      kept.push(part);
+    }
+    if (!dropped) return m;
+    const note = dropped > 1 ? `（有 ${dropped} 个历史附件已失效，无法读取）` : '（历史附件已失效，无法读取）';
+    const textIdx = kept.findIndex((p) => p && p.type === 'text');
+    if (textIdx >= 0) {
+      const prev = String(kept[textIdx].text || '');
+      kept[textIdx] = { type: 'text', text: prev ? `${prev}\n${note}` : note };
+    } else {
+      kept.push({ type: 'text', text: note });
+    }
+    if (kept.length === 1 && kept[0].type === 'text') {
+      return { ...m, content: kept[0].text };
+    }
+    return { ...m, content: kept };
+  });
+}
+
+export async function handleChat(req: Req, res: Res, { pathname, method }: RouteCtx) {
+  /* ---------- 核心：流式聊天 ---------- */
+  if (pathname === '/api/chat' && method === 'POST') {
+    // 聊天体可能带图片 base64（前端已压到 ~1MB，最多若干张），给 24MB 上限
+    const body = await readJsonBody(req, 24 * 1024 * 1024);
+    // 每请求副本：本轮的联网/思考覆盖写在这份拷贝上——
+    // getConfig() 返回的是全局 mutable 单例,直接改会污染其他标签页/设备直到重启
+    const cfg = { ...getConfig() };
+
+    const model = MODELS.includes(body.model) ? body.model : MODELS[0];
+    // message 只接受字符串。以前用 String(body.message) 兜底，
+    // 结果传对象会被转成 "[object Object]" 照常发出去，还顺手建了个空会话。
+    if (body.message !== undefined && body.message !== null && typeof body.message !== 'string') {
+      throw new UserError('message 必须是字符串', 400);
+    }
+    const sessionId = String(body.sessionId || '');
+    const hasFiles = Array.isArray(body.files) && body.files.length > 0;
+    const artifactResponse = body.artifactResponse;
+    let text = (body.message || '').trim();
+    if (artifactResponse !== undefined) {
+      if (body.deep !== true || text || hasFiles || body.regenFrom || 'parentId' in body ||
+          typeof artifactResponse?.assistantId !== 'string' || !validArtifactFields(artifactResponse.fields)) {
+        throw new UserError('表单回复格式无效', 400);
+      }
+      const session = getSession(sessionId);
+      if (!session?.hermesId || session.leafId !== artifactResponse.assistantId ||
+          !findNode(session, session.leafId)?.artifactHtml) {
+        throw new UserError('这张表单已不是当前回合的表单，请刷新会话', 409);
+      }
+      text = formatArtifactResponse(artifactResponse.fields);
+    }
+    if (!text && !body.regenFrom && !hasFiles) throw new UserError('消息不能为空', 400);
+    if (text.length > 32000) throw new UserError('单条消息太长了（上限 32000 字符）', 400);
+
+    // 先校验密钥，避免开出空会话、也避免先发 SSE 头再报错
+    if (!cfg.apiKey) {
+      throw new UserError(
+        '还没有配置 DeepSeek API Key。点左下角「设置」填入以 sk- 开头的密钥即可开始聊天。',
+        400
+      );
+    }
+
+    // 深度模式：走 hermes agent 后端（服务端托管会话与执行,锁屏/断网不死）；
+    // 会话为线性——不支持重生成/编辑开叉,前端会禁用对应入口
+    const deep = body.deep === true;
+    const browserPreview = body.browserPreview === true;
+    if (browserPreview && (!deep || !browserPreviewEnabled())) {
+      throw new UserError('浏览器截图预览仅在启用的深度任务中可用', 400);
+    }
+    if (deep && !hermesConfigured()) throw new UserError('深度模式未配置（服务端缺 HERMES_API_KEY）', 500);
+    if (deep && body.regenFrom) throw new UserError('深度模式暂不支持重新生成——直接追问补充即可', 400);
+    // 深度会话线性不只是"不支持重生成"：hermes 线程只有线性追加语义,
+    // 本地 parentId 开叉会让 transcript 与 agent 记忆永久分叉（播种/锚点全错位）
+    if (deep && 'parentId' in body) throw new UserError('深度任务是线性线程——不能开分支,要修正请用回退', 400);
+    if (deep && sessionId && deepRuns.has(sessionId)) throw new UserError('这个会话的深度任务还在执行中，等它跑完再发', 409);
+    if (deep && Array.isArray(body.files) && body.files.length) throw new UserError('深度模式暂时不支持附件', 400);
+
+    // v4-pro 不支持官方联网工具：切到它时前端要提示，避免用户以为还在联网
+    const toolsOff = !supportsServerTools(model);
+
+    let session = sessionId ? getSession(sessionId) : null;
+    // 带了个不存在的 sessionId（比如换了浏览器/清了数据）：直接开新会话，
+    // 不要去撞 parentId 校验，否则用户会卡在 409 上没法说话。
+    const resumed = !!session;
+    if (!session) session = createSession({ model });
+    if (session.model !== model) updateSession(session.id, { model });
+
+    // 深度会话永久线性是服务端契约不只是 UI 约定：快速消息只进本地树、
+    // hermes 线程看不到——之后的深度回答丢失这部分上下文；parentId/leaf
+    // 开叉同理击穿线性假设。绑定过的会话只接受深度消息与表单回应
+    if (resumed && session.hermesId && !deep && !artifactResponse) {
+      throw new UserError('这个会话已绑定深度任务线程——请开启深度模式继续，或另开新会话', 400);
+    }
+    if (resumed && deep && typeof body.hermesGen === 'number' && body.hermesGen !== (session.hermesGen || 0)) {
+      throw new UserError('会话已回退到新代际，请刷新页面后重试', 409);
+    }
+    if (Array.isArray(body.files) && body.files.length > 20) {
+      throw new UserError(`一次最多带 20 个附件（这次传了 ${body.files.length} 个）`, 400);
+    }
+
+    // 接在哪条消息下面：编辑旧提问时前端会传被编辑提问的父节点，
+    // 这样新提问是「同一父节点的另一个分支」，旧问答仍保留在树里。
+    // 注意：编辑第一句时前端传的是 parentId: null（挂根），
+    // 必须用 'in' 判断「有没有这个字段」，不能用真假值判断。
+    const parentId = resumed
+      ? 'parentId' in body
+        ? body.parentId
+          ? String(body.parentId)
+          : null
+        : session.leafId || null
+      : null;
+    // 前端传来的分支锚点必须真实存在：否则 addNode 会把它降级成「挂到根」，
+    // 用户的当前对话会突然只剩这一条新消息，看起来像丢历史。
+    if (resumed && parentId && !findNode(session, parentId)) {
+      throw new UserError('对话锚点已失效，请刷新页面后重试', 409);
+    }
+
+    // 重新生成：不新增提问，直接给同一个提问再答一次。
+    // 新回答挂在同一提问下，旧回答自动成为可切换的另一版。
+    const regenFrom = body.regenFrom ? findNode(session, String(body.regenFrom)) : null;
+    if (body.regenFrom && !regenFrom) throw new UserError('要重新生成的那条提问不存在', 400);
+    if (regenFrom && regenFrom.role !== 'user') throw new UserError('只能对着提问重新生成', 400);
+
+    // 客户端可以覆盖本轮联网开关：只影响这一次请求，
+    // 不再写回全局配置——否则另一台设备/另一个标签页的偏好会被悄悄改掉。
+    if (typeof body.useSearch === 'boolean') {
+      cfg.webSearch = body.useSearch;
+    }
+    // 深度思考同样可以按轮覆盖（输入框上的开关），不写回全局配置
+    if (typeof body.thinking === 'boolean') {
+      cfg.thinking = body.thinking;
+    }
+
+    /* 会话级互斥：同一个会话同时只允许一轮在跑。
+       没有它，两台设备（或两个标签页）同时按发送会各自按「当前 leafId」挂节点，
+       造出 user → user 链——siblingsOf 的角色检查认不出来，历史顺序就此坏掉。
+       释放放在覆盖整轮落盘（含 abort 后的 addNode/setLeaf）的 finally 里，
+       避免客户端刚点停止 res.close 就放锁、第二条请求抢在落盘前读到旧 leafId。 */
+    const lock = acquireTurnLock(session.id, deep ? 'deep' : 'fast');
+    if (!lock.ok) {
+      throw new UserError('这条会话正在处理上一条消息，等它答完再发（也可能是另一台设备正在用）', 409);
+    }
+    try {
+
+    /* SSE 头：注意必须立刻 flush，且关闭代理缓冲 */
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': browserPreview ? 'no-store, no-transform' : 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+    res.write(': connected\n\n');
+
+    // 深度模式的关键不变式: 客户端断开≠任务终止。
+    // send 吞掉写错误,emit 流不会因观众离席而中断,引擎继续吃到落库。
+    /** @type {(payload: import('./types.js').ServerEvent) => void} */
+    const send = (payload: ServerEvent) => {
+      if (res.writableEnded) return;
+      try {
+        res.write(`data: ${JSON.stringify(payload)}\n\n`);
+      } catch {
+        /* 客户端已断开 */
+      }
+    };
+
+    // 客户端断开后往已销毁的 socket 写会抛 ERR_STREAM_DESTROYED，
+    // 这类事件失败不该影响落库，统一吞掉。
+    /** @type {(payload: import('./types.js').ServerEvent) => void} */
+    const trySend = (payload: ServerEvent) => {
+      try {
+        send(payload);
+      } catch {
+        /* 客户端已断开 */
+      }
+    };
+
+    // 心跳，防止中间层掐断。写已销毁 socket 会抛 ERR_STREAM_DESTROYED,必须防护
+    const heartbeat = setInterval(() => {
+      if (res.writableEnded || res.destroyed) return;
+      try { res.write(': ping\n\n'); } catch { /* 客户端已断开 */ }
+    }, 15000);
+
+    // 客户端断开的正确观测点是 res 的 'close' 不是 req 的——
+    // req.close 在 POST 体读完时就触发（Node 16+ 语义）,用它会把
+    // 心跳立刻清掉,真正的中途断开反而永远观测不到,上游继续跑继续计费
+    const abort = new AbortController();
+    res.on('close', () => {
+      clearInterval(heartbeat);
+      // 深度模式刻意不 abort: 锁屏/断网后 hermes 继续跑,结果落库等用户回来
+      if (!res.writableEnded && !deep) abort.abort();
+    });
+
+    send({ type: 'session', sessionId: session.id, model });
+    if (toolsOff && (cfg.webSearch || cfg.readUrl)) {
+      send({ type: 'notice', text: 'V4 Pro 不支持联网工具，这条回答不会搜索网页' });
+    }
+
+    // 先把提问落库，前端就能拿到 id 作为分支锚点
+    // 重新生成时沿用原提问节点，不再新增
+    // 附件元数据：name/fileId 是必须的；image 是图片的 data URL，只用于本轮请求。
+    // 不限制大小会把「一张手机照片」原样写进 sessions.json，还会在后续每一轮
+    // 都被重新塞回请求体——文件会越滚越大，因此这里做两道闸。
+    const MAX_INLINE_IMAGE = 1_200_000; // 约 0.9MB 原始字节
+    const files = (Array.isArray(body.files) ? body.files : [])
+      .filter((f) => f && typeof f === 'object')
+      .map((f) => {
+        const out: { name: string; fileId?: string; purpose?: string; isImage?: boolean; image?: string; imageDropped?: boolean } = { name: String(f.name || 'file').slice(0, 180) };
+        if (f.fileId) out.fileId = String(f.fileId);
+        if (f.purpose) out.purpose = String(f.purpose);
+        if (f.isImage === true) out.isImage = true;
+        if (typeof f.image === 'string' && f.image.startsWith('data:image/')) {
+          if (f.image.length <= MAX_INLINE_IMAGE) out.image = f.image;
+          else out.imageDropped = true;
+        }
+        return out;
+      });
+    // 落盘版附件：剥掉图片 base64（体积大、且后续轮次用 file_id 引用即可），
+    // 但保持「有附件」这个事实，刷新后仍能看到附件条。
+    const filesForStore = files.map((f) => {
+      if (!f.image) return f;
+      const { image, ...rest } = f;
+      return { ...rest, imageDropped: true };
+    });
+    const userNode =
+      regenFrom ||
+      addNode(session.id, {
+        parentId,
+        role: 'user',
+        content: text,
+        files: filesForStore.length ? filesForStore : undefined,
+        deep: deep || undefined,
+      });
+    // 提问一落库就把分支尖指向它: 否则深度任务的分钟级执行窗口里
+    // leafId 还是 null,会话详情走 pathOf 什么都拿不出来——重开 app 看到空对话。
+    if (!regenFrom) setLeaf(session.id, userNode?.id || null);
+    if (!regenFrom) send({ type: 'user', id: userNode?.id || null, parentId: userNode?.parentId || null });
+    else send({ type: 'user', id: userNode.id, parentId: userNode.parentId || null });
+
+    if (deep) {
+      // 深度轮：占锁 → hermes → 落库 → 放锁，全部交给 runDeepTurn（与工作台动作共用）。
+      // 提示词：还没有活跃工作台就直接给协议；已经有了先提醒「别重画、别打补丁」再给协议。
+      const active = surfaces.bySession(session.id).find((s) => s.status === 'active');
+      // 脚本岛是随请求可关的（输入框旁的「交互应用」开关）：关掉后模型根本学不到
+      // 这个协议——提示词层控制，已存在的岛照常渲染。缺省开。
+      const openHint = body.scripts === false ? SURFACE_HINT_OPEN : SURFACE_HINT_OPEN + SURFACE_HINT_OPEN_SCRIPTS;
+      const hint = !WORKBENCH_ENABLED ? ARTIFACT_HINT : active ? SURFACE_HINT_HAS + openHint : openHint;
+      try {
+        await runDeepTurn({
+          session,
+          userNode,
+          prompt: text + hint,
+          browserPreview,
+          send: trySend,
+          signal: abort.signal,
+        });
+      } finally {
+        clearInterval(heartbeat);
+        // 锁由 runDeepTurn 的 finally 按引用释放。这里绝不能无条件 delete：
+        // 否则会把「刚被队列取走并占上的动作锁」删掉，聊天轮与动作轮并发打 Hermes。
+      }
+      return res.end();
+    }
+
+    const messages = toApiMessages(session, cfg.systemPrompt, userNode.parentId || null);
+    // 本轮提问带上图片 base64（只在这一次请求里），历史轮次靠 file_id
+    messages.push({
+      role: 'user',
+      content: regenFrom ? userContent(userNode.content, userNode.files) : userContent(text, files),
+    });
+
+    let content = '';
+    let reasoning = '';
+    const toolLog: {
+      key: string;
+      tool: string;
+      label: string;
+      status: string;
+      ts: number;
+      ms?: number;
+      items?: { title?: string; url?: string; snippet?: string }[];
+      page?: { url?: string; title?: string; chars: number; truncated: boolean };
+      error?: string;
+    }[] = [];   // 前端工具卡的持久化摘要
+    let annotations = null;
+    let serverCalls = null;
+    let streamError: { message?: string; aborted?: boolean } | null = null;
+
+    let generatedTitle = '';
+    const isFirstAnswer = !(getSession(session.id)?.nodes || []).some((n) => n.role === 'assistant');
+
+    // emit 闭包把 deepseek 官方事件翻译成前端统一的事件形态
+    const emitFn = (evt: any) => {
+          if (evt.type === 'content') {
+            content += evt.text;
+            send({ type: 'content', text: evt.text });
+          } else if (evt.type === 'reasoning') {
+            reasoning += evt.text;
+            send({ type: 'reasoning', text: evt.text });
+          } else if (evt.type === 'annotations') {
+            annotations = evt.list;
+            send({ type: 'annotations', list: evt.list });
+          }
+          else if (evt.type === 'done') {
+            if (evt.serverCalls) serverCalls = evt.serverCalls;
+            if (evt.annotations) annotations = evt.annotations;
+            if (evt.title) generatedTitle = evt.title;
+          } else if (evt.type === 'tool_start') {
+            // deepseek 官方事件带 evt.call；hermes 事件直接带 key/tool/label
+            const t = evt.call
+              ? describeCall(evt.call)
+              : { tool: evt.tool || 'tool', label: evt.label || evt.tool || 'tool' };
+            const item = {
+              key: evt.key || `${evt.step}:${evt.call?.index ?? 0}`,
+              tool: t.tool,
+              label: t.label,
+              status: 'running',
+              ts: Date.now(),
+            };
+            toolLog.push(item);
+            send({ type: 'tool_start', key: item.key, tool: t.tool, label: t.label });
+          } else if (evt.type === 'tool_result') {
+            const key = evt.key || `${evt.step}:${evt.call?.index ?? 0}`;
+            const item = toolLog.find((x) => x.key === key) || toolLog[toolLog.length - 1];
+            const ok = evt.call?.status !== 'failed';
+            /** @type {import('./types.js').SseToolResultEvt} */
+            const payload = {
+              type: 'tool_result',
+              key,
+              ok,
+              ms: item ? Date.now() - item.ts : 0,
+              items: (evt.call?.sources || []).slice(0, 6).map((x: any) => ({
+                title: x.title,
+                url: x.url,
+                snippet: x.snippet,
+              })),
+              page: evt.call?.page
+                ? {
+                    url: evt.call.page.url,
+                    title: evt.call.page.title,
+                    // 官方不同版本给过 chars / length / content 三种字段，
+                    // 都没有就退到正文长度，实在没有才写 0
+                    chars:
+                      evt.call.page.chars ??
+                      evt.call.page.length ??
+                      (typeof evt.call.page.content === 'string'
+                        ? evt.call.page.content.length
+                        : 0),
+                    truncated: !!evt.call.page.truncated,
+                  }
+                : undefined,
+              error: evt.call?.error?.code,
+            };
+            if (item) {
+              item.status = ok ? 'ok' : 'fail';
+              item.ms = payload.ms;
+              if (payload.items.length) item.items = payload.items;
+              if (payload.page) item.page = payload.page;
+              if (payload.error) item.error = payload.error;
+            }
+            send(payload as ServerEvent);
+          } else if (evt.type !== 'done') {
+            send(evt);
+          }
+    };
+
+    const invokeChat = (msgs: unknown[]) =>
+      runChat({
+        messages: msgs,
+        model,
+        cfg,                     // 带上本轮覆盖过的配置（useSearch 等）
+        signal: abort.signal,
+        emit: emitFn,
+      });
+
+    try {
+      let result;
+      try {
+        result = await invokeChat(messages);
+      } catch (firstErr) {
+        // 历史轮次的 file_id 可能已被删除、过期或属于另一把 API Key：
+        // 若还没吐出任何内容，摘掉失效 file_id 降级为文本占位后自动重试一次。
+        const missing = !content && !reasoning && !toolLog.length ? extractMissingFileIds(firstErr) : null;
+        if (missing && missing.size) {
+          const cleaned = stripMissingFileIds(messages, missing);
+          trySend({ type: 'notice', text: '部分历史附件已失效，已自动跳过并继续回答' });
+          result = await invokeChat(cleaned);
+        } else {
+          throw firstErr;
+        }
+      }
+      trySend({ type: 'done', usage: result.usage, finishReason: result.finishReason });
+    } catch (err) {
+      streamError = err;
+      // 编号已经在响应头里了（handleRequest 统一生成）：这里取出来随错误事件送回前端，
+      // 用户看到的「（编号 abc123）」就能在日志里 grep 到这一行，不用再猜是哪次请求
+      const reqId = String(res.getHeader('X-Request-Id') || '');
+      console.warn(`[req ${reqId}] chat 中断：${errorMessage(err)}`);
+      trySend({
+        type: 'error',
+        message: errorMessage(err),
+        aborted: isAbortError(err),
+        requestId: reqId || undefined,
+      });
+    } finally {
+      clearInterval(heartbeat);
+    }
+
+    // 助手回答挂到刚才那条提问下面，并把「当前分支」移到新回答。
+    // 注意：setLeaf 必须在 send 之前完成——客户端中途断开时 send 会抛，
+    // 一旦跳过 setLeaf，会话就会停在「有节点但 leafId 为空」的坏状态，
+    // 前端刷新后拿到的就是一份空对话。
+    // 用户中途点「停止」时 content 里已经有部分文字，也要落库，
+    // 否则刷新后这段回答凭空消失（aborted 只表示没说完）。
+    const abortedWithText = !!streamError?.aborted && content.trim().length > 0;
+    if ((!streamError || abortedWithText) && content.trim() && userNode) {
+      const assistantNode = addNode(session.id, {
+        parentId: userNode.id,   // 重新生成时 userNode 就是原来那条提问
+        role: 'assistant',
+        content,
+        reasoning: reasoning || undefined,
+        model,
+        annotations: annotations || undefined,
+        serverCalls: serverCalls || undefined,
+        tools: toolLog.length
+          ? toolLog.map((t) => ({
+              tool: t.tool,
+              label: t.label,
+              status: t.status,
+              items: t.items,
+              page: t.page,
+              error: t.error,
+              ms: t.ms,
+            }))
+          : undefined,
+      });
+      setLeaf(session.id, assistantNode?.id || userNode.id);
+      if (generatedTitle && isFirstAnswer) {
+        updateSession(session.id, { title: generatedTitle });
+      }
+      trySend({ type: 'end', assistantId: assistantNode?.id || null });
+      trySend({ type: 'title', title: getSession(session.id)?.title || '新对话' });
+    } else {
+      // 中止/失败：提问已经落库了，分支停在这条提问上，重试时可以复用它。
+      // 但重新生成场景下 userNode 已有旧回答子节点——leaf 必须落到最深的
+      // 幸存末端,否则旧回答从当前路径消失且分支导航不可达（等同丢失）
+      if (userNode) setLeaf(session.id, deepestLeaf(session, userNode.id) || userNode.id);
+      trySend({ type: 'end', assistantId: null });
+    }
+
+      res.end();
+      return true;
+    } finally {
+      lock.release();
+    }
+    }
+
+  return false;
+}

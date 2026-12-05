@@ -1,0 +1,211 @@
+/* 设置弹层、深度模式开关、断连恢复轮询。 */
+import { errorMessage } from './errors.js';
+import { state, els, LS } from './store.js';
+import { api, toast } from './http.js';
+import { pollSurface, stopAllSurfacePolls, syncSessionSurfaces } from './surfaces-client.js';
+import { getDrafts } from './surface-drafts.js';
+import { scrollToBottom } from './layout.js';
+import { loadSessions, renderWelcome, renderMessages } from './chat-ui.js';
+import { refreshSession, stopStreaming } from './composer.js';
+
+export function fillSettingsForm() {
+  if (!state.config) return;
+  els.apiKeyInput.value = '';
+  els.apiKeyInput.placeholder = state.config.hasKey
+    ? `已保存 ${state.config.keyHint}（留空则不修改）`
+    : 'sk-…';
+  els.baseUrlInput.value = state.config.baseUrl || '';
+  els.sysPromptInput.value = state.config.systemPrompt || '';
+  els.searchCheck.checked = !!state.config.webSearch;
+  els.readUrlCheck.checked = !!state.config.readUrl;
+  els.thinkingCheck.checked = !!state.config.thinking;
+  els.safetyCheck.checked = !!state.config.safety;
+  els.titleCheck.checked = !!state.config.title;
+  els.searchStatus.innerHTML =
+    '联网搜索 / 阅读链接 / 文件解析都由 <code>api.deepseek.com</code> 服务端完成，' +
+    '只支持 <code>deepseek-flash</code>；切到 <code>deepseek-v4-pro</code> 时自动停用。';
+}
+
+export function openSettings() {
+  fillSettingsForm();
+  // 提示词框按内容自适应，避免内容被裁掉
+  requestAnimationFrame(() => {
+    const ta = els.sysPromptInput;
+    ta.style.height = 'auto';
+    ta.style.height = `${Math.min(ta.scrollHeight + 2, 340)}px`;
+  });
+  els.settingsModal.hidden = false;
+  setTimeout(() => els.apiKeyInput.focus(), 60);
+}
+
+export function closeSettings() {
+  els.settingsModal.hidden = true;
+}
+
+export async function saveSettings() {
+  const patch: {
+    baseUrl?: string; webSearch: boolean; readUrl: boolean; thinking: boolean;
+    safety: boolean; title: boolean; systemPrompt: string; apiKey?: string;
+  } = {
+    baseUrl: els.baseUrlInput.value.trim() || undefined,
+    webSearch: els.searchCheck.checked,
+    readUrl: els.readUrlCheck.checked,
+    thinking: els.thinkingCheck.checked,
+    safety: els.safetyCheck.checked,
+    title: els.titleCheck.checked,
+    // 传空字符串表示清空系统提示词（不再用 || undefined 把空值吞掉）
+    systemPrompt: els.sysPromptInput.value.trim(),
+  };
+  const key = els.apiKeyInput.value.trim();
+  if (key) patch.apiKey = key;
+
+  try {
+    state.config = await api('/api/config', { method: 'POST', body: JSON.stringify(patch) });
+    state.useSearch = state.config.webSearch;
+    state.thinking = state.config.thinking;
+    syncSearchBtn();
+    syncThinkBtn();
+    els.keyDot.classList.toggle('ok', state.config.hasKey);
+    els.keyDot.title = state.config.hasKey ? `已配置 ${state.config.keyHint}` : 'API Key 未配置';
+    closeSettings();
+    toast('设置已保存');
+    if (!state.messages.length) renderWelcome();
+  } catch (err) {
+    toast(`保存失败：${errorMessage(err)}`, true);
+  }
+}
+
+export function syncSearchBtn() {
+  els.btnSearch.setAttribute('aria-pressed', String(!!state.useSearch));
+  els.btnSearch.title = `联网搜索：${state.useSearch ? '开启' : '关闭'}`;
+}
+
+export function syncThinkBtn() {
+  els.btnThink.setAttribute('aria-pressed', String(!!state.thinking));
+  els.btnThink.title = `深度思考：${state.thinking ? '开启' : '关闭'}`;
+}
+
+/* 深度模式 UI: 开关态 + 互斥控件的显隐。
+   深度=agent 自主执行,思考/联网/附件这些快速模式的旋钮都不适用。 */
+export function syncDeepUI() {
+  const on = state.deepLocked || state.deepMode;
+  els.btnDeep?.setAttribute('aria-pressed', String(on));
+  if (els.btnDeep) {
+    els.btnDeep.classList.toggle('locked', state.deepLocked);
+    els.btnDeep.title = state.deepLocked
+      ? '这个会话已经是深度任务线程（线性执行，不可切回快速模式）'
+      : '深度任务：交给 agent 在服务器端自主执行（写代码/跑命令/攒经验），分钟级，可锁屏等待';
+  }
+  for (const elx of [els.btnThink, els.btnSearch, els.btnAttach]) {
+    if (elx) elx.hidden = on;
+  }
+  els.btnBrowserPreview.hidden = !on || !state.config?.browserPreview;
+  if (els.btnScripts) {
+    els.btnScripts.hidden = !on;
+    els.btnScripts.setAttribute('aria-pressed', String(state.scriptsMode));
+  }
+  if (els.btnBrowserPreview.hidden) els.btnBrowserPreview.setAttribute('aria-pressed', 'false');
+  if (els.input) {
+    els.input.placeholder = on ? '描述一个复杂任务，agent 会自主执行到底…' : '给 DeepSeek 发消息…';
+  }
+}
+
+/* 断连恢复: 轮询 deepRunning,跑完后重载会话拿到落库的完整结果。
+   触发时机: ① 打开一个仍在执行的会话 ② 深度模式下手动停止(=停止观看而非停止任务) */
+export function trackDeepRun(sessionId: string) {
+  untrackDeepRun();
+  const t0 = Date.now();
+  state.deepPoll = window.setInterval(async () => {
+    // 切走/删了会话就停止追踪
+    if (state.sessionId !== sessionId) {
+      untrackDeepRun();
+      return;
+    }
+    try {
+      const { session, surfaces } = await api(`/api/sessions/${sessionId}`);
+      if (!session.deepRunning) {
+        untrackDeepRun();
+        els.hintText.textContent = '内容由 AI 生成，请注意核实';
+        // 执行完毕: 重载会话,落库的完整消息（含工具卡）替换本地残影
+        if (state.sessionId === sessionId && !state.streaming) {
+          state.messages = session.messages || [];
+          state.branches = session.branches || {};
+          syncSessionSurfaces(surfaces);
+          renderMessages();
+          scrollToBottom(true);
+          loadSessions();
+        }
+        return;
+      }
+      // 进行中: hint 区报告进度
+      const secs = Math.floor((Date.now() - (session.deepRunning.startedAt || t0)) / 1000);
+      const tools = session.deepRunning.tools?.length || 0;
+      const mm = String(Math.floor(secs / 60));
+      const ss = String(secs % 60).padStart(2, '0');
+      els.hintText.textContent = `深度任务执行中 ${mm}:${ss}${tools ? ` · 已用工具×${tools}` : ''}（可锁屏等待）`;
+    } catch {
+      /* 网络抖动时下一轮再试 */
+    }
+  }, 4000);
+}
+
+export function untrackDeepRun() {
+  if (state.deepPoll) {
+    clearInterval(state.deepPoll);
+    state.deepPoll = null;
+  }
+}
+
+/* 移动端前台回归对账: Android 锁屏/doze 会挂起 WebView 网络,SSE 常死得无声无息
+   (不触发 error 事件,streaming 卡死在 true)。深度流本来就只是"观察窗"——服务器才是
+   真相、随时可弃——所以回到前台时直接对账: 还在跑就把僵尸流掐了换成轮询追踪
+   (abort 路径自启动 trackDeepRun),已完工就以服务器落库内容重渲染。 */
+document.addEventListener('visibilitychange', async () => {
+  if (document.visibilityState !== 'visible' || !state.sessionId) return;
+  const reconcileSid = state.sessionId;   // await 期间可能切会话——返回后必须重新校验
+  // 工作台动作：回到前台立刻对账一次（排队/执行中的动作不靠后台 timer）
+  for (const surfaceId of [...state.surfacePolls.keys()]) pollSurface(surfaceId);
+  if (!state.deepLocked) return;
+  try {
+    const { session, surfaces } = await api(`/api/sessions/${state.sessionId}`);
+    // await 期间用户切了会话——这份旧会话数据不得覆盖当前视图
+    if (state.sessionId !== reconcileSid) return;
+    state.hermesGen = session.hermesGen || 0;
+    if (session.deepRunning) {
+      if (!state.deepPoll) {
+        if (state.streaming) stopStreaming(); // 僵尸流→abort 路径自动转追踪;活流也可弃,无损失
+        else trackDeepRun(state.sessionId);
+      }
+      return;
+    }
+    // 服务器已完工: streaming 卡死说明完工事件在锁屏期间错过了,以服务器真相重渲染
+    untrackDeepRun();
+    // 先把僵尸流作废再 abort——否则它的 finally 会在覆盖之后把半截残影
+    // 重新 push 进服务器真相,消息树多出一条不存在的回答
+    state.streamToken += 1;
+    if (state.streaming) stopStreaming();
+    const next = session.messages || [];
+    // 回前台不等于用户想回到最新：正在往上翻的时候整树重画 + 强制滚底
+    // 等于把阅读位置抢走。先判「内容真的变了没有」，再判「刚才在不在底部」。
+    const changed = JSON.stringify(next) !== JSON.stringify(state.messages);
+    const wasAtBottom = els.scroll.scrollTop + els.scroll.clientHeight >= els.scroll.scrollHeight - 8;
+    const keepY = els.scroll.scrollTop;
+    const ownerStream = state.streamToken;
+    state.messages = next;
+    state.branches = session.branches || {};
+    syncSessionSurfaces(surfaces);
+    if (changed) {
+      renderMessages();
+      if (wasAtBottom) scrollToBottom(true);
+      else els.scroll.scrollTop = keepY;
+    } else {
+      // 消息没变、工作台快照可能变了：只把新快照灌进已经挂着的视图
+      for (const [surfaceId, view] of state.surfaceViews) {
+        const snap = state.surfaces.get(surfaceId);
+        if (snap && state.streamToken === ownerStream) view.update(snap, getDrafts(surfaceId));
+      }
+    }
+    els.hintText.textContent = '内容由 AI 生成，请注意核实';
+    loadSessions();
+  } catch { /* 网络还没恢复,下次进前台再对账 */ }
+});

@@ -1,0 +1,27 @@
+{
+  "compilerOptions": {
+    "target": "esnext",
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "lib": ["esnext", "dom", "dom.iterable"],
+    "types": ["node"],
+    "allowJs": true,
+    "checkJs": true,
+    "noEmit": false,
+    "sourceMap": true,
+    "strict": false,
+    "skipLibCheck": true,
+    /* 渐进收口：这几条在现有代码上是零错误/一条，先钉住，防止新代码再退回去。
+       真正的大头（noImplicitAny ~448 处）走 scripts/check-strict.mjs 的下行棘轮：
+       只许变少不许变多，见 ROADMAP「L1 strict 收口」。 */
+    "noImplicitThis": true,
+    "strictBindCallApply": true,
+    "strictFunctionTypes": true,
+    "noFallthroughCasesInSwitch": true,
+    "noImplicitReturns": true,
+    "useUnknownInCatchVariables": true,
+    "incremental": true
+  },
+  "include": ["server.ts", "lib/**/*.ts", "public/**/*.ts", "server.js", "lib/**/*.js", "public/**/*.js"],
+  "exclude": ["public/temml.js", "node_modules", "data", "android-app", "shots"]
+}

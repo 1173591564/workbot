@@ -1,0 +1,74 @@
+name: gate
+
+# 一条门禁跑完就能回答「这版能不能发」：CSS 结构 → 类型 → 构建 → 全量测试（含浏览器）。
+# 关键纪律：**skipped 也算失败**（由 scripts/run-tests.mjs 保证）。缺 Playwright 时
+# 浏览器测试会自己 skip，只数 pass 的话「没装浏览器」和「全绿」长得一模一样。
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+concurrency:
+  group: gate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gate:
+    name: gate · node ${{ matrix.node }} · ${{ matrix.engine }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 存储引擎有两条实现（Node 22+ 的 node:sqlite 与同构文件引擎），
+          # 只在生产那一条上跑等于把兜底路径当死代码——这里三条都跑。
+          - { node: 20, engine: file }
+          - { node: 22, engine: file }
+          - { node: 22, engine: sqlite }
+
+    env:
+      ORM_ENGINE: ${{ matrix.engine }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+
+      - run: npm ci
+
+      - name: CSS 结构体检
+        run: node scripts/check-css.mjs
+
+      # 路线图/文档里写错提交号或指向不存在的文件 → 红灯。
+      # 这类错读者发现不了，只会照着做错决定。
+      - name: 文档体检（提交号与文件引用）
+        run: node scripts/check-roadmap.mjs
+
+      - name: 类型检查
+        run: npm run typecheck
+
+      - name: 构建
+        run: npm run build
+
+      # 编译产物是 gitignore 的；如果有人把 .js 提交进来，构建后工作区就会「干净」，
+      # 那就意味着仓库里躺着会跟源码打架的产物——这一条把它变成红灯。
+      - name: 构建后工作区必须是干净的
+        run: |
+          if [ -n "$(git status --porcelain)" ]; then
+            echo '构建后工作区不干净：编译产物不该进仓库'
+            git status --short
+            exit 1
+          fi
+
+      # 零运行时依赖：Playwright 只在 CI 里临时装（--no-save，不动 package.json/lock）
+      - name: 安装 Playwright（浏览器回归用）
+        run: |
+          npm i --no-save playwright
+          npx playwright install --with-deps chromium
+
+      - name: 全量测试（skipped=0）
+        run: npm test

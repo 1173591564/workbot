@@ -60,6 +60,7 @@ async function openPage(t, bot, { mobile = false } = {}) {
   });
   await page.goto(bot.base);
   await page.waitForSelector('#input');
+  await page.waitForSelector('.welcome');
   return { context, page, errors };
 }
 
@@ -82,6 +83,8 @@ test('panel tabs: workbench and references switch without rebuilding the surface
   await page.click('.surface-expand');
   await page.waitForSelector('.surface.is-expanded');
   await page.waitForSelector('#panelStrip:not([hidden])');
+  // 焦点跟着进面板——读屏用户得知道「内容换到下面这块去了」
+  assert.equal(await page.evaluate(() => document.activeElement?.matches('.panel-tab.is-active')), true, '展开工作台之后焦点要落在面板当前标签上');
   const tabs = await page.$$eval('.panel-tab', (els) => els.map((e) => ({ tab: e.dataset.tab, active: e.classList.contains('is-active') })));
   assert.equal(tabs.length, 2);
   assert.match(tabs[0].tab, /^wb:sf-/, '工作台标签是实例不是页型单例');
@@ -116,12 +119,13 @@ test('panel tabs: workbench and references switch without rebuilding the surface
   assert.equal(sameEl, true, '切换标签不许重建工作台 DOM(脚本岛存活性)');
   assert.equal(await page.inputValue('.s-field[data-path="/note"] textarea'), '我的草稿笔记');
 
-  // Esc 关整个面板
+  // Esc 关整个面板：焦点在面板里，收完之后要还给把面板顶开的那张入口卡
   await page.keyboard.press('Escape');
   await page.waitForFunction(() => {
     const strip = document.getElementById('panelStrip');
     return strip && strip.hidden && !document.querySelector('.surface.is-expanded');
   });
+  assert.equal(await page.evaluate(() => document.activeElement?.classList.contains('surface-expand')), true, 'Esc 收面板后焦点要回到入口卡，不能掉到 body');
   assert.deepEqual(errors, []);
 });
 
@@ -158,6 +162,16 @@ test('citation superscript opens the panel with the matching card highlighted', 
   await page.waitForSelector('.sources-trigger', { timeout: 30_000 });
   await page.waitForSelector('sup.cite');
 
+  // 角标是打开面板的入口:键盘也得能到、能按
+  const citeA11y = await page.evaluate(() => [...document.querySelectorAll('sup.cite')].map((s) => ({
+    tab: s.tabIndex,
+    role: s.getAttribute('role'),
+    label: s.getAttribute('aria-label'),
+  })));
+  assert.deepEqual(citeA11y.map((c) => c.tab), [0, 0], '角标要能 Tab 到');
+  assert.deepEqual(citeA11y.map((c) => c.role), ['button', 'button']);
+  assert.match(citeA11y[1].label, /打开参考来源 2/);
+
   // 点第二个角标 → 面板引用页打开,该回答的第 2 张卡片高亮
   const sups = await page.$$('sup.cite');
   assert.equal(sups.length >= 2, true, '两条引用都要上角标');
@@ -172,6 +186,27 @@ test('citation superscript opens the panel with the matching card highlighted', 
   assert.equal(hit.title, '来源二');
   const tabStates = await page.$$eval('.panel-tab', (els) => els.map((e) => ({ tab: e.dataset.tab, active: e.classList.contains('is-active') })));
   assert.deepEqual(tabStates, [{ tab: 'references', active: true }], '无工作台的会话只有引用标签');
+  // 焦点进了面板(标签条或引用页,视落点而定),不是留在正文里
+  assert.equal(await page.evaluate(() => {
+    const a = document.activeElement;
+    return !!a && (!!a.closest('#panelStrip') || !!a.closest('#panelRefs'));
+  }), true, '点角标打开面板后焦点要进面板');
+
+  // Esc 收面板 → 焦点回到那个角标;再用键盘 Enter 打开一次,同样要还
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => document.getElementById('panelStrip')?.hidden === true);
+  assert.equal(await page.evaluate((el) => document.activeElement === el, sups[1]), true, 'Esc 之后焦点要回到触发它的角标');
+
+  await sups[0].focus();
+  await page.keyboard.press('Enter');
+  await page.waitForSelector('#panelRefs:not([hidden])');
+  assert.equal(await page.evaluate(() => {
+    const a = document.activeElement;
+    return !!a && (!!a.closest('#panelStrip') || !!a.closest('#panelRefs'));
+  }), true, '键盘 Enter 也要能把焦点送进面板');
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => document.getElementById('panelStrip')?.hidden === true);
+  assert.equal(await page.evaluate((el) => document.activeElement === el, sups[0]), true, '键盘打开的那次 Esc 也要把焦点还给角标');
 
   // 抽屉已死:DOM 里不该再出现
   assert.equal(await page.evaluate(() => !!document.getElementById('sourcesDrawer')), false);
@@ -230,5 +265,162 @@ test('multiple workbenches in one session each get their own tab', { skip, timeo
   const active = tabs.find((x) => x.active);
   assert.match(active.label, /周报生成器/);
   assert.equal(await page.evaluate(() => document.querySelectorAll('.surface.is-expanded').length), 1, '同刻只有一个展开');
+  assert.deepEqual(errors, []);
+});
+
+/* L2-3 浏览器回归：tool_start 先于正文时流式不左偏 + 长 URL/Formula 下三连同落点正序 [1][2][3] */
+test('streaming web search annotations: no 2-char shift, preserves [1][2][3] order under long URL and math', { skip, timeout: 60_000 }, async (t) => {
+  const longUrl = 'https://example.com/' + 'x'.repeat(420);
+  const bullet1 = `- **Node.js 26.x** 详情见 [公告](${longUrl}) 与 $a + b$ 已发布`;
+  const raw = `${bullet1}。\n- **Python 3.15** 已发布。`;
+  const end1 = Array.from(bullet1).length;
+  const end2 = Array.from(raw).length - 1;
+
+  const upstream = http.createServer(async (req, res) => {
+    for await (const chunk of req) chunk;
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    const sendChunk = (obj) => res.write(`data: ${JSON.stringify(obj)}\n\n`);
+    sendChunk({
+      id: 'x',
+      object: 'chat.completion.chunk',
+      choices: [{
+        index: 0,
+        server_tool_event: { type: 'call_started', step: 0, call: { index: 0, action: { type: 'search', queries: ['Node.js'] } } },
+        delta: {},
+        finish_reason: null,
+      }],
+    });
+    sendChunk({
+      id: 'x',
+      object: 'chat.completion.chunk',
+      choices: [{
+        index: 0,
+        server_tool_event: { type: 'call_completed', step: 0, call: { index: 0, status: 'completed', sources: [] } },
+        delta: {},
+        finish_reason: null,
+      }],
+    });
+    sendChunk({ id: 'x', object: 'chat.completion.chunk', choices: [{ index: 0, delta: { content: raw }, finish_reason: null }] });
+    sendChunk({
+      id: 'x',
+      object: 'chat.completion.chunk',
+      choices: [{
+        index: 0,
+        delta: {
+          annotations: [
+            { type: 'url_citation', url_citation: { url: 'https://s1.example.com', title: 'S1', start_index: 0, end_index: end1 } },
+            { type: 'url_citation', url_citation: { url: 'https://s2.example.com', title: 'S2', start_index: 0, end_index: end1 } },
+            { type: 'url_citation', url_citation: { url: 'https://s3.example.com', title: 'S3', start_index: 0, end_index: end1 } },
+            { type: 'url_citation', url_citation: { url: 'https://s4.example.com', title: 'S4', start_index: end1, end_index: end2 } },
+          ],
+        },
+        finish_reason: 'stop',
+      }],
+    });
+    res.end('data: [DONE]\n\n');
+  });
+  upstream.listen(0, '127.0.0.1');
+  await once(upstream, 'listening');
+  t.after(() => { upstream.close(); upstream.closeAllConnections(); });
+
+  const hermes = await startFakeHermes(t, async (_e, _i, res) => streamText(res, '好的。'));
+  const bot = await startChatbot(t, {
+    hermesUrl: hermes.url,
+    env: { DEEPSEEK_BASE_URL: `http://127.0.0.1:${upstream.address().port}` },
+  });
+  const { page, errors } = await openPage(t, bot);
+
+  await page.fill('#input', '查一下版本');
+  await page.click('#btnSend');
+  await page.waitForSelector('.sources-trigger', { timeout: 30_000 });
+  await page.waitForSelector('sup.cite');
+
+  const checkLayout = async () => page.evaluate(() => {
+    const sups = [...document.querySelectorAll('.prose sup.cite')];
+    const nums = sups.map((s) => s.textContent);
+    const firstLiText = document.querySelector('.prose li')?.textContent || '';
+    return { nums, firstLiText };
+  });
+
+  const beforeReload = await checkLayout();
+  assert.deepEqual(beforeReload.nums, ['1', '2', '3', '4'], '同落点必须按 1 2 3 正序排');
+  assert.match(beforeReload.firstLiText, /已发布123。/, '流式后不能左偏 2 字');
+
+  await page.reload();
+  await page.waitForSelector('.prose sup.cite');
+  const afterReload = await checkLayout();
+  assert.deepEqual(afterReload.nums, ['1', '2', '3', '4']);
+  assert.match(afterReload.firstLiText, /已发布123。/);
+  assert.deepEqual(errors, []);
+});
+
+/* L2-4 浏览器回归：PNG 图片走 purpose=user_data 上传，不塞 base64，刷新后芯片仍标「图片」且多轮复用 file_id */
+test('image upload: uses purpose=user_data without base64, preserves 图片 chip across reload and turns', { skip, timeout: 60_000 }, async (t) => {
+  const uploadPurposes = [];
+  const chatBodies = [];
+  const upstream = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const raw = Buffer.concat(chunks);
+    if (req.url.startsWith('/files') && req.method === 'POST') {
+      const purpose = /name="purpose"\r?\n\r?\n([^\r]*)/.exec(raw.toString('latin1'))?.[1];
+      uploadPurposes.push(purpose);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ id: 'file-browser-img-1', object: 'file', bytes: raw.length, filename: 'dot.png', purpose }));
+    }
+    if (req.url.startsWith('/chat/completions') && req.method === 'POST') {
+      chatBodies.push(JSON.parse(raw.toString('utf8')));
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: '看见一张红点图。' }, finish_reason: 'stop' }] })}\n\n`);
+      return res.end('data: [DONE]\n\n');
+    }
+    res.writeHead(404).end();
+  });
+  upstream.listen(0, '127.0.0.1');
+  await once(upstream, 'listening');
+  t.after(() => { upstream.close(); upstream.closeAllConnections(); });
+
+  const hermes = await startFakeHermes(t, async (_e, _i, res) => streamText(res, '好的。'));
+  const bot = await startChatbot(t, {
+    hermesUrl: hermes.url,
+    env: { DEEPSEEK_BASE_URL: `http://127.0.0.1:${upstream.address().port}` },
+  });
+  const { page, errors } = await openPage(t, bot);
+
+  const tinyPng = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC',
+    'base64',
+  );
+  await page.setInputFiles('#filePicker', { name: 'dot.png', mimeType: 'image/png', buffer: tinyPng });
+  await page.waitForFunction(() => {
+    const chip = document.querySelector('#attachStrip .chip');
+    return chip && !chip.classList.contains('uploading');
+  });
+
+  await page.fill('#input', '这是什么颜色');
+  await page.click('#btnSend');
+  await page.waitForSelector('.msg.assistant .prose p');
+
+  assert.deepEqual(uploadPurposes, ['user_data']);
+  assert.deepEqual(chatBodies[0].messages.at(-1).content, [
+    { type: 'file', file_id: 'file-browser-img-1' },
+    { type: 'text', text: '这是什么颜色' },
+  ]);
+
+  // 刷新页面后芯片依然显示「图片」
+  await page.reload();
+  await page.waitForSelector('.msg.user .msg-files .chip .c-size');
+  const chipLabel = await page.textContent('.msg.user .msg-files .chip .c-size');
+  assert.equal(chipLabel, '图片');
+
+  // 第二轮追问上游仍收到首轮的 file_id
+  await page.fill('#input', '再确认一次颜色');
+  await page.click('#btnSend');
+  await page.waitForFunction(() => document.querySelectorAll('.msg.assistant .prose p').length >= 2);
+  const firstUser = chatBodies[1].messages.find((m) => m.role === 'user');
+  assert.deepEqual(firstUser.content, [
+    { type: 'file', file_id: 'file-browser-img-1' },
+    { type: 'text', text: '这是什么颜色' },
+  ]);
   assert.deepEqual(errors, []);
 });

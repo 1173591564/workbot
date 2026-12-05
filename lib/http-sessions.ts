@@ -1,0 +1,236 @@
+import { onSessionDrop,
+  listSessions,
+  getSession,
+  createSession,
+  updateSession,
+  deleteSession,
+  setLeaf,
+  pathOf,
+  siblingsOf,
+  deepestLeaf,
+  findNode,
+  importSessions,
+  exportSessions,
+  truncatePathFrom,
+  bumpHermesFloor,
+} from './sessions.js';
+import { isSessionBusy } from './session-lock.js';
+import {
+  UserError,
+  MODELS,
+} from './deepseek.js';
+import {
+  surfaces,
+  deepRuns,
+  surfaceQueue,
+} from './workbench.js';
+import {
+  json,
+  readJsonBody,
+} from './http-util.js';
+import type { Req, Res, RouteCtx } from './http-util.js';
+import { inTx } from './orm/index.js';
+
+// 容量淘汰的级联：工作台缓存/行随会话一起清（手动 DELETE 走自己的路径,幂等不冲突）
+onSessionDrop((sessionId) => surfaces.removeSession(sessionId));
+
+
+export async function handleSessions(req: Req, res: Res, { pathname, method }: RouteCtx) {
+  /* ---------- 会话 CRUD ---------- */
+  if (pathname === '/api/sessions' && method === 'GET') {
+    // q：会话搜索（标题 + 当前分支正文）。空/超长一律当没查，避免把查询串当正则之类的东西用
+    let q = '';
+    try {
+      q = (new URL(req.url, 'http://localhost').searchParams.get('q') || '').trim().slice(0, 80);
+    } catch {
+      q = '';
+    }
+    return json(res, 200, { sessions: listSessions(q), query: q });
+  }
+
+  if (pathname === '/api/export' && method === 'GET') {
+    return json(res, 200, {
+      exportedAt: new Date().toISOString(),
+      sessions: exportSessions(),
+      surfaces: surfaces.exportAll(),
+    });
+  }
+
+    if (pathname === '/api/import' && method === 'POST') {
+    const body = await readJsonBody(req, 30_000_000);  // 迁移是全量历史，默认 2MB 不够
+    const r = inTx(() => {
+      const out: { imported: number; skipped: number; surfaces?: unknown } = importSessions(body.sessions);
+      // 孤儿工作台预过滤：宿主会话既不在库也不在本次导入里——
+      // 外键约束下它根本插不进去,在事务内炸掉只会留下内存/库分叉
+      const validIds = new Set(listSessions().map((s) => s.id));
+      const surfaceList = Array.isArray(body.surfaces) ? body.surfaces : [];
+      const reachable = [];
+      let orphaned = 0;
+      for (const sf of surfaceList) {
+        if (sf && typeof sf.sessionId === 'string' && validIds.has(sf.sessionId)) reachable.push(sf);
+        else orphaned += 1;
+      }
+      if (orphaned) console.warn(`[import] 丢弃 ${orphaned} 个孤儿工作台（宿主会话不存在）`);
+      // 工作台按 id 补回（已存在的跳过）；排队中的动作标成待核实
+      out.surfaces = surfaces.importAll(reachable);
+      if (orphaned) (out as { orphanedSurfaces?: number }).orphanedSurfaces = orphaned;
+      return out;
+    });
+    // 导入文件里若有孤儿工作台（会话没一起导入），当场归档，别等下次重启
+    for (const sf of surfaces.all()) {
+      if (sf.status === 'active' && !getSession(sf.sessionId)) await surfaces.archive(sf.id, 'session-missing');
+    }
+    return json(res, 200, r);
+  }
+
+  if (pathname === '/api/sessions' && method === 'POST') {
+    const body = await readJsonBody(req);
+    const s = createSession({ model: MODELS.includes(body.model) ? body.model : MODELS[0] });
+    return json(res, 200, { session: s });
+  }
+
+  const sessionMatch = pathname.match(/^\/api\/sessions\/([\w-]+)(\/rewind)?$/);
+  if (sessionMatch) {
+    const id = sessionMatch[1];
+    const s = getSession(id);
+    if (!s) throw new UserError('会话不存在', 404);
+
+    if (method === 'GET') {
+      // 前端要画「当前分支」和每个分支点的 ‹ 1/2 ›，这里一次算好，
+      // 省得把整棵树丢给浏览器再让它自己走一遍。
+      const path = pathOf(s);
+      const branches: Record<string, { index: number; count: number; ids: string[] }> = {};
+      for (const n of path) {
+        const sibs = siblingsOf(s, n);
+        if (sibs.length > 1) {
+          branches[n.id] = {
+            index: sibs.findIndex((x) => x.id === n.id) + 1,
+            count: sibs.length,
+            ids: sibs.map((x) => x.id),
+          };
+        }
+      }
+      // 工作台跟着锚点消息走：只给当前分支上的，前端按 anchorNodeId 挂载
+      const onPath = new Set(path.map((n) => n.id));
+      return json(res, 200, {
+        surfaces: surfaces.bySession(s.id)
+          .filter((sf) => onPath.has(sf.anchorNodeId))
+          .map((sf) => surfaces.snapshot(sf.id)),
+        session: {
+          id: s.id,
+          title: s.title,
+          model: s.model,
+          createdAt: s.createdAt,
+          updatedAt: s.updatedAt,
+          leafId: s.leafId || null,
+          hermesId: s.hermesId || null,
+          hermesGen: s.hermesGen || 0,
+          deepRunning: deepRuns.has(s.id)
+            ? (() => {
+                const r = deepRuns.get(s.id);
+                return {
+                  startedAt: r.startedAt,
+                  content: r.content || '',
+                  reasoning: r.reasoning || '',
+                  tools: r.tools || [],
+                };
+              })()
+            : null,
+          messages: path.map((n) => ({
+            id: n.id,
+            parentId: n.parentId || null,
+            role: n.role,
+            content: n.content,
+            reasoning: n.reasoning,
+            tools: n.tools,
+            model: n.model,
+            files: n.files,
+            annotations: n.annotations,
+            artifactHtml: n.artifactHtml,
+            deep: n.deep || undefined,
+          })),
+          branches,
+        },
+      });
+    }
+
+    if (method === 'PATCH') {
+      const body = await readJsonBody(req);
+      const archivedSurfaces = inTx(() => {
+        // leafId 支持三种写法：具体节点 → 切分支；'prev'/'next' 配合 leafIdFrom 走兄弟节点
+        if (body.leafId === 'prev' || body.leafId === 'next') {
+          const from = body.leafIdFrom ? findNode(s, String(body.leafIdFrom)) : null;
+          if (!from) throw new UserError('找不到要切换的消息', 400);
+          const sibs = siblingsOf(s, from);
+          const i = sibs.findIndex((x) => x.id === from.id);
+          const next = sibs[body.leafId === 'prev' ? i - 1 : i + 1];
+          if (next) setLeaf(id, deepestLeaf(s, next.id));
+        } else {
+          // 显式白名单——body 整体传给 updateSession 会把 forceHermes/hermesId/
+          // deepSeedPending 等内部控制字段暴露给客户端（可任意重绑 hermes 线程）
+          const allowed: { title?: string; model?: string; leafId?: string | null } = {};
+          if (typeof body.title === 'string') allowed.title = body.title;
+          if (typeof body.model === 'string') allowed.model = body.model;
+          if (body.leafId !== undefined) allowed.leafId = body.leafId;
+          updateSession(id, allowed);
+        }
+        const fresh = getSession(id);
+        // 切分支后，锚点不在当前分支上的工作台归档：旧工作台不能再执行动作
+        return surfaces.archiveDetached(id, new Set(pathOf(fresh).map((n) => n.id)));
+      });
+      const fresh = getSession(id);
+      return json(res, 200, {
+        archivedSurfaces,
+        session: {
+          id: fresh.id,
+          title: fresh.title,
+          model: fresh.model,
+          updatedAt: fresh.updatedAt,
+          leafId: fresh.leafId || null,
+        },
+      });
+    }
+
+    // 深度会话回退: 截断到 targetUserNode 之前(含该条),hermes 线程换代,
+    // 下次深发时以压缩摘要播种新线程（近 8 条×400 字）——hermes API 无原生截断,这是验证过的最佳逼近
+    if (method === 'POST' && pathname.endsWith('/rewind')) {
+      const body = await readJsonBody(req);
+      if (!s.hermesId) throw new UserError('只有深度会话支持回退', 400);
+      if (deepRuns.has(id)) throw new UserError('任务还在执行中，等它跑完再回退', 409);
+      if (typeof body.hermesGen === 'number' && body.hermesGen !== (s.hermesGen || 0)) {
+        throw new UserError('会话已回退到新代际，请刷新页面后重试', 409);
+      }
+      const targetId = String(body.nodeId || '');
+      const result = inTx(() => {
+        const removed = truncatePathFrom(id, targetId);
+        if (!removed.length) throw new UserError('回退锚点无效', 404);
+        // 线程换代: cb-<sid> → cb-<sid>-rN,旧线程封存为只读遗迹
+        // base 由会话 id 确定性生成——从 hermesId 字符串反推会把
+        // 合法会话 id 的尾部（如 demo-r1）误当版本号剥掉,换代失效
+        const base = `cb-${id}`;
+        const gen = (s.hermesGen || 0) + 1;
+        updateSession(id, { hermesId: `${base}-r${gen}`, hermesGen: gen, forceHermes: true, deepSeedPending: true });
+        bumpHermesFloor(id, gen);
+        surfaceQueue.delete(id);
+        // 被回退掉的消息上的工作台随之归档（含还在排队的动作）
+        const archivedSurfaces = surfaces.archiveDetached(id, new Set(pathOf(getSession(id)).map((n) => n.id)), gen);
+        return { removed, hermesId: `${base}-r${gen}`, hermesGen: gen, archivedSurfaces };
+      });
+      return json(res, 200, { ok: true, removed: result.removed.length, hermesId: result.hermesId, hermesGen: result.hermesGen, archivedSurfaces: result.archivedSurfaces });
+    }
+
+    if (method === 'DELETE') {
+      // 与 rewind 同口径：任务执行中（含快速通道在跑）拒绝删除——否则继续消耗资源执行,
+      // 且重导入同 id 会话后任务收尾会把回答写进不是原来那棵树的会话
+      if (deepRuns.has(id) || isSessionBusy(id)) throw new UserError('这个会话还有任务正在执行中，等它跑完再删', 409);
+      inTx(() => {
+        deleteSession(id);
+        surfaces.removeSession(id);
+        surfaceQueue.delete(id);
+      });
+      return json(res, 200, { ok: true });
+    }
+  }
+
+  return false;
+}

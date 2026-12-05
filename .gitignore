@@ -5,3 +5,11 @@ data/
 .DS_Store
 shots/
 public/app-debug.apk
+
+# tsc 编译产物（源码是 .ts，.js 为生成物）
+*.tsbuildinfo
+*.js.map
+/server.js
+/lib/**/*.js
+/public/**/*.js
+!public/temml.js

@@ -145,6 +145,26 @@ test('workbench: a fence-only reply opens the workbench and frees the session lo
   assert.equal(session.messages[1].content, '（已生成工作台）');
 });
 
+test('workbench: fence-only 回合的占位痕迹在服务重启后还在', { timeout: 20_000 }, async (t) => {
+  // 回归：回填发生在 addNode 落库之后，曾靠空操作的 flush()「持久化」——
+  // 内存里是对的，重启后这条消息在库里永远空白
+  const fenceOnlyOpen = `\`\`\`surface
+${JSON.stringify(RESUME)}
+\`\`\`
+`;
+  const hermes = await startFakeHermes(t, (entry, i, res) => streamText(res, fenceOnlyOpen));
+  const bot = await startChatbot(t, { hermesUrl: hermes.url });
+
+  const events = await sseEvents(await bot.chat({ message: '帮我改简历', deep: true }));
+  assert.equal(events.find((event) => event.type === 'end').content, '（已生成工作台）');
+  const sessionId = events.find((event) => event.type === 'session').sessionId;
+
+  await bot.stop('SIGKILL');
+  await bot.start();
+  const { session } = await bot.session(sessionId);
+  assert.equal(session.messages[1].content, '（已生成工作台）', '回填痕迹必须写穿透，不能只在内存里');
+});
+
 test('workbench: a patch smuggled into a plain chat turn is ignored', { timeout: 20_000 }, async (t) => {
   const hermes = await startFakeHermes(t, (entry, i, res) => {
     if (i === 0) return streamText(res, OPEN);
@@ -422,4 +442,28 @@ test('workbench: export includes surfaces and import restores node fields', { ti
   const { surface } = await bot2.surface(opened.surfaceId);
   assert.equal(surface.title, '简历编辑');
   assert.equal(surface.revision, 1);
+});
+
+test('workbench: 回退换代后，锚点仍在路径上的旧代际工作台也归档（不再静默执行）', { timeout: 20_000 }, async (t) => {
+  const hermes = await startFakeHermes(t, (entry, i, res) => streamText(res, i === 0 ? OPEN : '第二轮普通回答。'));
+  const bot = await startChatbot(t, { hermesUrl: hermes.url });
+  const { sessionId, surfaceId } = await openWorkbench(bot);
+
+  // 再走一轮深度对话，拿到一个新的用户节点当作回退锚点：
+  // 回退它之后，工作台的锚点（第一轮的回答）仍然在路径上
+  const events = await sseEvents(await bot.chat({ sessionId, message: '再问一句', deep: true }));
+  const anchor = events.find((event) => event.type === 'user').id;
+
+  const rewoundRes = await bot.rewind(sessionId, anchor);
+  assert.equal(rewoundRes.status, 200);
+  const rewound = await rewoundRes.json();
+  assert.deepEqual(rewound.archivedSurfaces, [surfaceId], '旧代际的工作台必须一起归档');
+
+  const { surface } = await bot.surface(surfaceId);
+  assert.equal(surface.status, 'archived');
+  assert.equal(surface.archivedReason, 'generation-rewound');
+
+  const refused = await bot.action(surfaceId, actionBody());
+  assert.equal(refused.status, 409);
+  assert.equal(hermes.requests.length, 2);
 });

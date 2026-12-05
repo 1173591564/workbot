@@ -1,0 +1,155 @@
+/**
+ * 领域表结构。工作台的 components/data 仍是单元格里的 JSON
+ * （那是文档，不是整库），会话树拆成 sessions + nodes 行。
+ */
+
+export const SCHEMA_VERSION = 1;
+
+export const TABLES: Record<string, { pk: string; columns: Record<string, string>; indexes?: string[][] }> = {
+  meta: {
+    pk: 'key',
+    columns: {
+      key: 'text',
+      value: 'text',
+    },
+  },
+  sessions: {
+    pk: 'id',
+    columns: {
+      id: 'text',
+      title: 'text',
+      model: 'text',
+      createdAt: 'int',
+      updatedAt: 'int',
+      leafId: 'text',
+      hermesId: 'text',
+      hermesGen: 'int',
+      deepSeedPending: 'bool',
+    },
+  },
+  nodes: {
+    pk: 'id',
+    columns: {
+      id: 'text',
+      sessionId: 'text',
+      parentId: 'text',
+      role: 'text',
+      content: 'text',
+      reasoning: 'text',
+      model: 'text',
+      createdAt: 'int',
+      deep: 'bool',
+      artifactHtml: 'text',
+      tools: 'json',
+      files: 'json',
+      annotations: 'json',
+      serverCalls: 'json',
+    },
+    indexes: [['sessionId'], ['parentId']],
+  },
+  surfaces: {
+    pk: 'id',
+    columns: {
+      id: 'text',
+      sessionId: 'text',
+      anchorNodeId: 'text',
+      hermesGen: 'int',
+      title: 'text',
+      revision: 'int',
+      createdAt: 'text',
+      updatedAt: 'text',
+      status: 'text',
+      archivedReason: 'text',
+      archivedAt: 'text',
+      components: 'json',
+      data: 'json',
+      fieldRev: 'json',
+    },
+    indexes: [['sessionId'], ['anchorNodeId']],
+  },
+  actions: {
+    pk: 'id',
+    columns: {
+      id: 'text',
+      surfaceId: 'text',
+      eventId: 'text',
+      name: 'text',
+      sourceComponentId: 'text',
+      context: 'json',
+      payloadPreview: 'text',
+      drafts: 'json',
+      baseRevision: 'int',
+      state: 'text',
+      createdAt: 'text',
+      startedAt: 'text',
+      finishedAt: 'text',
+      error: 'text',
+      userNodeId: 'text',
+      assistantNodeId: 'text',
+      resultingRevision: 'int',
+      patchSummary: 'json',
+    },
+    indexes: [['surfaceId'], ['eventId']],
+  },
+  surfaceHistory: {
+    pk: 'id',
+    columns: {
+      id: 'text',
+      surfaceId: 'text',
+      revision: 'int',
+      at: 'text',
+      origin: 'text',
+    },
+    indexes: [['surfaceId']],
+  },
+};
+
+export function sqlType(type: string): string {
+  if (type === 'int' || type === 'bool') return 'INTEGER';
+  return 'TEXT';
+}
+
+export function columnNames(table: string): string[] {
+  return Object.keys(TABLES[table].columns);
+}
+
+export function encodeCell(type: string, value: unknown): string | number | null {
+  if (value === undefined || value === null) return null;
+  if (type === 'json') return typeof value === 'string' ? value : JSON.stringify(value);
+  if (type === 'bool') return value ? 1 : 0;
+  if (type === 'int') return Number(value);
+  return String(value);
+}
+
+export function decodeCell(type: string, value: unknown): unknown {
+  if (value === undefined || value === null) return null;
+  if (type === 'json') {
+    if (typeof value !== 'string') return value;
+    try { return JSON.parse(value); } catch { return null; }
+  }
+  if (type === 'bool') return value === 1 || value === true || value === '1';
+  if (type === 'int') return Number(value);
+  return String(value);
+}
+
+export function encodeRow(table: string, row: Record<string, unknown>): Record<string, unknown> {
+  const cols = TABLES[table].columns;
+  const out: Record<string, unknown> = {};
+  for (const [k, type] of Object.entries(cols)) {
+    if (row[k] === undefined) out[k] = null;
+    else out[k] = encodeCell(type, row[k]);
+  }
+  return out;
+}
+
+export function decodeRow(table: string, row: Record<string, unknown> | null | undefined): Record<string, unknown> | null {
+  if (!row) return null;
+  const cols = TABLES[table].columns;
+  const out: Record<string, unknown> = {};
+  for (const [k, type] of Object.entries(cols)) {
+    if (!(k in row)) continue;
+    const v = decodeCell(type, row[k]);
+    if (v !== null) out[k] = v;
+  }
+  return out;
+}
