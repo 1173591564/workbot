@@ -53,6 +53,8 @@ export function surfaceRow(s: Surface & { hermesGen?: number | null }) {
     archivedAt: s.archivedAt ?? null,
     components: s.components,
     data: s.data,
+    computed: s.computed ?? null,
+    buildTrace: s.buildTrace ?? null,
     fieldRev: s.fieldRev,
   };
 }

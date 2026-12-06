@@ -3,7 +3,7 @@
  * （那是文档，不是整库），会话树拆成 sessions + nodes 行。
  */
 
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 
 export const TABLES: Record<string, { pk: string; columns: Record<string, string>; indexes?: string[][] }> = {
   meta: {
@@ -63,6 +63,8 @@ export const TABLES: Record<string, { pk: string; columns: Record<string, string
       archivedAt: 'text',
       components: 'json',
       data: 'json',
+      computed: 'json',
+      buildTrace: 'json',
       fieldRev: 'json',
     },
     indexes: [['sessionId'], ['anchorNodeId']],

@@ -1,6 +1,6 @@
 /* 工作台客户端：快照、草稿、动作流、轮询。 */
 import { errorField } from './errors.js';
-import { resolveContext } from './surface-contract.js';
+import { evaluateComputed, resolveContext } from './surface-contract.js';
 import {
   draftList,
   draftStorageFull,
@@ -33,6 +33,8 @@ export interface SurfaceSnapshot {
   updatedAt?: string;
   components: { id: string; type?: string; [k: string]: any }[];
   data: any;
+  computed?: Record<string, any> | null;
+  buildTrace?: { id: string; label: string; status: string; detail?: string; ms?: number }[] | null;
   fieldRev: Record<string, number>;
   actions: { name?: string; state: string; error?: string | null; resultingRevision?: number | null }[];
 }
@@ -252,7 +254,7 @@ export async function runSurfaceAction(surfaceId: string, button: any) {
     // 脚本动作没有声明参数：用户输入走 payload（服务端限体积），不做路径重解析
     ...(button.script
       ? (button.payload !== undefined ? { payload: button.payload } : {})
-      : { context: resolveContext(button.context, effectiveData(snapshot, drafts)) }),
+      : { context: resolveContext(button.context, evaluateComputed(effectiveData(snapshot, drafts), snapshot.computed)) }),
     drafts: draftList(drafts),
   };
 

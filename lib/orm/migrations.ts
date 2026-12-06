@@ -3,6 +3,7 @@
  * 只加新版本，不要改已经发布的 up()。
  */
 import { TABLES, SCHEMA_VERSION, sqlType } from './schema.js';
+import { errorMessage } from '../errors.js';
 import type { Db } from './db.js';
 
 function ident(name: string): string {
@@ -40,6 +41,21 @@ export const MIGRATIONS = [
     up(engine: Db) {
       if (engine.kind !== 'sqlite') return;
       for (const sql of sqliteCreateStatements()) engine.exec(sql);
+    },
+  },
+  {
+    version: 2,
+    name: 'surface_computed_and_trace',
+    up(engine: Db) {
+      if (engine.kind !== 'sqlite') return;
+      // 新库跑完 v1 已按最新 TABLES 建出两列；老库从 v1 升 v2 时幂等补列
+      for (const col of ['computed', 'buildTrace']) {
+        try {
+          engine.exec(`ALTER TABLE surfaces ADD COLUMN ${ident(col)} TEXT`);
+        } catch (err) {
+          if (!/duplicate column/i.test(errorMessage(err))) throw err;
+        }
+      }
     },
   },
 ];

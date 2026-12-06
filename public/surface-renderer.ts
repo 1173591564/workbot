@@ -9,7 +9,20 @@
  *   - 组件结构没变时只同步值，不重建 DOM——用户正在打字时焦点和光标不受影响。
  *   - 桌面浏览器与安卓 WebView 共用这一份（localStorage 已开启，草稿可用）。
  */
-import { formatValue, getPath, isPathRef, scriptReadPaths, setPath, sliceData, validValue, LIMITS } from './surface-contract.js';
+import {
+  evalVisibleWhen,
+  evaluateComputed,
+  formatValue,
+  getPath,
+  INPUT_TYPES,
+  isPathRef,
+  scriptReadPaths,
+  setPath,
+  sliceData,
+  validValue,
+  LIMITS,
+  type VisibleWhenRule,
+} from './surface-contract.js';
 import { hooks, state } from './store.js';
 
 /* 工作台文档是模型产出的动态 JSON：组件的字段随 type 变，这里只钉住渲染器真正读到的
@@ -45,6 +58,8 @@ interface Snapshot {
   title: string;
   components: Component[];
   data: Data;
+  computed?: Record<string, any> | null;
+  buildTrace?: { id: string; label: string; status: string; detail?: string; ms?: number }[] | null;
   fieldRev: Record<string, number>;
   archivedReason?: string | null;
   actions: { state: string; error?: string | null }[];
@@ -72,8 +87,17 @@ const el = <K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: 
   return n;
 };
 const clip = (s: string, max: number) => (s.length > max ? `${s.slice(0, max)}…` : s);
-const textOf = (spec: string | { path?: string } | null | undefined, data: Data) =>
-  (typeof spec === 'string' ? spec : formatValue(getPath(data, String(spec?.path ?? ''))));
+const textOf = (spec: string | number | { path?: string } | null | undefined, data: Data) => {
+  if (typeof spec === 'string') return spec;
+  if (typeof spec === 'number') return String(spec);
+  return formatValue(getPath(data, String(spec?.path ?? '')));
+};
+const numOf = (spec: unknown, data: Data): number => {
+  const raw = isPathRef(spec) ? getPath(data, spec.path) : spec;
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : 0;
+};
 
 let controlSeq = 0;
 const nextControlId = (surfaceId: string) => `sf-${surfaceId.slice(3)}-${++controlSeq}`;
@@ -165,7 +189,95 @@ function createInput(c: Component, ctx: RenderCtx) {
     head.append(label, flag);
     wrap.append(head);
 
-    if (c.type === 'Choice') {
+    if (c.type === 'Slider') {
+      const readout = el('span', 's-slider-val');
+      head.append(readout);
+      const range = el('input', 's-slider');
+      range.type = 'range';
+      range.id = nextControlId(ctx.surfaceId);
+      label.htmlFor = range.id;
+      range.min = String(c.min);
+      range.max = String(c.max);
+      range.step = String(c.step ?? 1);
+      const fmtVal = (n: number) => `${n}${c.unit ? ` ${c.unit}` : ''}`;
+      const bounds = el('div', 's-slider-bounds');
+      bounds.append(el('span', '', fmtVal(c.min)), el('span', '', fmtVal(c.max)));
+      control = range;
+      read = () => Number(range.value);
+      write = (v) => {
+        const n = typeof v === 'number' && Number.isFinite(v) ? v : Number(v);
+        const clamped = Number.isFinite(n) ? Math.min(c.max, Math.max(c.min, n)) : c.min;
+        range.value = String(clamped);
+        readout.textContent = fmtVal(clamped);
+      };
+      focused = () => document.activeElement === range;
+      disable = (v) => { range.disabled = v; };
+      range.addEventListener('input', () => {
+        const n = Number(range.value);
+        if (!Number.isFinite(n)) return;
+        readout.textContent = fmtVal(n);
+        ctx.onDraft(c.bind, n);
+      });
+      wrap.append(range, bounds);
+    } else if (c.type === 'TagFilter') {
+      const group = el('div', 's-tags');
+      group.setAttribute('role', 'group');
+      group.setAttribute('aria-label', c.label);
+      const single = c.mode === 'single';
+      let buttons: HTMLButtonElement[] = [];
+      let optionSig: string | null = null;
+      let selected: string[] = [];
+      const paintTags = () => {
+        for (const btn of buttons) {
+          const on = selected.includes(btn.dataset.value || '');
+          btn.classList.toggle('is-on', on);
+          btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+        }
+      };
+      renderOptions = (data) => {
+        const source = isPathRef(c.options) ? getPath(data, c.options.path) : c.options;
+        const list = Array.isArray(source) ? source.slice(0, 50) : [];
+        const sig = JSON.stringify(list);
+        if (sig === optionSig) return;
+        optionSig = sig;
+        const focusedVal = buttons.find((b) => b === document.activeElement)?.dataset.value ?? null;
+        buttons = list.map((o) => {
+          const val = optionValue(o);
+          const btn = el('button', 's-tag', optionLabel(o));
+          btn.type = 'button';
+          btn.dataset.value = val;
+          btn.addEventListener('click', () => {
+            if (single) {
+              const next = selected[0] === val ? null : val;
+              selected = next ? [next] : [];
+              paintTags();
+              ctx.onDraft(c.bind, next);
+            } else {
+              const has = selected.includes(val);
+              const nextSet = new Set(has ? selected.filter((x) => x !== val) : [...selected, val]);
+              // 按选项顺序归一化数组，避免顺序差异触发无意义草稿
+              selected = buttons.map((b) => b.dataset.value || '').filter((x) => nextSet.has(x));
+              paintTags();
+              ctx.onDraft(c.bind, [...selected]);
+            }
+          });
+          return btn;
+        });
+        group.replaceChildren(...buttons);
+        paintTags();
+        if (focusedVal !== null) buttons.find((b) => b.dataset.value === focusedVal)?.focus({ preventScroll: true });
+      };
+      control = group;
+      disable = (v) => { for (const b of buttons) b.disabled = v; };
+      read = () => (single ? (selected[0] ?? null) : [...selected]);
+      write = (v) => {
+        if (single) selected = typeof v === 'string' && v ? [v] : [];
+        else selected = Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [];
+        paintTags();
+      };
+      focused = () => group.contains(document.activeElement);
+      wrap.append(group);
+    } else if (c.type === 'Choice') {
       const group = el('div', 's-choice-opts');
       group.setAttribute('role', 'radiogroup');
       group.setAttribute('aria-label', c.label);
@@ -679,6 +791,59 @@ function createComponent(c: Component, ctx: RenderCtx) {
       const node = el('span', `s-badge${c.tone ? ` tone-${c.tone}` : ''}`);
       return { node, sync: () => { node.textContent = textOf(c.text, ctx.getData()); } };
     }
+    case 'Metric': {
+      const node = el('div', `s-metric${c.tone ? ` tone-${c.tone}` : ''}`);
+      const lbl = el('span', 's-metric-label');
+      const main = el('div', 's-metric-main');
+      const val = el('span', 's-metric-val');
+      main.append(val);
+      const unit = c.unit ? el('span', 's-metric-unit', c.unit) : null;
+      if (unit) main.append(unit);
+      const delta = c.delta !== undefined ? el('span', 's-metric-delta') : null;
+      node.append(lbl, main);
+      if (delta) node.append(delta);
+      return {
+        node,
+        sync: () => {
+          const d = ctx.getData();
+          lbl.textContent = textOf(c.label, d);
+          const v = textOf(c.value, d);
+          val.textContent = v === '' ? '—' : v;
+          if (delta) {
+            const dt = textOf(c.delta, d);
+            delta.textContent = dt;
+            delta.hidden = !dt;
+          }
+        },
+      };
+    }
+    case 'Bar': {
+      const node = el('div', `s-bar${c.tone ? ` tone-${c.tone}` : ''}`);
+      const headRow = el('div', 's-bar-head');
+      const lbl = el('span', 's-bar-label');
+      const valText = el('span', 's-bar-val');
+      headRow.append(lbl, valText);
+      const track = el('div', 's-bar-track');
+      track.setAttribute('role', 'progressbar');
+      track.setAttribute('aria-valuemin', '0');
+      const fill = el('div', 's-bar-fill');
+      track.append(fill);
+      node.append(headRow, track);
+      return {
+        node,
+        sync: () => {
+          const d = ctx.getData();
+          const v = numOf(c.value, d);
+          const max = Math.max(0.0001, numOf(c.max ?? 100, d));
+          const pct = Math.min(100, Math.max(0, (v / max) * 100));
+          lbl.textContent = textOf(c.label, d);
+          valText.textContent = c.display !== undefined ? textOf(c.display, d) : `${Math.round(pct)}%`;
+          fill.style.width = `${pct.toFixed(1)}%`;
+          track.setAttribute('aria-valuenow', String(v));
+          track.setAttribute('aria-valuemax', String(max));
+        },
+      };
+    }
     case 'Divider':
       return { node: el('hr', 's-divider') };
     case 'Table': {
@@ -729,6 +894,8 @@ function createComponent(c: Component, ctx: RenderCtx) {
     case 'Select':
     case 'Checkbox':
     case 'Choice':
+    case 'Slider':
+    case 'TagFilter':
       return createInput(c, ctx);
     default:
       return { node: el('span') };
@@ -819,6 +986,7 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
   let current = snapshot;
   let currentDrafts = drafts;
   let data = withDrafts(snapshot, drafts);
+  let evalData = evaluateComputed(data, snapshot.computed);
   let signature: string | null = null;
   let syncers: (() => void)[] = [];
   let disposers: (() => void)[] = [];   // 脚本岛的卸载钩子（重建/销毁时必须调）
@@ -841,7 +1009,7 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
 
   const ctx = {
     surfaceId,
-    getData: () => data,
+    getData: () => evalData,
     getDrafts: () => currentDrafts,
     getSnapshot: () => current,
     onDraft,
@@ -861,7 +1029,12 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
     syncers = [];
     const build = (c: Component) => {
       const part = createComponent(c, ctx) as { node: HTMLElement; container?: HTMLElement; sync?: () => void; dispose?: () => void };
+      part.node.dataset.componentId = c.id;
       if (part.sync) syncers.push(part.sync);
+      if (c.visibleWhen) {
+        const rule = c.visibleWhen as VisibleWhenRule;
+        syncers.push(() => { part.node.hidden = !evalVisibleWhen(rule, ctx.getData()); });
+      }
       if (part.dispose) disposers.push(part.dispose);
       if (c.children) {
         const kids = c.children.map((id) => byId.get(id)).filter(Boolean).map(build);
@@ -879,10 +1052,10 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
     for (const c of current.components) {
       if (c.type === 'Table') parts.push('表格');
       else if (c.type === 'Script') parts.push('交互面板');
-      else if (['TextField', 'TextArea', 'Select', 'Choice', 'Checkbox'].includes(c.type)) inputs += 1;
+      else if (INPUT_TYPES.has(c.type || '')) inputs += 1;
       else if (c.type === 'Button') buttons += 1;
     }
-    if (inputs) parts.push(`输入 ×${inputs}`);
+    if (inputs) parts.push(`控件 ×${inputs}`);
     if (buttons) parts.push(`按钮 ×${buttons}`);
     countsSummary = parts.length ? parts.join(' · ') : '查看内容';
   }
@@ -961,7 +1134,7 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
   /* 只有脚本岛/无主字段的冲突需要这块兜底：输入组件自己画冲突条 */
   function renderClashBar() {
     const owned = new Set(current.components
-      .filter((c) => ['TextField', 'TextArea', 'Select', 'Choice', 'Checkbox'].includes(c.type))
+      .filter((c) => INPUT_TYPES.has(c.type || ''))
       .map((c) => c.bind));
     const orphans = (Object.entries(currentDrafts) as [string, { conflict?: { value: any; rev: number } }][])
       .filter(([path, d]) => !!d?.conflict && !owned.has(path)) as [string, { conflict: { value: any; rev: number } }][];
@@ -1045,11 +1218,12 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
     current = next;
     currentDrafts = nextDrafts;
     data = withDrafts(next, nextDrafts);
+    evalData = evaluateComputed(data, next.computed);
     if (JSON.stringify(next.components) !== signature) rebuild();
     syncAll();
   }
 
-  /** 只有草稿变了（用户打字）：只动这一个路径，不重算整份数据 */
+  /** 只有草稿变了（用户打字/拖滑块/点筛选）：更新该路径并即时重算 Reactive DAG */
   function setDrafts(nextDrafts: Record<string, Draft>, path?: string) {
     currentDrafts = nextDrafts;
     if (path) {
@@ -1060,6 +1234,7 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
       // 必须全量重算合并视图,否则 Text/Table/脚本岛继续读到已丢弃的草稿值
       data = withDrafts(current, nextDrafts);
     }
+    evalData = evaluateComputed(data, current.computed);
     syncAll();
   }
 

@@ -119,6 +119,8 @@ export function loadSurfacesFromDb(db: Db): any[] {
     updatedAt: s.updatedAt,
     components: s.components || [],
     data: s.data || {},
+    ...(s.computed ? { computed: s.computed } : {}),
+    ...(s.buildTrace ? { buildTrace: s.buildTrace } : {}),
     fieldRev: s.fieldRev || {},
     history: (hist.get(s.id) || []).sort((a, b) => (a.revision || 0) - (b.revision || 0)),
     status: s.status || 'active',
