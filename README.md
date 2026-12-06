@@ -213,6 +213,7 @@ npm run selfcheck
 | `npm run gate` | `check` + `typecheck` + `build` 完整发布前门禁 |
 | `npm test` | 通过 `scripts/run-tests.mjs` 并发运行全套测试，**强制校验 `skipped=0`** |
 | `npm run selfcheck` | 只读检查当前部署环境与端口状态 |
+| `npm run deploy` | 通过 `scripts/deploy.mjs` 一键门禁、注入版本元信息、备份并部署到生产容器（支持 `--dry-run` / `--with-apk`，失败自动回滚） |
 
 ### 回归测试与 Mock 联调
 
