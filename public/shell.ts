@@ -2,6 +2,7 @@
 import { errorMessage } from './errors.js';
 import { state, els, LS } from './store.js';
 import { api, toast } from './http.js';
+import { notifyDeepComplete } from './notify.js';
 import { pollSurface, stopAllSurfacePolls, syncSessionSurfaces } from './surfaces-client.js';
 import { getDrafts } from './surface-drafts.js';
 import { scrollToBottom } from './layout.js';
@@ -128,12 +129,22 @@ export function trackDeepRun(sessionId: string) {
         els.hintText.textContent = '内容由 AI 生成，请注意核实';
         // 执行完毕: 重载会话,落库的完整消息（含工具卡）替换本地残影
         if (state.sessionId === sessionId && !state.streaming) {
+          const prevCount = state.messages.length;
           state.messages = session.messages || [];
           state.branches = session.branches || {};
           syncSessionSurfaces(surfaces);
           renderMessages();
           scrollToBottom(true);
           loadSessions();
+          const last = state.messages[state.messages.length - 1];
+          if (state.messages.length > prevCount && last?.role === 'assistant') {
+            notifyDeepComplete({
+              title: session.title,
+              body: last.content,
+              sessionId,
+              fromPoll: true,
+            });
+          }
         }
         return;
       }
@@ -142,7 +153,9 @@ export function trackDeepRun(sessionId: string) {
       const tools = session.deepRunning.tools?.length || 0;
       const mm = String(Math.floor(secs / 60));
       const ss = String(secs % 60).padStart(2, '0');
-      els.hintText.textContent = `深度任务执行中 ${mm}:${ss}${tools ? ` · 已用工具×${tools}` : ''}（可锁屏等待）`;
+      els.hintText.textContent = session.deepRunning.recovering
+        ? `服务重启后正在从 Hermes 找回结果 ${mm}:${ss}…`
+        : `深度任务执行中 ${mm}:${ss}${tools ? ` · 已用工具×${tools}` : ''}（可锁屏等待）`;
     } catch {
       /* 网络抖动时下一轮再试 */
     }
@@ -198,6 +211,8 @@ document.addEventListener('visibilitychange', async () => {
       renderMessages();
       if (wasAtBottom) scrollToBottom(true);
       else els.scroll.scrollTop = keepY;
+      const last = next[next.length - 1];
+      if (last?.role === 'assistant') toast('深度任务已完成，已加载最新结果');
     } else {
       // 消息没变、工作台快照可能变了：只把新快照灌进已经挂着的视图
       for (const [surfaceId, view] of state.surfaceViews) {

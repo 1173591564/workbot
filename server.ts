@@ -5,7 +5,7 @@ import path from 'node:path';
 
 import { getConfig, paths } from './lib/config.js';
 import { getSession, flush } from './lib/sessions.js';
-import { surfaces } from './lib/workbench.js';
+import { surfaces, recoverOrphanDeepRuns } from './lib/workbench.js';
 import { handleRequest } from './lib/http-routes.js';
 import type { Req } from './lib/http-util.js';
 
@@ -43,6 +43,11 @@ for (const orphan of surfaces.all()) {
   if (orphan.status === 'active' && !getSession(orphan.sessionId)) {
     await surfaces.archive(orphan.id, 'session-missing');
   }
+}
+// 深度对话重启恢复：把上次进程中断前仍在跑的 Hermes 线程挂到后台只读轮询补回
+const recoveringDeep = recoverOrphanDeepRuns();
+if (recoveringDeep) {
+  console.log(`[deep-recover] 检测到 ${recoveringDeep} 个重启前中断的深度任务，正在后台从 Hermes 补回`);
 }
 
 const server = http.createServer((req, res) => {

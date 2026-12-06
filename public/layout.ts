@@ -48,7 +48,8 @@ export function updateSendState() {
   // 流式期间告诉读屏器「这块在变，先别念」——结束再放开，
   // 否则逐字插播会把整段回答念成噪音
   els.messages.setAttribute('aria-busy', state.streaming ? 'true' : 'false');
-  const has = els.input.value.trim().length > 0 || state.attachments.some((f) => f.fileId && !f.error);
+  const has = els.input.value.trim().length > 0
+    || state.attachments.some((f) => (f.fileId || f.deepInline || f.image || f.textContent) && !f.error && !f.uploading);
   (els.btnSend as HTMLButtonElement).disabled = state.streaming ? false : !has;
   els.btnSend.classList.toggle('stop', state.streaming);
   els.btnSend.title = state.streaming ? '停止生成' : '发送';

@@ -97,15 +97,18 @@ export class HermesError extends Error {
 /**
  * 发一轮深度对话。text 只含本轮新提问；hermes 侧自己接续历史。
  * hermesSessionId: cb-<chatbot会话id>,首轮即创建,后续同 id 续跑。
+ * images: 可选 data:image/... URL 列表，走 Hermes 原生多模态 image_url 块。
  */
 export async function chatDeep({
   text,
+  images,
   hermesSessionId,
   signal,
   emit,
   browserPreview = false,
 }: {
   text: string;
+  images?: string[];
   hermesSessionId: string;
   signal?: AbortSignal;
   emit: (evt: any) => void;
@@ -121,6 +124,16 @@ export async function chatDeep({
       + `同一个当前页面调用 capture_screenshot(path=${JSON.stringify(shot)}, max_dim=${PREVIEW_MAX_EDGE})。`
       + `不要为截图重开或刷新页面。只有截图成功时，在最终回复单独一行原样输出 MEDIA:${shot}。`;
   }
+
+  const validImages = Array.isArray(images)
+    ? images.filter((u) => typeof u === 'string' && /^data:image\/[a-z0-9.+-]+;base64,/i.test(u))
+    : [];
+  const userContent: unknown = validImages.length
+    ? [
+        { type: 'text', text: text || '请查看附带的图片。' },
+        ...validImages.map((url) => ({ type: 'image_url', image_url: { url } })),
+      ]
+    : text;
 
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), REQUEST_TIMEOUT_MS);
@@ -143,7 +156,7 @@ export async function chatDeep({
         model: 'hermes-agent',
         // Hermes expands MEDIA tags in the final JSON, not in ordinary streamed text.
         stream: !browserPreview,
-        messages: [{ role: 'user', content: text }],
+        messages: [{ role: 'user', content: userContent }],
       }),
     });
   } catch (err) {
@@ -295,6 +308,48 @@ export async function chatDeep({
   signal?.removeEventListener('abort', onAbort);
   emit({ type: 'done', usage, finishReason });
   return { content, reasoning, usage, finishReason };
+}
+
+export interface HermesStoredMessage {
+  id?: number | string;
+  role?: string;
+  content?: string | null;
+  reasoning?: string | null;
+  reasoning_content?: string | null;
+  tool_calls?: unknown[] | null;
+  finish_reason?: string | null;
+  timestamp?: number | string | null;
+}
+
+/**
+ * 拉取 Hermes 会话最近的消息（服务重启后孤儿任务恢复用）。
+ * 不抛网络/404 异常，返回 { ok, status, messages } 方便轮询判断。
+ */
+export async function fetchHermesMessages(
+  hermesSessionId: string,
+  limit = 20,
+): Promise<{ ok: boolean; status: number; messages: HermesStoredMessage[] }> {
+  if (!hermesKey()) return { ok: false, status: 0, messages: [] };
+  try {
+    const r = await fetch(
+      `${hermesBase()}/api/sessions/${encodeURIComponent(hermesSessionId)}/messages?limit=${limit}&order=latest`,
+      {
+        headers: { Authorization: `Bearer ${hermesKey()}` },
+        signal: AbortSignal.timeout(6_000),
+      },
+    );
+    if (!r.ok) return { ok: false, status: r.status, messages: [] };
+    let body: { data?: unknown; messages?: unknown } | null = null;
+    try {
+      body = (await r.json()) as { data?: unknown; messages?: unknown } | null;
+    } catch {
+      body = null;
+    }
+    const raw = Array.isArray(body?.data) ? body.data : Array.isArray(body?.messages) ? body.messages : [];
+    return { ok: true, status: r.status, messages: raw as HermesStoredMessage[] };
+  } catch {
+    return { ok: false, status: 0, messages: [] };
+  }
 }
 
 /**

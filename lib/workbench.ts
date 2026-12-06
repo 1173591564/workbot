@@ -6,9 +6,10 @@ import { errorMessage, isAbortError } from './errors.js';
 import type { ServerResponse } from 'node:http';
 import type { ChatSession, ChatNode, ServerEvent, SessionTree, Surface, SurfaceAction } from './types.js';
 import { evictionProtected, addNode, setLeaf, getSession, updateSession, updateNodeContent, flush, findNode } from './sessions.js';
-import { chatDeep } from './hermes.js';
+import { chatDeep, fetchHermesMessages, hermesConfigured, type HermesStoredMessage } from './hermes.js';
 import { SurfaceStore } from './surfaces.js';
 import { paths } from './config.js';
+import { getDb } from './orm/index.js';
 import { splitArtifact } from '../public/artifact-contract.js';
 import { splitSurface } from '../public/surface-contract.js';
 import { SURFACE_HINT_PATCH } from './surface-hints.js';
@@ -23,6 +24,7 @@ export interface DeepRun {
   sessionId?: string;
   surfaceId?: string;
   actionId?: string;
+  recovering?: boolean;
   content?: string;
   reasoning?: string;
   tools?: { tool: string; label: string; status: string }[];
@@ -112,7 +114,11 @@ export function buildDeepPrompt(session: SessionTree, userNode: ChatNode | null,
   const lines = path.slice(-8).map((n) => {
     const who = n.role === 'user' ? '用户' : '助手';
     const bodyText = String(n.content || '').replace(/\s+/g, ' ').slice(0, 400);
-    return `${who}: ${bodyText}`;
+    const fileNames = Array.isArray(n.files)
+      ? (n.files as { name?: string }[]).map((f) => f?.name).filter(Boolean)
+      : [];
+    const suffix = fileNames.length ? `（附：${fileNames.slice(0, 4).join('、')}）` : '';
+    return `${who}: ${bodyText}${suffix}`;
   });
   return [
     '（背景：以下是这次对话此前在快速模式下的问答摘要，仅供你了解上下文，不需要回应）',
@@ -289,10 +295,12 @@ export function openSse(res: ServerResponse) {
  *   - 客户端断开只影响 send，执行与落库照常
  *   - surface 给定时是动作轮：只接受补丁；否则是聊天轮：可以新开一个工作台
  */
-export async function runDeepTurn({ session, userNode, prompt, browserPreview = false, send = () => {}, signal, surface = null }: {
+export async function runDeepTurn({ session, userNode, prompt, images, textFiles, browserPreview = false, send = () => {}, signal, surface = null }: {
   session: SessionTree;
   userNode: ChatNode | null;
   prompt: string;
+  images?: string[];
+  textFiles?: { name: string; text: string }[];
   browserPreview?: boolean;
   send?: (payload: ServerEvent) => void;
   signal?: AbortSignal;
@@ -307,7 +315,10 @@ export async function runDeepTurn({ session, userNode, prompt, browserPreview = 
   // 回退后的第一轮要把压缩摘要播种进新线程——必须在清掉 deepSeedPending 之前判断
   const startGen = session.hermesGen || 0;
   const firstDeep = !session.hermesId;
-  const seeded = buildDeepPrompt(session, userNode, prompt, firstDeep || !!session.deepSeedPending);
+  const attachmentText = textFiles?.length
+    ? '\n\n' + textFiles.map((f) => `<attachment name=${JSON.stringify(f.name)}>\n${f.text}\n</attachment>`).join('\n\n')
+    : '';
+  const seeded = buildDeepPrompt(session, userNode, prompt + attachmentText, firstDeep || !!session.deepSeedPending);
   const hermesIdForRun = session.hermesId || `cb-${sessionId}`;
   // 绑定/播种标记只在流真正启动后落库——连接级失败时 hermes 线程根本不存在,
   // 提前落库会让重试不再播种：新线程从零上下文开局,播种设计在恰恰最需要
@@ -361,9 +372,23 @@ export async function runDeepTurn({ session, userNode, prompt, browserPreview = 
     }
   };
 
+  // 普通深度聊天轮（非工作台动作）在 meta 表落一条在途登记：
+  // 进程意外重启时启动期可按 hermesId 从 Hermes 拉回已完成的回答，不再留下孤儿。
+  const trackInflight = !surface && !!userNode;
+  if (trackInflight && userNode) {
+    saveInflightDeep({
+      sessionId,
+      hermesId: hermesIdForRun,
+      hermesGen: startGen,
+      userNodeId: userNode.id,
+      startedAt: run.startedAt,
+    });
+  }
+
   try {
     result = await chatDeep({
       text: seeded,
+      images,
       hermesSessionId: hermesIdForRun,
       browserPreview,
       signal,
@@ -506,6 +531,7 @@ export async function runDeepTurn({ session, userNode, prompt, browserPreview = 
 
   return out;
   } finally {
+    if (!surface) clearInflightDeep(sessionId);
     // 按引用释放：如果队列已经取走并换成新锁，这里对不上，绝不能误删
     finishDeepRun(sessionId, lock);
   }
@@ -617,5 +643,233 @@ export async function pumpSurfaceQueue(sessionId: string): Promise<void> {
     // runDeepTurn 正常结束已经按同一引用释放并 kick 队列；没跑到才由这里兜底
     if (releaseDeepRun(sessionId, lock)) void pumpSurfaceQueue(sessionId);
   }
+}
+
+/* ---------------- 服务重启 mid-run 孤儿深度任务恢复 ---------------- */
+
+const INFLIGHT_PREFIX = 'inflight_deep:';
+
+export interface InflightDeepRecord {
+  sessionId: string;
+  hermesId: string;
+  hermesGen: number;
+  userNodeId: string;
+  startedAt: number;
+}
+
+function saveInflightDeep(rec: InflightDeepRecord): void {
+  try {
+    getDb().upsert('meta', { key: `${INFLIGHT_PREFIX}${rec.sessionId}`, value: JSON.stringify(rec) });
+  } catch (err) {
+    console.warn('[deep-recover] 写入在途记录失败：', errorMessage(err));
+  }
+}
+
+export function clearInflightDeep(sessionId: string): void {
+  try {
+    getDb().delete('meta', { key: `${INFLIGHT_PREFIX}${sessionId}` });
+  } catch {
+    /* ignore */
+  }
+}
+
+function listInflightDeep(): InflightDeepRecord[] {
+  const out: InflightDeepRecord[] = [];
+  try {
+    for (const row of getDb().all('meta')) {
+      const key = typeof row.key === 'string' ? row.key : '';
+      if (!key.startsWith(INFLIGHT_PREFIX)) continue;
+      const parsed = parseJson(typeof row.value === 'string' ? row.value : '');
+      if (
+        isPlainObject(parsed)
+        && typeof parsed.sessionId === 'string'
+        && typeof parsed.hermesId === 'string'
+        && typeof parsed.userNodeId === 'string'
+        && typeof parsed.startedAt === 'number'
+      ) {
+        out.push({
+          sessionId: parsed.sessionId,
+          hermesId: parsed.hermesId,
+          hermesGen: typeof parsed.hermesGen === 'number' ? parsed.hermesGen : 0,
+          userNodeId: parsed.userNodeId,
+          startedAt: parsed.startedAt,
+        });
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+  return out;
+}
+
+/**
+ * 从 Hermes `/api/sessions/:id/messages` 列表里识别「本轮已结束的最终助手回复」。
+ * Hermes 末尾常附带 `role: "session_meta"` 元数据行且 `timestamp` 为浮点秒，需一并兼容。
+ */
+export function extractRecoveredReply(
+  messages: HermesStoredMessage[],
+  startedAt: number,
+): { done: false } | { done: true; content: string; reasoning: string } {
+  const visible = messages.filter((m) => m && m.role && m.role !== 'session_meta' && m.role !== 'system');
+  let lastUserIdx = -1;
+  for (let i = visible.length - 1; i >= 0; i--) {
+    if (visible[i].role === 'user') {
+      lastUserIdx = i;
+      break;
+    }
+  }
+  if (lastUserIdx < 0) return { done: false };
+  const tail = visible.slice(lastUserIdx + 1);
+  if (!tail.length) return { done: false };
+  const last = tail[tail.length - 1];
+  if (last.role !== 'assistant') return { done: false };
+  if (Array.isArray(last.tool_calls) && last.tool_calls.length > 0) return { done: false };
+  if (last.finish_reason === 'tool_calls') return { done: false };
+
+  const rawTs = typeof last.timestamp === 'number'
+    ? last.timestamp
+    : typeof last.timestamp === 'string'
+      ? Number(last.timestamp)
+      : NaN;
+  const tsMs = Number.isFinite(rawTs) && rawTs > 0 ? (rawTs < 1e12 ? rawTs * 1000 : rawTs) : 0;
+  // 防止把上一轮历史回答误判成本轮：留 15 秒时钟漂移缓冲
+  if (tsMs > 0 && tsMs < startedAt - 15_000) return { done: false };
+
+  const content = typeof last.content === 'string' ? last.content : '';
+  if (!content.trim()) return { done: false };
+  const reasoning = typeof last.reasoning_content === 'string'
+    ? last.reasoning_content
+    : typeof last.reasoning === 'string'
+      ? last.reasoning
+      : '';
+  return { done: true, content, reasoning };
+}
+
+async function persistRecoveredAssistant(rec: InflightDeepRecord, content: string, reasoning: string): Promise<boolean> {
+  const session = getSession(rec.sessionId);
+  if (!session || (session.hermesGen || 0) !== rec.hermesGen || session.leafId !== rec.userNodeId) {
+    return false;
+  }
+  const userNode = findNode(session, rec.userNodeId);
+  if (!userNode) return false;
+
+  if (!session.hermesId) updateSession(rec.sessionId, { hermesId: rec.hermesId });
+  if (session.deepSeedPending) updateSession(rec.sessionId, { deepSeedPending: false });
+
+  const artifact = splitArtifact(content);
+  let visible = artifact?.content ?? content;
+  let artifactHtml = artifact?.html;
+  const split = splitSurface(visible);
+  const parsed = split && !split.error ? parseJson(split.json) : undefined;
+  if (split) {
+    visible = split.content;
+    if (parsed !== undefined) {
+      const leftover = splitArtifact(visible);
+      if (leftover) {
+        visible = leftover.content;
+        artifactHtml = undefined;
+      }
+    }
+  }
+
+  const assistantNode = addNode(rec.sessionId, {
+    parentId: userNode.id,
+    role: 'assistant',
+    deep: true,
+    content: visible,
+    artifactHtml,
+    reasoning: reasoning || undefined,
+    model: session.model,
+  });
+  setLeaf(rec.sessionId, assistantNode?.id || userNode.id);
+
+  let surfaceHandled = false;
+  if (parsed !== undefined && assistantNode && !(isPlainObject(parsed) && isPlainObject(parsed.patch))) {
+    flush();
+    try {
+      await surfaces.create({
+        sessionId: rec.sessionId,
+        anchorNodeId: assistantNode.id,
+        surface: parsed,
+        hermesGen: session.hermesGen || 0,
+      });
+      surfaceHandled = true;
+    } catch (err) {
+      console.warn(`[deep-recover] 恢复的工作台未通过校验（${rec.sessionId}）：`, errorMessage(err));
+    }
+  }
+
+  if (!visible.trim() && parsed !== undefined && assistantNode) {
+    visible = surfaceHandled ? '（已生成工作台）' : '（工作台未生成）';
+    updateNodeContent(rec.sessionId, assistantNode.id, visible);
+  }
+  return true;
+}
+
+/**
+ * 服务启动时扫描中断前遗留的在途深度对话，挂起后台只读轮询（绝不重发提问），
+ * 等 Hermes 侧跑完后把完整结果（含工作台/表单）补回落库。
+ */
+export function recoverOrphanDeepRuns(): number {
+  const pending = listInflightDeep();
+  if (!pending.length) return 0;
+
+  const pollMs = Math.max(50, Number(process.env.DEEP_RECOVER_POLL_MS) || 3000);
+  const maxMs = Math.max(500, Number(process.env.DEEP_RECOVER_MAX_MS) || 300_000);
+  let started = 0;
+
+  for (const rec of pending) {
+    const session = getSession(rec.sessionId);
+    if (
+      !hermesConfigured()
+      || !session
+      || (session.hermesGen || 0) !== rec.hermesGen
+      || session.leafId !== rec.userNodeId
+      || deepRuns.has(rec.sessionId)
+    ) {
+      clearInflightDeep(rec.sessionId);
+      continue;
+    }
+
+    const lock = beginDeepRun(rec.sessionId, { startedAt: rec.startedAt, recovering: true });
+    started += 1;
+
+    void (async () => {
+      const startAt = Date.now();
+      let miss404 = 0;
+      try {
+        while (Date.now() - startAt <= maxMs) {
+          const live = getSession(rec.sessionId);
+          if (!live || (live.hermesGen || 0) !== rec.hermesGen || live.leafId !== rec.userNodeId) {
+            return;
+          }
+          const fetched = await fetchHermesMessages(rec.hermesId);
+          if (fetched.status === 404) {
+            miss404 += 1;
+            if (miss404 >= 3) {
+              console.warn(`[deep-recover] Hermes 中无会话 ${rec.hermesId}，结束恢复`);
+              return;
+            }
+          } else if (fetched.ok) {
+            miss404 = 0;
+            const reply = extractRecoveredReply(fetched.messages, rec.startedAt);
+            if (reply.done) {
+              const saved = await persistRecoveredAssistant(rec, reply.content, reply.reasoning);
+              if (saved) console.log(`[deep-recover] 已从 Hermes 补回会话 ${rec.sessionId} 的中断回答`);
+              return;
+            }
+          }
+          await new Promise((r) => setTimeout(r, pollMs));
+        }
+        console.warn(`[deep-recover] 会话 ${rec.sessionId} 恢复超时，释放锁`);
+      } catch (err) {
+        console.warn(`[deep-recover] 恢复异常（${rec.sessionId}）：`, errorMessage(err));
+      } finally {
+        clearInflightDeep(rec.sessionId);
+        finishDeepRun(rec.sessionId, lock);
+      }
+    })();
+  }
+  return started;
 }
 
