@@ -97,6 +97,12 @@ const commit = gitText(['rev-parse', '--short=7', 'HEAD']);
 if (!/^[0-9a-f]{7,12}$/i.test(commit)) fail(`无效的 git commit：${commit}`);
 
 if (!SKIP_GATE) {
+  // 清掉增量缓存，避免切分支删除 gitignored 产物后 tsc 误判跳过发射
+  try {
+    fs.rmSync(path.join(ROOT, 'tsconfig.tsbuildinfo'), { force: true });
+  } catch {
+    /* ignore */
+  }
   console.log('→ 运行发布门禁（npm run gate）...');
   const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
   const gate = spawnSync(npmCmd, ['run', 'gate'], {
