@@ -116,6 +116,15 @@ export interface SseSurfaceTraceEvt {
   item: SurfaceTraceItem;
 }
 
+export interface UiBrief {
+  title: string;
+  goal: string;
+  ambiguities?: string[];
+  data: Record<string, unknown>;
+  preferredActions?: { action: string; label: string; scope?: 'ui_only' | 'research' }[];
+  patchMode?: boolean;
+}
+
 export interface SseSurfaceEndEvt {
   type: 'surface_end';
   streamId: string;
@@ -126,6 +135,8 @@ export interface SseSurfaceEndEvt {
   changedPaths?: string[];
   trace?: SurfaceTraceItem[];
   error?: string;
+  /** GUI Synthesizer 失败时保留的锚点消息 id，前端可一键重试而不重跑 Hermes */
+  retryNodeId?: string;
 }
 
 export type ServerEvent =

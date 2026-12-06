@@ -500,6 +500,10 @@ export function normalizeComponent(raw: unknown): { id: string; type: string; [k
         if (!['primary', 'secondary', 'danger'].includes(raw.variant)) return null;
         c.variant = raw.variant;
       }
+      if (raw.scope !== undefined) {
+        if (raw.scope !== 'ui_only' && raw.scope !== 'research') return null;
+        c.scope = raw.scope;
+      }
       return c;
     }
     case 'Script': {

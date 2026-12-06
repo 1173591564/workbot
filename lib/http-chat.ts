@@ -29,8 +29,11 @@ import {
 } from '../public/artifact-contract.js';
 import {
   ARTIFACT_HINT,
+  GENUI_V2_ENABLED,
   WORKBENCH_ENABLED,
+  SURFACE_HINT_BRIEF,
   SURFACE_HINT_HAS,
+  SURFACE_HINT_HAS_V2,
   SURFACE_HINT_OPEN,
   SURFACE_HINT_OPEN_SCRIPTS,
 } from './surface-hints.js';
@@ -363,20 +366,24 @@ export async function handleChat(req: Req, res: Res, { pathname, method }: Route
 
     if (deep) {
       // 深度轮：占锁 → hermes → 落库 → 放锁，全部交给 runDeepTurn（与工作台动作共用）。
-      // 提示词：还没有活跃工作台就直接给协议；已经有了先提醒「别重画、别打补丁」再给协议。
+      // GENUI_V2 默认开启双 Agent 分工：Hermes 只收轻量 ui-brief 契约，画界面交给下游 GUI Synthesizer。
       const active = surfaces.bySession(session.id).find((s) => s.status === 'active');
-      // 脚本岛是随请求可关的（输入框旁的「交互应用」开关）：关掉后模型根本学不到
-      // 这个协议——提示词层控制，已存在的岛照常渲染。缺省开。
-      const openHint = body.scripts === false ? SURFACE_HINT_OPEN : SURFACE_HINT_OPEN + SURFACE_HINT_OPEN_SCRIPTS;
-      const hint = !WORKBENCH_ENABLED ? ARTIFACT_HINT : active ? SURFACE_HINT_HAS + openHint : openHint;
+      const allowScripts = body.scripts !== false;
+      const openHint = GENUI_V2_ENABLED
+        ? SURFACE_HINT_BRIEF
+        : (allowScripts ? SURFACE_HINT_OPEN + SURFACE_HINT_OPEN_SCRIPTS : SURFACE_HINT_OPEN);
+      const hasHint = GENUI_V2_ENABLED ? SURFACE_HINT_HAS_V2 : SURFACE_HINT_HAS;
+      const hint = !WORKBENCH_ENABLED ? ARTIFACT_HINT : active ? hasHint + openHint : openHint;
       try {
         await runDeepTurn({
           session,
           userNode,
           prompt: userDisplayText + hint,
+          rawUserPrompt: userDisplayText,
           images: deepImages.length ? deepImages : undefined,
           textFiles: deepTextFiles.length ? deepTextFiles : undefined,
           browserPreview,
+          allowScripts,
           send: trySend,
           signal: abort.signal,
         });

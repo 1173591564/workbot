@@ -18,6 +18,8 @@ import {
   pumpSurfaceQueue,
   surfaceRunning,
   openSse,
+  getPendingBrief,
+  retrySurfaceFromBrief,
 } from './workbench.js';
 import {
   json,
@@ -27,6 +29,28 @@ import type { Req, Res, RouteCtx } from './http-util.js';
 
 
 export async function handleSurfaces(req: Req, res: Res, { pathname, method }: RouteCtx) {
+  /* ---------- 工作台独立重试（复用已落盘 ui-brief，不重跑 Hermes） ---------- */
+  if (pathname === '/api/surfaces/retry') {
+    if (method !== 'POST') throw new UserError('方法不允许', 405);
+    const body = await readJsonBody(req);
+    const nodeId = typeof body?.nodeId === 'string' ? body.nodeId.trim() : '';
+    if (!nodeId || !/^[\w-]+$/.test(nodeId)) throw new UserError('缺少有效的 nodeId', 400);
+    const rec = getPendingBrief(nodeId);
+    if (!rec) throw new SurfaceError(404, '找不到可重试的工作台简报（可能已完成或已过期）');
+    if (deepRuns.has(rec.sessionId)) throw new SurfaceError(409, '该会话当前有深度任务在执行，请稍后再试');
+
+    const lock = beginDeepRun(rec.sessionId, { startedAt: Date.now() });
+    const sse = openSse(res);
+    try {
+      await retrySurfaceFromBrief(nodeId, sse.send);
+    } finally {
+      sse.close();
+      if (releaseDeepRun(rec.sessionId, lock)) void pumpSurfaceQueue(rec.sessionId);
+    }
+    res.end();
+    return true;
+  }
+
   /* ---------- 工作台：快照查询与动作 ---------- */
   const surfaceMatch = pathname.match(/^\/api\/surfaces\/(sf-[0-9a-f]{16})(\/actions)?$/);
   if (surfaceMatch) {

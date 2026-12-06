@@ -938,6 +938,7 @@ interface ViewOptions {
   onDraft: (path: string, value: unknown) => void;
   onResolve: (path: string, choice: 'server' | 'mine') => void;
   onAction: (button: Component) => void;
+  onRetry?: (nodeId: string) => void;
   isBusy?: () => boolean;
   streaming?: boolean;
 }
@@ -954,7 +955,7 @@ function setPathCreatingLocal(rootObj: Record<string, any>, path: string, value:
   cur[keys[keys.length - 1]] = value;
 }
 
-export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onAction, isBusy, streaming = false }: ViewOptions) {
+export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onAction, onRetry, isBusy, streaming = false }: ViewOptions) {
   let currentId = snapshot.surfaceId;
   const root = el('section', 'surface');
   root.dataset.surfaceId = currentId;
@@ -1008,13 +1009,20 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
   status.append(statusIcon, statusText);
   status.setAttribute('role', 'status');
   status.hidden = true;
+  /* GUI Synthesizer 独立失败兜底条：保留 Hermes 调研正文，一键重编译工作台 */
+  const retryBar = el('div', 'surface-retry-bar');
+  const retryBtn = el('button', 's-btn v-primary surface-retry-btn', '重新生成工作台');
+  retryBtn.type = 'button';
+  const retryHint = el('span', 'surface-retry-hint', '复用已拉取的调研数据，无需重跑深度搜索');
+  retryBar.append(retryBtn, retryHint);
+  retryBar.hidden = true;
   const foot = el('p', 'surface-foot');
   foot.append(icon('info'), el('span', '', '由 AI 实时装配 · 按钮只请求服务端执行，不会替你对外提交'));
   const compact = el('button', 'surface-compact');
   compact.type = 'button';
   const compactText = el('span', 'surface-compact-text');
   compact.append(compactText, icon('expand', 'is-end'));
-  root.append(head, compact, banner, traceBox, body, clashBar, consentBar, status, foot);
+  root.append(head, compact, banner, traceBox, body, clashBar, consentBar, status, retryBar, foot);
 
   let current = snapshot;
   let currentDrafts = drafts;
@@ -1044,7 +1052,16 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
   let consentNote = '';                             // 队列溢出等提示
   let progress: string | null = null;
   let flash: { text: string; err: boolean } | null = null;
+  let retryNodeId: string | null = null;
   let countsSummary = '';
+
+  retryBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (!retryNodeId || building) return;
+    const id = retryNodeId;
+    retryBtn.disabled = true;
+    onRetry?.(id);
+  });
 
   // 脚本岛的消息都进 window：每个视图只挂一个共享监听器，按 iframe 分发给各岛。
   // 岛handler自己校验 e.source；frame 不连了自我注销（见 createScriptIsland）
@@ -1332,9 +1349,43 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
     }
   }
 
+  function resetForStream(nextId: string, nextTitle?: string) {
+    for (const dispose of disposers) { try { dispose(); } catch { /* ignore */ } }
+    disposers = [];
+    syncers = [];
+    mountedParts.clear();
+    slotSkeletons.clear();
+    orphanNodes.clear();
+    if (expandedSurfaceId === currentId) expandedSurfaceId = nextId;
+    currentId = nextId;
+    root.dataset.surfaceId = nextId;
+    current = {
+      ...current,
+      surfaceId: nextId,
+      title: nextTitle || current.title || '正在构建工作台…',
+      components: [],
+      data: {},
+      computed: null,
+    };
+    data = {};
+    evalData = {};
+    signature = null;
+    building = true;
+    traceItems = [];
+    traceOpen = true;
+    flash = null;
+    retryNodeId = null;
+    retryBar.hidden = true;
+    retryBtn.disabled = false;
+    root.classList.remove('is-retry-pending');
+    rebuild();
+    renderTrace();
+    renderChrome();
+  }
+
   function finalizeStream(
     finalSnapshot: Snapshot | null,
-    opts: { ok: boolean; error?: string; trace?: TraceItem[]; drafts?: Record<string, Draft>; changedComponentIds?: string[]; changedPaths?: string[] },
+    opts: { ok: boolean; error?: string; trace?: TraceItem[]; drafts?: Record<string, Draft>; changedComponentIds?: string[]; changedPaths?: string[]; retryNodeId?: string },
   ) {
     for (const skel of slotSkeletons.values()) skel.remove();
     slotSkeletons.clear();
@@ -1344,6 +1395,10 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
     if (Array.isArray(opts.trace)) traceItems = opts.trace.map((t) => ({ ...t }));
 
     if (opts.ok && finalSnapshot) {
+      retryNodeId = null;
+      retryBar.hidden = true;
+      retryBtn.disabled = false;
+      root.classList.remove('is-retry-pending');
       if (finalSnapshot.surfaceId && finalSnapshot.surfaceId !== currentId) {
         if (expandedSurfaceId === currentId) expandedSurfaceId = finalSnapshot.surfaceId;
         currentId = finalSnapshot.surfaceId;
@@ -1353,6 +1408,10 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
       highlightUpdated(opts.changedComponentIds, opts.changedPaths);
     } else {
       flash = { text: opts.error || '工作台构建未完成', err: true };
+      retryNodeId = opts.retryNodeId || null;
+      retryBar.hidden = !retryNodeId;
+      retryBtn.disabled = false;
+      root.classList.toggle('is-retry-pending', !!retryNodeId);
       renderTrace();
       renderChrome();
     }
@@ -1480,7 +1539,9 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
     const draftCount = Object.keys(currentDrafts).length;
     meta.textContent = building
       ? `构建中 · ${current.components.length} 组件`
-      : `v${current.revision}${draftCount ? ` · ${draftCount} 处未提交` : ''}`;
+      : retryNodeId
+        ? '待重试'
+        : `v${current.revision}${draftCount ? ` · ${draftCount} 处未提交` : ''}`;
     banner.hidden = !archived;
     if (archived) {
       bannerText.textContent = current.archivedReason === 'session-missing'
@@ -1699,6 +1760,7 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
     isExpanded: () => expanded,
     applyStreamOp,
     pushTrace,
+    resetForStream,
     finalizeStream,
     highlightUpdated,
     setProgress(text: string | null) {

@@ -8,6 +8,7 @@ import { notifyDeepComplete, requestNotifyPermissionOnce } from './notify.js';
 import { capturePhoto, inShell } from './native.js';
 import {
   syncSessionSurfaces,
+  syncPendingBriefs,
   applySnapshot,
   mountSurface,
   stopAllSurfacePolls,
@@ -911,7 +912,7 @@ export async function refreshSession({ minCount = 0 } = {}) {
   const owner = state.streamToken;
   if (!sessionId) return;
   try {
-    const { session, surfaces } = await api(`/api/sessions/${sessionId}`);
+    const { session, surfaces, pendingBriefs } = await api(`/api/sessions/${sessionId}`);
     if (state.sessionId !== sessionId || state.streamToken !== owner) return;
     const msgs = session.messages || [];
     // 服务端还没写完时拉到的可能比本地少，这种情况直接放弃这次重画
@@ -919,6 +920,7 @@ export async function refreshSession({ minCount = 0 } = {}) {
     state.messages = msgs;
     state.branches = session.branches || {};
     syncSessionSurfaces(surfaces);
+    syncPendingBriefs(pendingBriefs);
     renderMessages();
     // 这一份已经是我们自己拉到的真相：重设基线，别把自己的改动报成「另一台设备」
     hooks.sessionBaseline();
