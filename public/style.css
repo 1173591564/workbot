@@ -543,6 +543,9 @@ button { cursor: pointer; background: none; border: 0; padding: 0; }
 }
 @keyframes rise { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: none; } }
 .msg { animation: rise .26s ease; }
+/* 含展开工作台的消息禁止 transform 动画——transform 会建立 containing block，把 position:fixed 工作台困在聊天列里 */
+.msg.has-expanded-surface,
+.msg:has(.surface.is-expanded) { animation: none; transform: none; }
 
 /* 消息骨架：助手带品牌头像，用户气泡靠右 */
 .msg.assistant { display: flex; gap: 12px; }
@@ -2597,6 +2600,111 @@ html[data-theme="dark"] .s-btn.v-primary { color: #1a1710; }
 }
 .s-bar.tone-ok .s-bar-fill { background: var(--ok); }
 .s-bar.tone-warn .s-bar-fill { background: var(--err); }
+
+/* ============ Generative UI v2: Live Build Trace 与渐进生长画布 ============ */
+.surface-trace {
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--line-soft);
+  background: var(--surface-2);
+}
+.surface-trace-toggle {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 2px 0;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.surface.is-building .surface-trace-toggle { cursor: default; }
+.surface-trace-summary { font-weight: 500; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.surface-trace-hint { margin-left: auto; flex: 0 0 auto; font-size: 11.5px; color: var(--text-dim); }
+.is-trace-ico { width: 14px; height: 14px; flex: 0 0 auto; color: var(--accent); }
+.is-trace-ico.is-ok { color: var(--ok); }
+.is-trace-ico.is-warn { color: var(--err); }
+.is-trace-ico.is-spin svg,
+.s-trace-row.is-running .s-trace-dot svg { animation: wb-spin .9s linear infinite; }
+
+.surface-trace-list {
+  list-style: none;
+  margin: 6px 0 2px;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.s-trace-row {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-dim);
+}
+.s-trace-row.is-running { color: var(--text); }
+.s-trace-row.is-warn { color: var(--err); }
+.s-trace-dot { width: 13px; height: 13px; flex: 0 0 auto; display: inline-flex; align-items: center; transform: translateY(2px); }
+.s-trace-row.is-running .s-trace-dot { color: var(--accent); }
+.s-trace-row.is-done .s-trace-dot { color: var(--ok); }
+.s-trace-row.is-warn .s-trace-dot { color: var(--err); }
+.s-trace-label { font-weight: 500; flex: 0 0 auto; }
+.s-trace-detail { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; opacity: .85; }
+.s-trace-ms { margin-left: auto; flex: 0 0 auto; font-size: 11px; font-variant-numeric: tabular-nums; opacity: .7; }
+
+.surface.is-building .surface-compact {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+/* 内联收起态：完工后藏掉轨迹（保持紧凑入口卡），构建中展示精简步骤列表并隐藏空骨架占位体 */
+.surface:not(.is-expanded):not(.is-building) .surface-trace { display: none; }
+.surface:not(.is-expanded).is-building .surface-trace-toggle { display: none; }
+.surface:not(.is-expanded).is-building .surface-trace { border-bottom: none; padding-top: 6px; padding-bottom: 10px; }
+.surface:not(.is-expanded).is-building .surface-body { display: none; }
+
+.s-slot-skeleton {
+  height: 54px;
+  width: 100%;
+  border-radius: 9px;
+  border: 1px dashed var(--line);
+  background: linear-gradient(90deg, var(--surface-2) 25%, var(--line-soft) 50%, var(--surface-2) 75%);
+  background-size: 200% 100%;
+  animation: wb-shimmer 1.3s ease-in-out infinite;
+}
+.s-slot-skeleton.is-root { height: 128px; }
+
+.s-entering {
+  animation: wb-enter .28s ease-out both;
+}
+.s-updated {
+  animation: wb-updated 1.3s ease-out both;
+}
+
+@keyframes wb-spin {
+  to { transform: rotate(360deg); }
+}
+@keyframes wb-shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+@keyframes wb-enter {
+  0% { opacity: 0; transform: translateY(6px); box-shadow: 0 0 0 2px var(--accent-soft); }
+  100% { opacity: 1; transform: translateY(0); box-shadow: 0 0 0 0 transparent; }
+}
+@keyframes wb-updated {
+  0% { box-shadow: 0 0 0 2px var(--accent); background-color: var(--accent-soft); }
+  100% { box-shadow: 0 0 0 0 transparent; }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .s-bar-fill, .s-tag { transition: none; }
+  .is-trace-ico.is-spin svg,
+  .s-trace-row.is-running .s-trace-dot svg,
+  .s-slot-skeleton,
+  .s-entering,
+  .s-updated { animation: none; }
 }

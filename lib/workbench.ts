@@ -13,6 +13,7 @@ import { getDb } from './orm/index.js';
 import { splitArtifact } from '../public/artifact-contract.js';
 import { splitSurface } from '../public/surface-contract.js';
 import { SURFACE_HINT_PATCH } from './surface-hints.js';
+import { StreamingFenceSplitter, SurfaceStreamCompiler } from './surface-compiler.js';
 
 // 深度任务运行登记表: sessionId -> { startedAt, surfaceId?, actionId? }
 // 关键语义: 深度执行与客户端连接解耦——手机锁屏/断网只是观众离席,
@@ -332,17 +333,41 @@ export async function runDeepTurn({ session, userNode, prompt, images, textFiles
   };
 
   let content = '';
+  let proseContent = '';
   let reasoning = '';
   let streamError: { message?: string; aborted?: boolean; patch?: any } | null = null;
   let result = null;
   const toolLog: { key: string; tool: string; label: string; status: string; ts: number; ms?: number }[] = [];   // 前端工具卡的持久化摘要
 
+  let streamCompiler: SurfaceStreamCompiler | null = null;
+  const fenceSplitter = new StreamingFenceSplitter({
+    onProse: (piece) => {
+      proseContent += piece;
+      run.content = proseContent;
+      send({ type: 'content', text: piece });
+    },
+    onFenceStart: () => {
+      streamCompiler = new SurfaceStreamCompiler({
+        mode: surface ? 'patch' : 'create',
+        baseSurface: surface,
+        surfaceId: surface?.id,
+        emit: (se) => send(se),
+      });
+      streamCompiler.start();
+    },
+    onFenceChunk: (chunk) => {
+      streamCompiler?.feed(chunk);
+    },
+    onFenceEnd: () => {
+      /* 终态落库后统一发 surface_end，确保携带持久化后的真实 surfaceId */
+    },
+  });
+
   const emitFn = (evt: any) => {
     persistBinding();   // 任何流事件都证明 hermes 已接受请求
     if (evt.type === 'content') {
       content += evt.text;
-      run.content = content;
-      send({ type: 'content', text: evt.text });
+      fenceSplitter.feed(evt.text);
     } else if (evt.type === 'reasoning') {
       reasoning += evt.text;
       run.reasoning = reasoning;
@@ -394,10 +419,21 @@ export async function runDeepTurn({ session, userNode, prompt, images, textFiles
       signal,
       emit: emitFn,
     });
+    fenceSplitter.flush();
     persistBinding();   // 空流边缘：成功完成本身也证明线程存在
     send({ type: 'done', usage: result.usage, finishReason: result.finishReason });
   } catch (err) {
+    fenceSplitter.flush();
     streamError = err;
+    if (streamCompiler) {
+      send({
+        type: 'surface_end',
+        streamId: streamCompiler.streamId,
+        ok: false,
+        error: errorMessage(err, '流式工作台构建中断'),
+        trace: streamCompiler.getTrace(),
+      });
+    }
     send({ type: 'error', message: errorMessage(err), aborted: isAbortError(err) });
   }
 
@@ -417,6 +453,9 @@ export async function runDeepTurn({ session, userNode, prompt, images, textFiles
   // 若在异步执行期间会话被删除或被回退换代，禁止把旧代际结果落库
   const liveSession = getSession(sessionId);
   if (!liveSession || (liveSession.hermesGen || 0) !== startGen) {
+    if (streamCompiler && !streamError) {
+      send({ type: 'surface_end', streamId: streamCompiler.streamId, ok: false, error: '会话已变更' });
+    }
     send({ type: 'end', assistantId: null });
     return out;
   }
@@ -425,12 +464,14 @@ export async function runDeepTurn({ session, userNode, prompt, images, textFiles
   // setLeaf 必须在 send 之前完成——客户端中途断开时 send 会抛，
   // 一旦跳过 setLeaf，会话就会停在「有节点但 leafId 为空」的坏状态。
   // 中止时 content 里已经有部分文字，也要落库（aborted 只表示没说完）。
-  const abortedWithText = !!streamError?.aborted && content.trim().length > 0;
-  if ((!streamError || abortedWithText) && content.trim() && userNode) {
-    const artifact = !streamError ? splitArtifact(content) : null;
-    let visible = artifact?.content ?? content;
+  const hasStreamSurface = !streamError && !!streamCompiler;
+  const abortedWithText = !!streamError?.aborted && proseContent.trim().length > 0;
+  if (((!streamError || abortedWithText) && (proseContent.trim() || content.trim())) && userNode) {
+    const rawVisible = hasStreamSurface ? proseContent.trim() : (streamError ? proseContent : content);
+    const artifact = !streamError && !hasStreamSurface ? splitArtifact(rawVisible) : null;
+    let visible = artifact?.content ?? rawVisible;
     let artifactHtml = artifact?.html;
-    const split = !streamError ? splitSurface(visible) : null;
+    const split = !streamError && !hasStreamSurface ? splitSurface(visible) : null;
     const parsed = split && !split.error ? parseJson(split.json) : undefined;
     if (split) {
       visible = split.content;
@@ -466,7 +507,72 @@ export async function runDeepTurn({ session, userNode, prompt, images, textFiles
     out.artifactHtml = artifactHtml;
 
     let surfaceHandled = false;   // 这一轮真的开出/更新了工作台（围栏里是补丁时不算）
-    if (parsed !== undefined) {
+    let surfaceAttempted = parsed !== undefined;
+    if (hasStreamSurface && streamCompiler && assistantNode) {
+      surfaceAttempted = true;
+      flush();
+      const compiled = streamCompiler.finalize();
+      if (compiled.mode === 'patch' && surface) {
+        if (!compiled.ok || !compiled.patch) {
+          const why = compiled.errors.join('；') || '流式工作台补丁无效';
+          out.surfaceResult = { ok: false, error: why };
+          send({ type: 'surface_end', streamId: streamCompiler.streamId, ok: false, error: why, trace: compiled.trace });
+        } else {
+          try {
+            const { changedPaths, warnings } = await surfaces.applyModelPatch(surface.id, { patch: compiled.patch });
+            out.surfaceResult = { ok: true, changedPaths, warnings: [...compiled.warnings, ...warnings] };
+            out.surfaceId = surface.id;
+            out.snapshot = surfaces.snapshot(surface.id);
+            surfaceHandled = true;
+            send({
+              type: 'surface_end',
+              streamId: streamCompiler.streamId,
+              ok: true,
+              surfaceId: surface.id,
+              surface: out.snapshot,
+              changedComponentIds: compiled.changedComponentIds,
+              changedPaths,
+              trace: compiled.trace,
+            });
+          } catch (err) {
+            const why = errorMessage(err);
+            out.surfaceResult = { ok: false, error: why };
+            send({ type: 'surface_end', streamId: streamCompiler.streamId, ok: false, error: why, trace: compiled.trace });
+          }
+        }
+      } else if (compiled.mode === 'create') {
+        if (!compiled.ok || !compiled.surface) {
+          const why = compiled.errors.join('；') || '流式工作台未通过校验';
+          send({ type: 'surface_end', streamId: streamCompiler.streamId, ok: false, error: why, trace: compiled.trace });
+          send({ type: 'notice', text: `工作台未通过校验，已忽略：${why}` });
+        } else {
+          try {
+            const created = await surfaces.create({
+              sessionId,
+              anchorNodeId: assistantNode.id,
+              surface: compiled.surface,
+              hermesGen: session.hermesGen || 0,
+              buildTrace: compiled.trace,
+            });
+            out.surfaceId = created.surface.id;
+            out.snapshot = surfaces.snapshot(created.surface.id);
+            surfaceHandled = true;
+            send({
+              type: 'surface_end',
+              streamId: streamCompiler.streamId,
+              ok: true,
+              surfaceId: created.surface.id,
+              surface: out.snapshot,
+              trace: compiled.trace,
+            });
+          } catch (err) {
+            const why = errorMessage(err);
+            send({ type: 'surface_end', streamId: streamCompiler.streamId, ok: false, error: why, trace: compiled.trace });
+            send({ type: 'notice', text: `工作台未通过校验，已忽略：${why}` });
+          }
+        }
+      }
+    } else if (parsed !== undefined) {
       // 工作台是独立文件：先把会话树落盘，避免「有工作台、没有锚点消息」的孤儿
       flush();
       if (surface) {
@@ -507,7 +613,7 @@ export async function runDeepTurn({ session, userNode, prompt, images, textFiles
 
     // 只有围栏、没有正文的回合：给消息树留一句可读的痕迹。
     // 成败要等工作台处理完才知道，所以痕迹在这里补写——节点已经落库，改完要再落一次。
-    if (!visible.trim() && parsed !== undefined) {
+    if (!visible.trim() && surfaceAttempted) {
       const ignoredPatch = !surface && isPlainObject(parsed) && isPlainObject(parsed.patch);
       visible = surfaceHandled ? (surface ? '（已更新工作台）' : '（已生成工作台）')
         : surface ? '（工作台更新失败）' : ignoredPatch ? '（补丁已忽略）' : '（工作台未生成）';
@@ -756,10 +862,26 @@ async function persistRecoveredAssistant(rec: InflightDeepRecord, content: strin
   if (!session.hermesId) updateSession(rec.sessionId, { hermesId: rec.hermesId });
   if (session.deepSeedPending) updateSession(rec.sessionId, { deepSeedPending: false });
 
-  const artifact = splitArtifact(content);
-  let visible = artifact?.content ?? content;
+  let streamCompiler: SurfaceStreamCompiler | null = null;
+  let streamProse = '';
+  const splitter = new StreamingFenceSplitter({
+    onProse: (piece) => { streamProse += piece; },
+    onFenceStart: () => {
+      streamCompiler = new SurfaceStreamCompiler({ mode: 'create' });
+      streamCompiler.start();
+    },
+    onFenceChunk: (chunk) => { streamCompiler?.feed(chunk); },
+    onFenceEnd: () => {},
+  });
+  splitter.feed(content);
+  splitter.flush();
+
+  const hasStreamOps = !!streamCompiler;
+  const rawVisible = hasStreamOps ? streamProse.trim() : content;
+  const artifact = hasStreamOps ? null : splitArtifact(rawVisible);
+  let visible = artifact?.content ?? rawVisible;
   let artifactHtml = artifact?.html;
-  const split = splitSurface(visible);
+  const split = hasStreamOps ? null : splitSurface(visible);
   const parsed = split && !split.error ? parseJson(split.json) : undefined;
   if (split) {
     visible = split.content;
@@ -784,7 +906,26 @@ async function persistRecoveredAssistant(rec: InflightDeepRecord, content: strin
   setLeaf(rec.sessionId, assistantNode?.id || userNode.id);
 
   let surfaceHandled = false;
-  if (parsed !== undefined && assistantNode && !(isPlainObject(parsed) && isPlainObject(parsed.patch))) {
+  let surfaceAttempted = parsed !== undefined;
+  if (hasStreamOps && streamCompiler && assistantNode) {
+    surfaceAttempted = true;
+    const compiled = (streamCompiler as SurfaceStreamCompiler).finalize();
+    if (compiled.ok && compiled.mode === 'create' && compiled.surface) {
+      flush();
+      try {
+        await surfaces.create({
+          sessionId: rec.sessionId,
+          anchorNodeId: assistantNode.id,
+          surface: compiled.surface,
+          hermesGen: session.hermesGen || 0,
+          buildTrace: compiled.trace,
+        });
+        surfaceHandled = true;
+      } catch (err) {
+        console.warn(`[deep-recover] 恢复的流式工作台未通过校验（${rec.sessionId}）：`, errorMessage(err));
+      }
+    }
+  } else if (parsed !== undefined && assistantNode && !(isPlainObject(parsed) && isPlainObject(parsed.patch))) {
     flush();
     try {
       await surfaces.create({
@@ -799,7 +940,7 @@ async function persistRecoveredAssistant(rec: InflightDeepRecord, content: strin
     }
   }
 
-  if (!visible.trim() && parsed !== undefined && assistantNode) {
+  if (!visible.trim() && surfaceAttempted && assistantNode) {
     visible = surfaceHandled ? '（已生成工作台）' : '（工作台未生成）';
     updateNodeContent(rec.sessionId, assistantNode.id, visible);
   }

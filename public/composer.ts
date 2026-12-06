@@ -11,6 +11,8 @@ import {
   applySnapshot,
   mountSurface,
   stopAllSurfacePolls,
+  handleStreamSurfaceEvent,
+  type SurfaceSnapshot,
 } from './surfaces-client.js';
 import {
   updateSendState,
@@ -585,7 +587,8 @@ export async function send(regenNodeId: string | null = null, artifactResponse: 
   let endAssistantId = null;
   let browserPreviewImage; // undefined: no result; null: no screenshot was available
   let artifactHtml;
-  let surfaceSnapshot = null;
+  let surfaceSnapshot: SurfaceSnapshot | null = null;
+  let streamedSurfaceId: string | null = null;
 
   let resStatus = 0;
   try {
@@ -728,6 +731,14 @@ export async function send(regenNodeId: string | null = null, artifactResponse: 
         case 'browser_preview':
           browserPreviewImage = evt.image;
           break;
+        case 'surface_start':
+        case 'surface_op':
+        case 'surface_trace':
+        case 'surface_end': {
+          const res = handleStreamSurfaceEvent(handle.node, evt);
+          if (res.finalizedSnapshot?.surfaceId) streamedSurfaceId = res.finalizedSnapshot.surfaceId;
+          break;
+        }
         case 'error':
           // 带上服务端编号：用户报「它报错了」时能直接对上日志里的那一行
           handle.fail(evt.requestId ? `${evt.message}（编号 ${evt.requestId}）` : evt.message);
@@ -833,10 +844,12 @@ export async function send(regenNodeId: string | null = null, artifactResponse: 
       if (id) handle.node.dataset.id = id;
       if (artifactHtml && id) showArtifactForm(handle.node, id, artifactHtml);
       if (surfaceSnapshot && id) {
-        // 这一轮开出了工作台：挂到刚流完的这条回答下面
-        applySnapshot(surfaceSnapshot);
-        const snapshot = state.surfaces.get(surfaceSnapshot.surfaceId);
-        if (snapshot) mountSurface(handle.node, snapshot);
+        // 流式增量构建时视图已经原地挂好并固化；避免重复挂载第二份 DOM
+        if (streamedSurfaceId !== surfaceSnapshot.surfaceId || !state.surfaceViews.has(surfaceSnapshot.surfaceId)) {
+          applySnapshot(surfaceSnapshot);
+          const snapshot = state.surfaces.get(surfaceSnapshot.surfaceId);
+          if (snapshot) mountSurface(handle.node, snapshot);
+        }
       }
     }
     if (usage) {

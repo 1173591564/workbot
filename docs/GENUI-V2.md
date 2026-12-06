@@ -21,7 +21,7 @@
 | 里程碑 | 核心交付 | 状态 |
 | --- | --- | --- |
 | **M1 编译内核与 Reactive DAG** | `public/surface-contract.ts`（`Slider`/`TagFilter`/`Metric`/`Bar`、`visibleWhen`、`computed` AST + Kahn 排环 + 有界求值）、ORM Migration v2（`lib/orm/schema.ts`、`lib/orm/migrations.ts`）、`public/surface-renderer.ts` 零脚本实时联动、`tests/reactive-dag.test.mjs` | ✅ 已完成 |
-| **M2 流式编译器与 Live Build Trace** | 计划中：`lib/surface-compiler.ts` NDJSON 增量编译状态机、`surface_start`/`surface_op`/`surface_trace`/`surface_end` SSE 事件、桌面自动推开右侧面板 + 手机内联实时轨迹 + 骨架逐块生长动画 | 待做 |
+| **M2 流式编译器与 Live Build Trace** | `lib/surface-compiler.ts` NDJSON 增量编译状态机与 `StreamingFenceSplitter`、`surface_start`/`surface_op`/`surface_trace`/`surface_end` SSE 事件、桌面自动推开右侧面板 + 手机内联实时轨迹 + 骨架逐块生长动画 + 动作轮脉冲高亮、`tests/surface-streaming.test.mjs` | ✅ 已完成 |
 | **M3 双 Agent GENUI-Harness 接线** | 计划中：`lib/gui-agent.ts`、Hermes `ui-brief` 瘦身契约、`lib/workbench.ts` 双阶段编排与失败独立重试、L1/L2 分流 | 待做 |
 | **M4 Mini UI-Tau 基准评测** | 计划中：`scripts/eval-genui.mjs` 8–10 个多歧义基准任务对比评测（Schema 一次通过率 / 零脚本率 / TTFB / 消歧轮次） | 待做 |
 

@@ -810,10 +810,11 @@ function normalizeExpr(
     return { op, args };
   }
   if (op === 'round') {
+    const single = raw.arg !== undefined ? raw.arg : (raw.value !== undefined ? raw.value : raw.input);
     const rawArgs = Array.isArray(raw.args)
       ? raw.args
-      : raw.arg !== undefined
-        ? (raw.digits !== undefined ? [raw.arg, raw.digits] : [raw.arg])
+      : single !== undefined
+        ? (raw.digits !== undefined ? [single, raw.digits] : [single])
         : null;
     if (!rawArgs || (rawArgs.length !== 1 && rawArgs.length !== 2)) return null;
     const a = normalizeExpr(rawArgs[0], budget, depth + 1, deps);

@@ -11,6 +11,7 @@ import {
   setDraft,
 } from './surface-drafts.js';
 import { createSurfaceView } from './surface-renderer.js';
+import { isNarrowViewport } from './layout.js';
 import { state, els, hooks } from './store.js';
 import { api, authHeaders, showAuthGate, toast } from './http.js';
 
@@ -34,7 +35,7 @@ export interface SurfaceSnapshot {
   components: { id: string; type?: string; [k: string]: any }[];
   data: any;
   computed?: Record<string, any> | null;
-  buildTrace?: { id: string; label: string; status: string; detail?: string; ms?: number }[] | null;
+  buildTrace?: { id: string; label: string; status: 'running' | 'done' | 'warn'; detail?: string; ms?: number }[] | null;
   fieldRev: Record<string, number>;
   actions: { name?: string; state: string; error?: string | null; resultingRevision?: number | null }[];
 }
@@ -92,6 +93,13 @@ export function applySnapshot(snapshot: SurfaceSnapshot) {
   scheduleHeightRefresh();
 }
 
+const recentHighlights = new Map<string, { componentIds?: string[]; paths?: string[]; until: number }>();
+
+function rememberHighlight(surfaceId: string, componentIds?: string[], paths?: string[]) {
+  if (!componentIds?.length && !paths?.length) return;
+  recentHighlights.set(surfaceId, { componentIds, paths, until: Date.now() + 2000 });
+}
+
 export function mountSurface(msgNode: HTMLElement, snapshot: SurfaceSnapshot) {
   const surfaceId = snapshot.surfaceId;
   const current = () => state.surfaces.get(surfaceId) || snapshot;
@@ -115,7 +123,139 @@ export function mountSurface(msgNode: HTMLElement, snapshot: SurfaceSnapshot) {
   // 上一条动作的结果提示：重画后接着显示，直到下一次动作
   const flash = state.surfaceFlashes.get(surfaceId);
   if (flash) view.setFlash(flash.text, flash.err);
+  const hi = recentHighlights.get(surfaceId);
+  if (hi && hi.until > Date.now()) view.highlightUpdated(hi.componentIds, hi.paths);
+  else recentHighlights.delete(surfaceId);
   return view;
+}
+
+/** 正在流式构建中的视图：streamId → { view, surfaceId, mode } */
+const streamingViews = new Map<string, { view: any; key: string; mode: 'create' | 'patch' }>();
+
+/**
+ * 消费对话流里的流式工作台事件（surface_start / surface_op / surface_trace / surface_end）。
+ * 桌面宽屏自动推开右侧分栏现场观看构建；手机窄屏先在内联卡片滚构建轨迹，不抢屏。
+ */
+export function handleStreamSurfaceEvent(msgNode: HTMLElement, evt: any): { finalizedSnapshot?: SurfaceSnapshot } {
+  const streamId = String(evt.streamId || '');
+  if (!streamId) return {};
+
+  if (evt.type === 'surface_start') {
+    if (evt.mode === 'patch' && evt.surfaceId) {
+      const existing = state.surfaceViews.get(evt.surfaceId);
+      if (existing) {
+        streamingViews.set(streamId, { view: existing, key: evt.surfaceId, mode: 'patch' });
+        existing.pushTrace({ id: 'patch-start', label: '开始局部更新工作台', status: 'running' });
+      }
+      return {};
+    }
+    const placeholder: SurfaceSnapshot = {
+      surfaceId: streamId,
+      sessionId: state.sessionId || undefined,
+      title: evt.title || '正在构建工作台…',
+      revision: 1,
+      status: 'active',
+      components: [],
+      data: {},
+      fieldRev: {},
+      actions: [],
+    };
+    let liveId = streamId;
+    const current = () => state.surfaces.get(liveId) || placeholder;
+    const view = createSurfaceView({
+      snapshot: placeholder,
+      drafts: {},
+      streaming: true,
+      isBusy: () => state.surfaceRuns.has(liveId) || inFlight.has(liveId),
+      onDraft: (path, value) => {
+        view.setDrafts(setDraft(liveId, current(), path, value), path);
+        if (draftStorageFull()) toastOnce('draft-full', '本地存储已满，工作台草稿在刷新后会丢失', true);
+        scheduleHeightRefresh();
+      },
+      onResolve: (path, choice) => {
+        view.setDrafts(resolveConflict(liveId, current(), path, choice));
+        scheduleHeightRefresh();
+      },
+      onAction: (button) => runSurfaceAction(liveId, button),
+    });
+    msgNode.querySelector('.prose')?.after(view.node);
+    state.surfaces.set(streamId, placeholder);
+    state.surfaceViews.set(streamId, view);
+    streamingViews.set(streamId, {
+      view,
+      key: streamId,
+      mode: 'create',
+    });
+    // 桌面端自动推开右侧分栏观看「实时搭界面」，手机窄屏保持内联卡片滚步骤
+    if (!isNarrowViewport()) {
+      queueMicrotask(() => { if (view.node.isConnected) view.setExpanded(true); });
+    }
+    // 把 liveId 迁移钩挂到视图上，finalize 时由 surface_end 切换到真 surfaceId
+    (view as any).__rebindId = (nextId: string) => { liveId = nextId; };
+    scheduleHeightRefresh();
+    return {};
+  }
+
+  const entry = streamingViews.get(streamId);
+  if (!entry) return {};
+
+  if (evt.type === 'surface_op') {
+    entry.view.applyStreamOp(evt.op);
+    if (evt.op?.op === 'meta' && typeof evt.op.title === 'string') {
+      const snap = state.surfaces.get(entry.key);
+      if (snap) snap.title = evt.op.title;
+      if (entry.view.isExpanded?.()) hooks.surfaceExpanded?.(entry.key, { restored: true });
+    }
+    scheduleHeightRefresh();
+    return {};
+  }
+
+  if (evt.type === 'surface_trace') {
+    entry.view.pushTrace(evt.item);
+    return {};
+  }
+
+  if (evt.type === 'surface_end') {
+    streamingViews.delete(streamId);
+    if (evt.ok && evt.surface) {
+      const realId = evt.surface.surfaceId as string;
+      if (entry.mode === 'create' && realId && realId !== entry.key) {
+        (entry.view as any).__rebindId?.(realId);
+        state.surfaces.delete(entry.key);
+        state.surfaceViews.delete(entry.key);
+        state.surfaces.set(realId, evt.surface);
+        state.surfaceViews.set(realId, entry.view);
+        if (state.panel?.openWbs?.has(entry.key)) {
+          state.panel.openWbs.delete(entry.key);
+          state.panel.openWbs.add(realId);
+        }
+        if (state.panel?.tab === `wb:${entry.key}`) state.panel.tab = `wb:${realId}`;
+      } else if (realId) {
+        state.surfaces.set(realId, evt.surface);
+      }
+      mergeSnapshot(realId, evt.surface);
+      rememberHighlight(realId, evt.changedComponentIds, evt.changedPaths);
+      entry.view.finalizeStream(evt.surface, {
+        ok: true,
+        trace: evt.trace,
+        drafts: getDrafts(realId),
+        changedComponentIds: evt.changedComponentIds,
+        changedPaths: evt.changedPaths,
+      });
+      if (entry.view.isExpanded?.()) hooks.surfaceExpanded?.(realId, { restored: true });
+      scheduleHeightRefresh();
+      return { finalizedSnapshot: evt.surface };
+    }
+    if (entry.mode === 'create') {
+      state.surfaces.delete(entry.key);
+      state.surfaceViews.delete(entry.key);
+    }
+    entry.view.finalizeStream(null, { ok: false, error: evt.error, trace: evt.trace });
+    scheduleHeightRefresh();
+    return {};
+  }
+
+  return {};
 }
 
 /** 动作结果提示写进模块状态：renderMessages() 会销毁视图，提示不能跟着 DOM 一起没 */
@@ -400,8 +540,18 @@ export function handleSurfaceEvent(evt: any, surfaceId: string) {
     case 'notice':
       toast(evt.text);
       break;
+    case 'surface_start':
+    case 'surface_op':
+    case 'surface_trace':
+    case 'surface_end':
+      if (view?.node?.parentElement) handleStreamSurfaceEvent(view.node.parentElement, evt);
+      break;
     case 'action_end': {
       applySnapshot(evt.surface);
+      if (evt.state !== 'failed' && evt.changedPaths?.length) {
+        rememberHighlight(surfaceId, undefined, evt.changedPaths);
+        state.surfaceViews.get(surfaceId)?.highlightUpdated(undefined, evt.changedPaths);
+      }
       if (evt.state === 'failed') {
         const why = evt.error || '未知错误';
         setSurfaceFlash(surfaceId, `动作失败：${why}`, true);
