@@ -34,7 +34,31 @@ export const LIMITS = Object.freeze({
   scriptReads: 24,     // 单个脚本可声明的读取路径数
   scriptActions: 6,    // 单个脚本可声明的动作数
   payloadBytes: 4_000, // 脚本动作的 payload 序列化体积
+  computed: 32,        // 单个工作台里的响应式计算节点上限
+  exprNodes: 64,       // 单条计算表达式 AST 节点上限
+  exprDepth: 8,        // 单条计算表达式最大嵌套深度
+  evalSteps: 5_000,    // 单次全图求值操作步数上限（防 DoS）
+  tagFilterSelected: 50,
 });
+
+export const DERIVED_PREFIX = '/derived/';
+
+/** 合法的派生路径：必须位于 /derived/ 命名空间且通过 RFC 6901 指针校验 */
+export function isDerivedPath(path: unknown): path is string {
+  return typeof path === 'string' && path.startsWith(DERIVED_PREFIX) && parsePath(path) !== null;
+}
+
+/** 保留给计算图的命名空间：输入 bind、脚本 edits 与补丁 data 均不得写入 */
+export function isReservedDerived(path: unknown): boolean {
+  return typeof path === 'string' && (path === '/derived' || path.startsWith(DERIVED_PREFIX));
+}
+
+export interface VisibleWhenRule {
+  path: string;
+  truthy?: boolean;
+  eq?: string | number | boolean | null;
+  neq?: string | number | boolean | null;
+}
 
 /**
  * 落库工作台在协议层的最小形状：服务端 Surface 与客户端快照都有这几项。
@@ -42,6 +66,7 @@ export const LIMITS = Object.freeze({
  */
 export interface SurfaceLike {
   data: any;
+  computed?: Record<string, any> | null;
   fieldRev?: Record<string, number>;
   components: {
     id: string;
@@ -59,12 +84,12 @@ export interface SurfaceDraft { value: any; baseRev: number; conflict?: { value:
 
 export const COMPONENT_TYPES = Object.freeze([
   'Column', 'Row', 'Card',
-  'Heading', 'Text', 'Badge', 'Divider', 'Table',
-  'TextField', 'TextArea', 'Select', 'Checkbox', 'Choice',
+  'Heading', 'Text', 'Badge', 'Divider', 'Table', 'Metric', 'Bar',
+  'TextField', 'TextArea', 'Select', 'Checkbox', 'Choice', 'Slider', 'TagFilter',
   'Button', 'Script',
 ]);
 const TYPE_SET = new Set(COMPONENT_TYPES);
-const INPUT_TYPES = new Set(['TextField', 'TextArea', 'Select', 'Checkbox', 'Choice']);
+export const INPUT_TYPES = new Set(['TextField', 'TextArea', 'Select', 'Checkbox', 'Choice', 'Slider', 'TagFilter']);
 
 const ID_RE = /^[A-Za-z][A-Za-z0-9_-]{0,47}$/;
 const ACTION_RE = /^[a-z][a-z0-9_]{0,47}$/;
@@ -261,6 +286,39 @@ function normalizeContext(v: unknown): Record<string, unknown> | null | undefine
 const isSensitive = (c: { label?: unknown; placeholder?: unknown; hint?: unknown; [k: string]: unknown }) =>
   SENSITIVE_RE.test([c.label, c.placeholder, c.hint].filter(Boolean).join(' '));
 const textOrPath = (v: unknown) => literalText(v) || isPathRef(v);
+const finiteNumber = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+const numberOrPath = (v: unknown) => finiteNumber(v) || isPathRef(v);
+const primitiveScalar = (v: unknown): v is string | number | boolean | null =>
+  v === null || typeof v === 'boolean' || finiteNumber(v) || literalText(v, LIMITS.contextText);
+
+function normalizeVisibleWhen(raw: unknown): VisibleWhenRule | null | undefined {
+  if (raw === undefined) return undefined;
+  if (!isPlainObject(raw) || typeof raw.path !== 'string' || !parsePath(raw.path)) return null;
+  const out: VisibleWhenRule = { path: raw.path };
+  if (raw.truthy !== undefined) {
+    if (typeof raw.truthy !== 'boolean') return null;
+    out.truthy = raw.truthy;
+  }
+  if (raw.eq !== undefined) {
+    if (!primitiveScalar(raw.eq)) return null;
+    out.eq = raw.eq;
+  }
+  if (raw.neq !== undefined) {
+    if (!primitiveScalar(raw.neq)) return null;
+    out.neq = raw.neq;
+  }
+  return out;
+}
+
+/** 计算声明式条件显隐规则（空数组按 falsy 处理，方便表达「无匹配项时显示提示」） */
+export function evalVisibleWhen(rule: VisibleWhenRule | null | undefined, data: unknown): boolean {
+  if (!rule) return true;
+  const val = getPath(data, rule.path);
+  if (rule.eq !== undefined) return deepEqual(val, rule.eq);
+  if (rule.neq !== undefined) return !deepEqual(val, rule.neq);
+  const truthy = Array.isArray(val) ? val.length > 0 : Boolean(val);
+  return rule.truthy === false ? !truthy : truthy;
+}
 
 function childIds(raw: { children?: unknown }): string[] | null {
   if (!Array.isArray(raw.children)) return null;
@@ -273,7 +331,10 @@ export function normalizeComponent(raw: unknown): { id: string; type: string; [k
   if (!isPlainObject(raw)) return null;
   const { id, type } = raw;
   if (typeof id !== 'string' || !ID_RE.test(id) || typeof type !== 'string' || !TYPE_SET.has(type)) return null;
+  const vis = normalizeVisibleWhen(raw.visibleWhen);
+  if (vis === null) return null;
   const c: { id: string; type: string; [k: string]: any } = { id, type };
+  if (vis) c.visibleWhen = vis;
 
   switch (type) {
     case 'Column':
@@ -308,6 +369,47 @@ export function normalizeComponent(raw: unknown): { id: string; type: string; [k
       }
       return c;
     }
+    case 'Metric': {
+      if (!textOrPath(raw.label)) return null;
+      if (!textOrPath(raw.value) && !finiteNumber(raw.value)) return null;
+      c.label = raw.label;
+      c.value = raw.value;
+      if (raw.unit !== undefined) {
+        if (!literalText(raw.unit, 24)) return null;
+        c.unit = raw.unit;
+      }
+      if (raw.delta !== undefined) {
+        if (!textOrPath(raw.delta)) return null;
+        c.delta = raw.delta;
+      }
+      if (raw.tone !== undefined) {
+        if (!['info', 'ok', 'warn'].includes(raw.tone)) return null;
+        c.tone = raw.tone;
+      }
+      return c;
+    }
+    case 'Bar': {
+      if (!textOrPath(raw.label)) return null;
+      if (!numberOrPath(raw.value)) return null;
+      c.label = raw.label;
+      c.value = raw.value;
+      if (raw.max !== undefined) {
+        if (isPathRef(raw.max)) c.max = { path: raw.max.path };
+        else if (finiteNumber(raw.max) && raw.max > 0) c.max = raw.max;
+        else return null;
+      } else {
+        c.max = 100;
+      }
+      if (raw.display !== undefined) {
+        if (!textOrPath(raw.display)) return null;
+        c.display = raw.display;
+      }
+      if (raw.tone !== undefined) {
+        if (!['info', 'ok', 'warn'].includes(raw.tone)) return null;
+        c.tone = raw.tone;
+      }
+      return c;
+    }
     case 'Divider':
       return c;
     case 'Table': {
@@ -322,12 +424,54 @@ export function normalizeComponent(raw: unknown): { id: string; type: string; [k
       c.rows = { path: raw.rows.path };
       return c;
     }
+    case 'Slider': {
+      if (!literalText(raw.label, 200) || typeof raw.bind !== 'string' || !parsePath(raw.bind) || isReservedDerived(raw.bind)) return null;
+      if (!finiteNumber(raw.min) || !finiteNumber(raw.max) || raw.max <= raw.min) return null;
+      c.label = raw.label;
+      c.bind = raw.bind;
+      c.min = raw.min;
+      c.max = raw.max;
+      if (raw.step !== undefined) {
+        if (!finiteNumber(raw.step) || raw.step <= 0) return null;
+        c.step = raw.step;
+      } else {
+        c.step = 1;
+      }
+      if (raw.unit !== undefined) {
+        if (!literalText(raw.unit, 24)) return null;
+        c.unit = raw.unit;
+      }
+      if (raw.hint !== undefined) {
+        if (!literalText(raw.hint, 500)) return null;
+        c.hint = raw.hint;
+      }
+      return isSensitive(c) ? null : c;
+    }
+    case 'TagFilter': {
+      if (!literalText(raw.label, 200) || typeof raw.bind !== 'string' || !parsePath(raw.bind) || isReservedDerived(raw.bind)) return null;
+      const opts = normalizeOptions(raw.options);
+      if (!opts) return null;
+      c.label = raw.label;
+      c.bind = raw.bind;
+      c.options = opts;
+      if (raw.mode !== undefined) {
+        if (raw.mode !== 'multi' && raw.mode !== 'single') return null;
+        c.mode = raw.mode;
+      } else {
+        c.mode = 'multi';
+      }
+      if (raw.hint !== undefined) {
+        if (!literalText(raw.hint, 500)) return null;
+        c.hint = raw.hint;
+      }
+      return isSensitive(c) ? null : c;
+    }
     case 'TextField':
     case 'TextArea':
     case 'Select':
     case 'Choice':
     case 'Checkbox': {
-      if (!literalText(raw.label, 200) || typeof raw.bind !== 'string' || !parsePath(raw.bind)) return null;
+      if (!literalText(raw.label, 200) || typeof raw.bind !== 'string' || !parsePath(raw.bind) || isReservedDerived(raw.bind)) return null;
       c.label = raw.label;
       c.bind = raw.bind;
       if (raw.placeholder !== undefined) {
@@ -377,7 +521,7 @@ export function normalizeComponent(raw: unknown): { id: string; type: string; [k
       if (!Array.isArray(raw.edits) || raw.edits.length > LIMITS.scriptEdits) return null;
       const edits: string[] = [];
       for (const p of raw.edits) {
-        if (typeof p !== 'string' || !parsePath(p) || edits.includes(p)) return null;
+        if (typeof p !== 'string' || !parsePath(p) || isReservedDerived(p) || edits.includes(p)) return null;
         // 凭据路径不许进草稿，和输入组件的敏感词规则同源
         if (SENSITIVE_RE.test(p)) return null;
         edits.push(p);
@@ -418,12 +562,25 @@ export function normalizeComponent(raw: unknown): { id: string; type: string; [k
   }
 }
 
-/** 组件引用的全部数据路径（展示、选项、表格、动作参数） */
-export function refPaths(c: { text?: unknown; rows?: unknown; options?: unknown; context?: Record<string, unknown>; [k: string]: unknown }): string[] {
+/** 组件引用的全部数据路径（展示、选项、表格、指标、条件显隐、动作参数） */
+export function refPaths(c: {
+  text?: unknown;
+  label?: unknown;
+  value?: unknown;
+  delta?: unknown;
+  max?: unknown;
+  display?: unknown;
+  rows?: unknown;
+  options?: unknown;
+  visibleWhen?: VisibleWhenRule;
+  context?: Record<string, unknown>;
+  [k: string]: unknown;
+}): string[] {
   const out: string[] = [];
-  if (isPathRef(c.text)) out.push(c.text.path);
-  if (isPathRef(c.rows)) out.push(c.rows.path);
-  if (isPathRef(c.options)) out.push(c.options.path);
+  for (const field of [c.text, c.label, c.value, c.delta, c.max, c.display, c.rows, c.options]) {
+    if (isPathRef(field)) out.push(field.path);
+  }
+  if (c.visibleWhen?.path) out.push(c.visibleWhen.path);
   for (const v of Object.values(c.context || {})) if (isPathRef(v)) out.push(v.path);
   return out;
 }
@@ -490,7 +647,593 @@ export function inputPaths(components: Array<{ type?: string; bind?: string; edi
   return out;
 }
 
-const defaultFor = (type: unknown) => (type === 'Checkbox' ? false : type === 'Select' || type === 'Choice' ? null : '');
+const defaultFor = (c: { type?: string; min?: number; mode?: string }): number | boolean | null | string | string[] => {
+  if (c.type === 'Checkbox') return false;
+  if (c.type === 'Slider') return finiteNumber(c.min) ? c.min : 0;
+  if (c.type === 'TagFilter') return c.mode === 'single' ? null : ([] as string[]);
+  if (c.type === 'Select' || c.type === 'Choice') return null;
+  return '';
+};
+
+/* ------------------------------------------------------------------ */
+/* 无脚本响应式计算图（Zero-Script Reactive DAG）                       */
+/* ------------------------------------------------------------------ */
+
+export type ComputedExpr = { op: string; [k: string]: any };
+
+const BINARY_OPS = new Set([
+  'eq', 'neq', 'lt', 'lte', 'gt', 'gte',
+  'in', 'contains', 'includesAll', 'includesAny',
+]);
+const VARIADIC_LOGIC_OPS = new Set(['and', 'or']);
+const ARITH_OPS = new Set(['add', 'sub', 'mul', 'div']);
+const AGG_OPS = new Set(['sum', 'avg', 'min', 'max']);
+
+function safeKey(v: unknown): string | null {
+  if (typeof v !== 'string' || !v || v.length > 64 || FORBIDDEN_KEYS.has(v)) return null;
+  return v;
+}
+
+function normalizeExpr(
+  raw: unknown,
+  budget: { nodes: number },
+  depth: number,
+  deps: Set<string>,
+): ComputedExpr | null {
+  if (depth > LIMITS.exprDepth) return null;
+  budget.nodes += 1;
+  if (budget.nodes > LIMITS.exprNodes) return null;
+
+  // 允许在参数位置直接写标量字面量，自动归一化为 lit 节点
+  if (primitiveScalar(raw)) return { op: 'lit', value: raw };
+  if (!isPlainObject(raw) || typeof raw.op !== 'string') return null;
+
+  const op = raw.op;
+  if (op === 'lit') {
+    if (primitiveScalar(raw.value)) return { op: 'lit', value: raw.value };
+    if (Array.isArray(raw.value) && raw.value.length <= 50 && raw.value.every((x) => primitiveScalar(x))) {
+      return { op: 'lit', value: [...raw.value] };
+    }
+    return null;
+  }
+  if (op === 'ref') {
+    if (typeof raw.path !== 'string' || !parsePath(raw.path)) return null;
+    if (isDerivedPath(raw.path)) deps.add(raw.path);
+    return { op: 'ref', path: raw.path };
+  }
+  if (op === 'item') {
+    if (raw.key === undefined) return { op: 'item' };
+    const k = safeKey(raw.key);
+    return k ? { op: 'item', key: k } : null;
+  }
+  if (op === 'filter') {
+    const input = normalizeExpr(raw.input, budget, depth + 1, deps);
+    const where = normalizeExpr(raw.where, budget, depth + 1, deps);
+    return input && where ? { op: 'filter', input, where } : null;
+  }
+  if (op === 'sort') {
+    const input = normalizeExpr(raw.input, budget, depth + 1, deps);
+    if (!input) return null;
+    const out: ComputedExpr = { op: 'sort', input };
+    if (raw.by !== undefined) {
+      if (typeof raw.by === 'string') {
+        const k = safeKey(raw.by);
+        if (!k) return null;
+        out.by = k;
+      } else {
+        const byExpr = normalizeExpr(raw.by, budget, depth + 1, deps);
+        if (!byExpr) return null;
+        out.by = byExpr;
+      }
+    }
+    if (raw.dir !== undefined) {
+      if (raw.dir === 'asc' || raw.dir === 'desc') out.dir = raw.dir;
+      else {
+        const dirExpr = normalizeExpr(raw.dir, budget, depth + 1, deps);
+        if (!dirExpr) return null;
+        out.dir = dirExpr;
+      }
+    }
+    return out;
+  }
+  if (op === 'map') {
+    const input = normalizeExpr(raw.input, budget, depth + 1, deps);
+    const expr = normalizeExpr(raw.expr, budget, depth + 1, deps);
+    return input && expr ? { op: 'map', input, expr } : null;
+  }
+  if (op === 'slice') {
+    const input = normalizeExpr(raw.input, budget, depth + 1, deps);
+    if (!input) return null;
+    const out: ComputedExpr = { op: 'slice', input };
+    if (raw.start !== undefined) {
+      const s = normalizeExpr(raw.start, budget, depth + 1, deps);
+      if (!s) return null;
+      out.start = s;
+    }
+    if (raw.end !== undefined) {
+      const e = normalizeExpr(raw.end, budget, depth + 1, deps);
+      if (!e) return null;
+      out.end = e;
+    }
+    return out;
+  }
+  if (op === 'count') {
+    const input = normalizeExpr(raw.input, budget, depth + 1, deps);
+    return input ? { op: 'count', input } : null;
+  }
+  if (AGG_OPS.has(op)) {
+    const input = normalizeExpr(raw.input, budget, depth + 1, deps);
+    if (!input) return null;
+    const out: ComputedExpr = { op, input };
+    if (raw.key !== undefined) {
+      const k = safeKey(raw.key);
+      if (!k) return null;
+      out.key = k;
+    }
+    return out;
+  }
+  if (BINARY_OPS.has(op)) {
+    if (!Array.isArray(raw.args) || raw.args.length !== 2) return null;
+    const a = normalizeExpr(raw.args[0], budget, depth + 1, deps);
+    const b = normalizeExpr(raw.args[1], budget, depth + 1, deps);
+    return a && b ? { op, args: [a, b] } : null;
+  }
+  if (VARIADIC_LOGIC_OPS.has(op)) {
+    if (!Array.isArray(raw.args) || !raw.args.length || raw.args.length > 16) return null;
+    const args: ComputedExpr[] = [];
+    for (const item of raw.args) {
+      const e = normalizeExpr(item, budget, depth + 1, deps);
+      if (!e) return null;
+      args.push(e);
+    }
+    return { op, args };
+  }
+  if (op === 'not') {
+    const src = raw.arg !== undefined ? raw.arg : (Array.isArray(raw.args) && raw.args.length === 1 ? raw.args[0] : undefined);
+    const arg = normalizeExpr(src, budget, depth + 1, deps);
+    return arg ? { op: 'not', arg } : null;
+  }
+  if (op === 'if') {
+    const cond = normalizeExpr(raw.cond, budget, depth + 1, deps);
+    const thenExpr = normalizeExpr(raw.then, budget, depth + 1, deps);
+    const elseExpr = normalizeExpr(raw.else, budget, depth + 1, deps);
+    return cond && thenExpr && elseExpr ? { op: 'if', cond, then: thenExpr, else: elseExpr } : null;
+  }
+  if (ARITH_OPS.has(op)) {
+    if (!Array.isArray(raw.args) || raw.args.length < 2 || raw.args.length > 16) return null;
+    const args: ComputedExpr[] = [];
+    for (const item of raw.args) {
+      const e = normalizeExpr(item, budget, depth + 1, deps);
+      if (!e) return null;
+      args.push(e);
+    }
+    return { op, args };
+  }
+  if (op === 'round') {
+    const rawArgs = Array.isArray(raw.args)
+      ? raw.args
+      : raw.arg !== undefined
+        ? (raw.digits !== undefined ? [raw.arg, raw.digits] : [raw.arg])
+        : null;
+    if (!rawArgs || (rawArgs.length !== 1 && rawArgs.length !== 2)) return null;
+    const a = normalizeExpr(rawArgs[0], budget, depth + 1, deps);
+    if (!a) return null;
+    if (rawArgs.length === 1) return { op: 'round', args: [a] };
+    const b = normalizeExpr(rawArgs[1], budget, depth + 1, deps);
+    return b ? { op: 'round', args: [a, b] } : null;
+  }
+  if (op === 'clamp') {
+    if (!Array.isArray(raw.args) || raw.args.length !== 3) return null;
+    const a = normalizeExpr(raw.args[0], budget, depth + 1, deps);
+    const b = normalizeExpr(raw.args[1], budget, depth + 1, deps);
+    const c = normalizeExpr(raw.args[2], budget, depth + 1, deps);
+    return a && b && c ? { op: 'clamp', args: [a, b, c] } : null;
+  }
+  if (op === 'fmt') {
+    if (!literalText(raw.template, 500)) return null;
+    if (raw.args === undefined) return { op: 'fmt', template: raw.template };
+    if (Array.isArray(raw.args)) {
+      if (raw.args.length > 16) return null;
+      const args: ComputedExpr[] = [];
+      for (const item of raw.args) {
+        const e = normalizeExpr(item, budget, depth + 1, deps);
+        if (!e) return null;
+        args.push(e);
+      }
+      return { op: 'fmt', template: raw.template, args };
+    }
+    if (isPlainObject(raw.args)) {
+      const entries = Object.entries(raw.args);
+      if (entries.length > 16) return null;
+      const args: Record<string, ComputedExpr> = {};
+      for (const [k, item] of entries) {
+        if (!KEY_RE.test(k)) return null;
+        const e = normalizeExpr(item, budget, depth + 1, deps);
+        if (!e) return null;
+        args[k] = e;
+      }
+      return { op: 'fmt', template: raw.template, args };
+    }
+    return null;
+  }
+  return null;
+}
+
+/** 收集单条已规范化表达式引用的 /derived/* 依赖 */
+function collectDerivedDeps(expr: unknown, out: Set<string>): void {
+  if (!isPlainObject(expr)) return;
+  if (expr.op === 'ref' && isDerivedPath(expr.path)) {
+    out.add(expr.path);
+    return;
+  }
+  for (const [k, v] of Object.entries(expr)) {
+    if (k === 'op' || k === 'value' || k === 'template') continue;
+    if (Array.isArray(v)) for (const item of v) collectDerivedDeps(item, out);
+    else if (isPlainObject(v)) collectDerivedDeps(v, out);
+  }
+}
+
+/** Kahn 拓扑排序：返回无环求值顺序，有环时返回环上节点列表 */
+export function topoSortComputed(
+  computed: Record<string, ComputedExpr>,
+  depMap?: Map<string, Set<string>>,
+): { ok: true; order: string[] } | { ok: false; cycle: string[] } {
+  const nodes = Object.keys(computed).sort();
+  const nodeSet = new Set(nodes);
+  const inDegree = new Map<string, number>();
+  const dependents = new Map<string, string[]>();
+  for (const n of nodes) {
+    inDegree.set(n, 0);
+    dependents.set(n, []);
+  }
+  for (const n of nodes) {
+    let deps = depMap?.get(n);
+    if (!deps) {
+      deps = new Set<string>();
+      collectDerivedDeps(computed[n], deps);
+    }
+    for (const d of deps) {
+      if (!nodeSet.has(d)) continue;
+      inDegree.set(n, (inDegree.get(n) || 0) + 1);
+      (dependents.get(d) as string[]).push(n);
+    }
+  }
+  const queue = nodes.filter((n) => inDegree.get(n) === 0);
+  const order: string[] = [];
+  while (queue.length) {
+    const cur = queue.shift() as string;
+    order.push(cur);
+    for (const nxt of dependents.get(cur) || []) {
+      const deg = (inDegree.get(nxt) || 0) - 1;
+      inDegree.set(nxt, deg);
+      if (deg === 0) queue.push(nxt);
+    }
+  }
+  if (order.length < nodes.length) {
+    return { ok: false, cycle: nodes.filter((n) => !order.includes(n)) };
+  }
+  return { ok: true, order };
+}
+
+/** 校验并规范化 computed 映射，执行 Kahn 拓扑排环 */
+export function normalizeComputed(raw: unknown): {
+  ok: boolean;
+  computed: Record<string, ComputedExpr>;
+  order: string[];
+  errors: string[];
+  warnings: string[];
+} {
+  const errors: string[] = [];
+  const warnings: string[] = [];
+  if (raw === undefined || raw === null) return { ok: true, computed: {}, order: [], errors, warnings };
+  if (!isPlainObject(raw)) return { ok: false, computed: {}, order: [], errors: ['computed 必须是对象'], warnings };
+  const entries = Object.entries(raw);
+  if (entries.length > LIMITS.computed) {
+    return { ok: false, computed: {}, order: [], errors: [`computed 节点过多（上限 ${LIMITS.computed}）`], warnings };
+  }
+  const computed: Record<string, ComputedExpr> = {};
+  const depMap = new Map<string, Set<string>>();
+  for (const [path, exprRaw] of entries) {
+    if (!isDerivedPath(path)) {
+      errors.push(`computed 路径必须位于 /derived/ 下：${path}`);
+      continue;
+    }
+    const deps = new Set<string>();
+    const expr = normalizeExpr(exprRaw, { nodes: 0 }, 0, deps);
+    if (!expr) {
+      errors.push(`computed 表达式无效或超限：${path}`);
+      continue;
+    }
+    computed[path] = expr;
+    depMap.set(path, deps);
+  }
+  if (errors.length) return { ok: false, computed: {}, order: [], errors, warnings };
+
+  for (const [path, deps] of depMap) {
+    for (const d of deps) {
+      if (!(d in computed)) warnings.push(`computed ${path} 引用了未定义的派生路径：${d}`);
+    }
+  }
+  const topo = topoSortComputed(computed, depMap);
+  if ('cycle' in topo) {
+    return { ok: false, computed: {}, order: [], errors: [`computed 存在循环依赖：${topo.cycle.join(' → ')}`], warnings };
+  }
+  return { ok: true, computed, order: topo.order, errors, warnings };
+}
+
+class EvalBudgetExceeded extends Error {}
+
+function setDerivedPath(root: Record<string, any>, path: string, value: unknown): void {
+  const keys = parsePath(path);
+  if (!keys || keys.length < 2 || keys[0] !== 'derived') return;
+  let cur: Record<string, any> = root;
+  for (let i = 0; i < keys.length - 1; i += 1) {
+    const k = keys[i];
+    if (!isPlainObject(cur[k])) cur[k] = {};
+    cur = cur[k];
+  }
+  cur[keys[keys.length - 1]] = value;
+}
+
+function toNum(v: unknown): number | null {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+  if (typeof v === 'string' && v.trim() !== '') {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+
+function cmpValues(a: unknown, b: unknown): number {
+  const na = toNum(a);
+  const nb = toNum(b);
+  if (na !== null && nb !== null) return na - nb;
+  const sa = formatValue(a);
+  const sb = formatValue(b);
+  return sa.localeCompare(sb);
+}
+
+function evalExpr(
+  expr: ComputedExpr,
+  root: Record<string, any>,
+  itemVal: unknown,
+  budget: { steps: number; limit: number },
+): any {
+  budget.steps += 1;
+  if (budget.steps > budget.limit) throw new EvalBudgetExceeded();
+
+  switch (expr.op) {
+    case 'lit':
+      return expr.value;
+    case 'ref':
+      return getPath(root, expr.path);
+    case 'item': {
+      if (!expr.key) return itemVal;
+      if (itemVal && typeof itemVal === 'object' && Object.prototype.hasOwnProperty.call(itemVal, expr.key)) {
+        return (itemVal as Record<string, unknown>)[expr.key];
+      }
+      return undefined;
+    }
+    case 'filter': {
+      const list = evalExpr(expr.input, root, itemVal, budget);
+      if (!Array.isArray(list)) return [];
+      const out: unknown[] = [];
+      for (const el of list) {
+        if (evalExpr(expr.where, root, el, budget)) out.push(el);
+      }
+      return out;
+    }
+    case 'sort': {
+      const list = evalExpr(expr.input, root, itemVal, budget);
+      if (!Array.isArray(list)) return [];
+      const dirRaw = typeof expr.dir === 'string'
+        ? expr.dir
+        : expr.dir ? evalExpr(expr.dir, root, itemVal, budget) : 'asc';
+      const sign = dirRaw === 'desc' ? -1 : 1;
+      const byIsStr = typeof expr.by === 'string';
+      // Schwartzian transform：每个元素只求一次 sort key，消耗 O(N) 步数且排序稳定
+      const decorated = list.map((el, idx) => {
+        let key: unknown = el;
+        if (byIsStr) {
+          key = el && typeof el === 'object' && Object.prototype.hasOwnProperty.call(el, expr.by)
+            ? (el as Record<string, unknown>)[expr.by]
+            : undefined;
+        } else if (expr.by) {
+          const dyn = evalExpr(expr.by, root, el, budget);
+          // 支持 by: { op: 'ref', path: '/filters/sortBy' } 这种动态字段名用法
+          if (typeof dyn === 'string' && el && typeof el === 'object' && Object.prototype.hasOwnProperty.call(el, dyn)) {
+            key = (el as Record<string, unknown>)[dyn];
+          } else {
+            key = dyn;
+          }
+        }
+        return { el, idx, key };
+      });
+      decorated.sort((a, b) => {
+        const d = cmpValues(a.key, b.key);
+        return d !== 0 ? d * sign : a.idx - b.idx;
+      });
+      return decorated.map((x) => x.el);
+    }
+    case 'map': {
+      const list = evalExpr(expr.input, root, itemVal, budget);
+      if (!Array.isArray(list)) return [];
+      return list.map((el) => evalExpr(expr.expr, root, el, budget));
+    }
+    case 'slice': {
+      const list = evalExpr(expr.input, root, itemVal, budget);
+      if (!Array.isArray(list)) return [];
+      const start = expr.start ? (toNum(evalExpr(expr.start, root, itemVal, budget)) ?? 0) : 0;
+      const end = expr.end ? toNum(evalExpr(expr.end, root, itemVal, budget)) : null;
+      return end === null ? list.slice(start) : list.slice(start, end);
+    }
+    case 'count': {
+      const list = evalExpr(expr.input, root, itemVal, budget);
+      return Array.isArray(list) ? list.length : 0;
+    }
+    case 'sum':
+    case 'avg':
+    case 'min':
+    case 'max': {
+      const list = evalExpr(expr.input, root, itemVal, budget);
+      if (!Array.isArray(list) || !list.length) return expr.op === 'sum' ? 0 : null;
+      const nums: number[] = [];
+      for (const el of list) {
+        budget.steps += 1;
+        if (budget.steps > budget.limit) throw new EvalBudgetExceeded();
+        const rawV = expr.key && el && typeof el === 'object'
+          ? (el as Record<string, unknown>)[expr.key]
+          : el;
+        const n = toNum(rawV);
+        if (n !== null) nums.push(n);
+      }
+      if (!nums.length) return expr.op === 'sum' ? 0 : null;
+      if (expr.op === 'sum') return nums.reduce((a, b) => a + b, 0);
+      if (expr.op === 'avg') return nums.reduce((a, b) => a + b, 0) / nums.length;
+      if (expr.op === 'min') return Math.min(...nums);
+      return Math.max(...nums);
+    }
+    case 'eq':
+      return deepEqual(evalExpr(expr.args[0], root, itemVal, budget), evalExpr(expr.args[1], root, itemVal, budget));
+    case 'neq':
+      return !deepEqual(evalExpr(expr.args[0], root, itemVal, budget), evalExpr(expr.args[1], root, itemVal, budget));
+    case 'lt':
+    case 'lte':
+    case 'gt':
+    case 'gte': {
+      const a = toNum(evalExpr(expr.args[0], root, itemVal, budget));
+      const b = toNum(evalExpr(expr.args[1], root, itemVal, budget));
+      if (a === null || b === null) return false;
+      if (expr.op === 'lt') return a < b;
+      if (expr.op === 'lte') return a <= b;
+      if (expr.op === 'gt') return a > b;
+      return a >= b;
+    }
+    case 'in': {
+      const needle = evalExpr(expr.args[0], root, itemVal, budget);
+      const hay = evalExpr(expr.args[1], root, itemVal, budget);
+      if (!Array.isArray(hay) || !hay.length) return true;
+      return hay.some((x) => deepEqual(x, needle));
+    }
+    case 'contains': {
+      const hay = evalExpr(expr.args[0], root, itemVal, budget);
+      const needle = evalExpr(expr.args[1], root, itemVal, budget);
+      if (needle === null || needle === undefined || needle === '') return true;
+      if (Array.isArray(hay)) return hay.some((x) => deepEqual(x, needle));
+      return formatValue(hay).toLowerCase().includes(formatValue(needle).toLowerCase());
+    }
+    case 'includesAll':
+    case 'includesAny': {
+      const hay = evalExpr(expr.args[0], root, itemVal, budget);
+      const needles = evalExpr(expr.args[1], root, itemVal, budget);
+      if (!Array.isArray(needles) || !needles.length) return true;
+      if (!Array.isArray(hay)) return false;
+      return expr.op === 'includesAll'
+        ? needles.every((n) => hay.some((x) => deepEqual(x, n)))
+        : needles.some((n) => hay.some((x) => deepEqual(x, n)));
+    }
+    case 'and': {
+      for (const a of expr.args) if (!evalExpr(a, root, itemVal, budget)) return false;
+      return true;
+    }
+    case 'or': {
+      for (const a of expr.args) if (evalExpr(a, root, itemVal, budget)) return true;
+      return false;
+    }
+    case 'not':
+      return !evalExpr(expr.arg, root, itemVal, budget);
+    case 'if':
+      return evalExpr(expr.cond, root, itemVal, budget)
+        ? evalExpr(expr.then, root, itemVal, budget)
+        : evalExpr(expr.else, root, itemVal, budget);
+    case 'add':
+    case 'sub':
+    case 'mul':
+    case 'div': {
+      const vals = expr.args.map((a: ComputedExpr) => toNum(evalExpr(a, root, itemVal, budget)));
+      if (vals.some((v: number | null) => v === null)) return null;
+      let acc = vals[0] as number;
+      for (let i = 1; i < vals.length; i += 1) {
+        const v = vals[i] as number;
+        if (expr.op === 'add') acc += v;
+        else if (expr.op === 'sub') acc -= v;
+        else if (expr.op === 'mul') acc *= v;
+        else {
+          if (v === 0) return null;
+          acc /= v;
+        }
+      }
+      return Number.isFinite(acc) ? acc : null;
+    }
+    case 'round': {
+      const v = toNum(evalExpr(expr.args[0], root, itemVal, budget));
+      if (v === null) return null;
+      const d = expr.args[1] ? Math.min(8, Math.max(0, Math.round(toNum(evalExpr(expr.args[1], root, itemVal, budget)) ?? 0))) : 0;
+      const factor = 10 ** d;
+      return Math.round(v * factor) / factor;
+    }
+    case 'clamp': {
+      const v = toNum(evalExpr(expr.args[0], root, itemVal, budget));
+      const lo = toNum(evalExpr(expr.args[1], root, itemVal, budget));
+      const hi = toNum(evalExpr(expr.args[2], root, itemVal, budget));
+      if (v === null || lo === null || hi === null) return null;
+      return Math.min(hi, Math.max(lo, v));
+    }
+    case 'fmt': {
+      let resolved: Record<string, unknown> = {};
+      if (Array.isArray(expr.args)) {
+        expr.args.forEach((a: ComputedExpr, idx: number) => {
+          resolved[String(idx)] = evalExpr(a, root, itemVal, budget);
+        });
+      } else if (isPlainObject(expr.args)) {
+        for (const [k, a] of Object.entries(expr.args)) {
+          resolved[k] = evalExpr(a as ComputedExpr, root, itemVal, budget);
+        }
+      }
+      return String(expr.template).replace(/\{([A-Za-z0-9_]+)\}/g, (m, k) => (
+        Object.prototype.hasOwnProperty.call(resolved, k) ? formatValue(resolved[k]) : m
+      ));
+    }
+    default:
+      return null;
+  }
+}
+
+/**
+ * 纯函数求值：在 baseData 之上计算所有 computed 派生路径并返回合并后的只读视图（不修改 baseData）。
+ */
+export function evaluateComputed(
+  baseData: unknown,
+  computed: Record<string, ComputedExpr> | null | undefined,
+  order?: string[],
+): Record<string, any> {
+  const base = isPlainObject(baseData) ? baseData : {};
+  if (!computed || !isPlainObject(computed) || !Object.keys(computed).length) return base;
+  const evalOrder = order || (() => {
+    const topo = topoSortComputed(computed);
+    return topo.ok ? topo.order : [];
+  })();
+  if (!evalOrder.length) return base;
+  const out: Record<string, any> = { ...base, derived: {} };
+  const budget = { steps: 0, limit: LIMITS.evalSteps };
+  for (const path of evalOrder) {
+    const expr = computed[path];
+    if (!expr) continue;
+    try {
+      const val = evalExpr(expr, out, undefined, budget);
+      setDerivedPath(out, path, val);
+    } catch (err) {
+      if (err instanceof EvalBudgetExceeded) {
+        setDerivedPath(out, path, null);
+        // 预算耗尽后后续节点直接置 null，避免重复抛出
+        budget.steps = budget.limit;
+      } else {
+        setDerivedPath(out, path, null);
+      }
+    }
+  }
+  return out;
+}
 
 /**
  * 从 root 出发整理组件树：丢弃悬空引用、重复引用、环、超深节点和不可达节点。
@@ -544,11 +1287,17 @@ export function validateGraph(list: { id: string; type?: string; children?: stri
 }
 
 /** 补齐输入绑定缺失的默认值；返回新建的路径 */
-function ensureBindings(components: { id: string; type?: string; bind?: string; edits?: string[] }[], data: any, warnings: string[]): string[] {
+function ensureBindings(
+  components: { id: string; type?: string; bind?: string; min?: number; mode?: string; edits?: string[] }[],
+  data: any,
+  warnings: string[],
+  computed?: Record<string, unknown>,
+): string[] {
   const created = [];
   for (const c of components) {
-    if (INPUT_TYPES.has(c.type) && ensurePath(data, c.bind, defaultFor(c.type))) created.push(c.bind);
+    if (INPUT_TYPES.has(c.type) && ensurePath(data, c.bind, defaultFor(c))) created.push(c.bind);
     for (const p of refPaths(c)) {
+      if (computed && isDerivedPath(p) && Object.prototype.hasOwnProperty.call(computed, p)) continue;
       if (getPath(data, p) === undefined) warnings.push(`组件 ${c.id} 引用的路径不存在：${p}`);
     }
   }
@@ -561,7 +1310,7 @@ function ensureBindings(components: { id: string; type?: string; bind?: string; 
 
 /**
  * 校验模型交付的完整工作台。尽量修复（丢弃无效组件、断开坏引用），修不动才算失败。
- * 返回 { ok, surface: { title, components, data }, errors, warnings }。
+ * 返回 { ok, surface: { title, components, data, computed? }, errors, warnings }。
  */
 export function normalizeSurface(input: unknown) {
   const errors: string[] = [];
@@ -594,8 +1343,23 @@ export function normalizeSurface(input: unknown) {
   if (graph.components.filter((c) => c.type === 'Script').length > LIMITS.scripts) {
     return { ok: false, errors: ['脚本岛太多'], warnings };
   }
-  ensureBindings(graph.components, data, warnings);
-  return { ok: true, surface: { title, components: graph.components, data }, errors, warnings };
+  const compChecked = normalizeComputed(input.computed);
+  warnings.push(...compChecked.warnings);
+  if (!compChecked.ok) return { ok: false, errors: compChecked.errors, warnings };
+
+  ensureBindings(graph.components, data, warnings, compChecked.computed);
+  const hasComputed = Object.keys(compChecked.computed).length > 0;
+  return {
+    ok: true,
+    surface: {
+      title,
+      components: graph.components,
+      data,
+      ...(hasComputed ? { computed: compChecked.computed } : {}),
+    },
+    errors,
+    warnings,
+  };
 }
 
 /* ------------------------------------------------------------------ */
@@ -604,13 +1368,13 @@ export function normalizeSurface(input: unknown) {
 
 /**
  * 把补丁应用到工作台状态（纯函数，不改入参）。
- * patch = { data: { 路径: 新值 }, components: [完整组件...], remove: [id...] }
- * 返回 { ok, components, data, appliedPaths, changedPaths, errors, warnings }：
+ * patch = { data: { 路径: 新值 }, components: [完整组件...], remove: [id...], computed?: { '/derived/...': expr | null } }
+ * 返回 { ok, components, data, computed, appliedPaths, changedPaths, errors, warnings }：
  *   appliedPaths 是成功写入的路径，changedPaths 是值真的变了的路径（落库时只给这些路径记新版本）。
  */
 export function applyPatch(
-  surface: { data: any; components: { id: string; type?: string; [k: string]: any }[] },
-  patch: { data?: Record<string, unknown>; components?: unknown[]; remove?: string[] },
+  surface: { data: any; computed?: Record<string, ComputedExpr> | null; components: { id: string; type?: string; [k: string]: any }[] },
+  patch: { data?: Record<string, unknown>; components?: unknown[]; remove?: string[]; computed?: Record<string, unknown> },
 ) {
   const errors: string[] = [];
   const warnings: string[] = [];
@@ -621,6 +1385,10 @@ export function applyPatch(
   const entries = Object.entries(patch.data || {});
   if (entries.length > LIMITS.patchPaths) return { ok: false, errors: ['补丁改动的路径太多'], warnings };
   for (const [path, value] of entries) {
+    if (isReservedDerived(path)) {
+      warnings.push(`补丁不能直接写入派生路径，已忽略：${path}`);
+      continue;
+    }
     if (getPath(data, path) === undefined) {
       warnings.push(`补丁路径不存在，已忽略：${path}`);
       continue;
@@ -663,7 +1431,18 @@ export function applyPatch(
   warnings.push(...graph.warnings);
   if (errors.length) return { ok: false, errors, warnings };
 
-  for (const p of ensureBindings(graph.components, data, warnings)) {
+  const mergedComputedRaw: Record<string, unknown> = { ...(surface.computed ? clone(surface.computed) : {}) };
+  if (patch.computed && isPlainObject(patch.computed)) {
+    for (const [k, v] of Object.entries(patch.computed)) {
+      if (v === null) delete mergedComputedRaw[k];
+      else mergedComputedRaw[k] = v;
+    }
+  }
+  const compChecked = normalizeComputed(mergedComputedRaw);
+  warnings.push(...compChecked.warnings);
+  if (!compChecked.ok) return { ok: false, errors: compChecked.errors, warnings };
+
+  for (const p of ensureBindings(graph.components, data, warnings, compChecked.computed)) {
     applied.push(p);
     changed.push(p);
   }
@@ -674,6 +1453,7 @@ export function applyPatch(
     ok: true,
     components: graph.components,
     data,
+    computed: Object.keys(compChecked.computed).length ? compChecked.computed : undefined,
     appliedPaths: [...new Set(applied)],
     changedPaths: [...new Set(changed)],
     errors,
@@ -685,7 +1465,10 @@ export function applyPatch(
  * 校验模型交付的补丁（不修改 surface）。
  * 返回 { ok, patch, errors, warnings }。
  */
-export function normalizePatch(input: unknown, surface: { data: any; components: { id: string; type?: string; [k: string]: any }[] }) {
+export function normalizePatch(
+  input: unknown,
+  surface: { data: any; computed?: Record<string, ComputedExpr> | null; components: { id: string; type?: string; [k: string]: any }[] },
+) {
   const errors: string[] = [];
   const warnings: string[] = [];
   const raw = isPlainObject(input) ? input.patch : null;
@@ -693,10 +1476,15 @@ export function normalizePatch(input: unknown, surface: { data: any; components:
   if (raw.data !== undefined && !isPlainObject(raw.data)) errors.push('patch.data 必须是对象');
   if (raw.components !== undefined && !Array.isArray(raw.components)) errors.push('patch.components 必须是数组');
   if (raw.remove !== undefined && !Array.isArray(raw.remove)) errors.push('patch.remove 必须是数组');
+  if (raw.computed !== undefined && !isPlainObject(raw.computed)) errors.push('patch.computed 必须是对象');
   if (errors.length) return { ok: false, errors, warnings };
 
-  const patch: { data: Record<string, unknown>; components: unknown[]; remove: string[] } =
-    { data: (raw.data as Record<string, unknown>) || {}, components: raw.components || [], remove: raw.remove || [] };
+  const patch: { data: Record<string, unknown>; components: unknown[]; remove: string[]; computed?: Record<string, unknown> } = {
+    data: (raw.data as Record<string, unknown>) || {},
+    components: raw.components || [],
+    remove: raw.remove || [],
+    ...(raw.computed !== undefined ? { computed: raw.computed as Record<string, unknown> } : {}),
+  };
   const dry = applyPatch(surface, patch);
   if (!dry.ok) return { ok: false, errors: dry.errors, warnings: [...warnings, ...dry.warnings] };
 
@@ -711,7 +1499,12 @@ export function normalizePatch(input: unknown, surface: { data: any; components:
     const c = normalizeComponent(raw2);
     return c && !remove.includes(c.id);
   });
-  return { ok: true, patch: { data, components, remove }, errors, warnings: [...warnings, ...dry.warnings] };
+  return {
+    ok: true,
+    patch: { data, components, remove, ...(patch.computed !== undefined ? { computed: patch.computed } : {}) },
+    errors,
+    warnings: [...warnings, ...dry.warnings],
+  };
 }
 
 /* ------------------------------------------------------------------ */
@@ -832,8 +1625,14 @@ export function validateActionRequest(body: unknown, surface: SurfaceLike) {
       // 输入组件的草稿要过类型检查（不能拿对象冒充文本框内容）；脚本路径的值形状由脚本自己定
       if (input) {
         const typeOk = input.type === 'Checkbox' ? typeof d.value === 'boolean'
-          : input.type === 'Select' || input.type === 'Choice' ? d.value === null || typeof d.value === 'string'
-            : typeof d.value === 'string';
+          : input.type === 'Slider' ? finiteNumber(d.value)
+            : input.type === 'TagFilter' ? (
+              input.mode === 'single'
+                ? (d.value === null || typeof d.value === 'string')
+                : (Array.isArray(d.value) && d.value.length <= LIMITS.tagFilterSelected && d.value.every((x) => typeof x === 'string'))
+            )
+              : input.type === 'Select' || input.type === 'Choice' ? d.value === null || typeof d.value === 'string'
+                : typeof d.value === 'string';
         if (!typeOk) return fail('drafts 条目无效');
       }
       if ((surface.fieldRev[d.path] || 0) > d.baseRev) stale.push(d.path);
@@ -843,13 +1642,14 @@ export function validateActionRequest(body: unknown, surface: SurfaceLike) {
 
   const effective = clone(surface.data);
   for (const d of draftList) setPath(effective, d.path, clone(d.value));
+  const evalEffective = evaluateComputed(effective, surface.computed);
 
   const resolved: Record<string, unknown> = {};
   for (const [k, spec] of Object.entries(declared)) {
     if (isPathRef(spec)) {
-      const value = getPath(effective, spec.path) ?? null;
+      const value = getPath(evalEffective, spec.path) ?? null;
       resolved[k] = value;
-      if ((surface.fieldRev[spec.path] || 0) > baseRevision) stale.push(spec.path);
+      if (!isDerivedPath(spec.path) && (surface.fieldRev[spec.path] || 0) > baseRevision) stale.push(spec.path);
       else if (k in clientContext && !deepEqual(clientContext[k], value)) stale.push(spec.path);
     } else {
       resolved[k] = spec;   // 字面量参数以组件声明为准，客户端改不了

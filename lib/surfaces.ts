@@ -22,7 +22,7 @@
 
 import fs from 'node:fs';
 import crypto from 'node:crypto';
-import { applyPatch, inputPaths, normalizeComponent, normalizePatch, normalizeSurface, previewValue, validateGraph } from '../public/surface-contract.js';
+import { applyPatch, deepEqual, inputPaths, normalizeComponent, normalizeComputed, normalizePatch, normalizeSurface, previewValue, validateGraph } from '../public/surface-contract.js';
 import { getDb, putSurface, loadSurfacesFromDb } from './orm/index.js';
 import type { Surface, SurfaceAction } from './types.js';
 
@@ -117,6 +117,8 @@ export class SurfaceStore {
       archivedReason: s.archivedReason || null,
       components: s.components,
       data: s.data,
+      ...(s.computed ? { computed: s.computed } : {}),
+      ...(s.buildTrace ? { buildTrace: s.buildTrace } : {}),
       fieldRev: s.fieldRev,
       actions: s.actions.map(briefAction),
       updatedAt: s.updatedAt,
@@ -140,11 +142,23 @@ export class SurfaceStore {
   }
 
   /** 深轮回答里带出完整工作台时创建 */
-  async create({ sessionId, anchorNodeId, surface, hermesGen = null }: { sessionId: string; anchorNodeId: string; surface: any; hermesGen?: number | null }) {
+  async create({
+    sessionId,
+    anchorNodeId,
+    surface,
+    hermesGen = null,
+    buildTrace = null,
+  }: {
+    sessionId: string;
+    anchorNodeId: string;
+    surface: any;
+    hermesGen?: number | null;
+    buildTrace?: Surface['buildTrace'];
+  }) {
     const checked = normalizeSurface(surface);
     if (!checked.ok) throw new SurfaceError(422, `工作台无效：${checked.errors.join('；')}`);
     const id = newId('sf');
-    const s = {
+    const s: StoredSurface = {
       id,
       sessionId,
       anchorNodeId,
@@ -157,6 +171,8 @@ export class SurfaceStore {
       hermesGen: Number.isInteger(hermesGen) ? hermesGen : null,
       components: checked.surface.components,
       data: checked.surface.data,
+      ...(checked.surface.computed ? { computed: checked.surface.computed } : {}),
+      ...(buildTrace?.length ? { buildTrace } : {}),
       fieldRev: {},
       history: [{ revision: 1, at: nowIso(), origin: 'created' }],
       status: 'active' as const,
@@ -179,7 +195,8 @@ export class SurfaceStore {
     const applied = applyPatch(s, checked.patch);
     if (!applied.ok) throw new SurfaceError(422, `补丁无效：${applied.errors.join('；')}`);
     const changed = applied.changedPaths;
-    if (!changed.length && applied.components.length === s.components.length &&
+    const computedChanged = !deepEqual(s.computed || null, applied.computed || null);
+    if (!changed.length && !computedChanged && applied.components.length === s.components.length &&
         applied.components.every((c, i) => c.id === s.components[i].id && JSON.stringify(c) === JSON.stringify(s.components[i]))) {
       return { surface: s, changedPaths: [], warnings: checked.warnings };
     }
@@ -196,6 +213,8 @@ export class SurfaceStore {
     }
     s.components = applied.components;
     s.data = applied.data;
+    if (applied.computed) s.computed = applied.computed;
+    else delete s.computed;
     s.history.push({ revision: s.revision, at: nowIso(), origin: 'patch' });
     s.history = s.history.slice(-REVISIONS_KEPT);
     await this.#save(s);
@@ -345,6 +364,12 @@ export class SurfaceStore {
         if (graph.errors.length) bad = graph.errors[0];
         else if (!graph.components.length) bad = '组件图无效';
         else s.components = graph.components;
+      }
+      if (!bad && s.computed !== undefined && s.computed !== null) {
+        const comp = normalizeComputed(s.computed);
+        if (!comp.ok) bad = comp.errors[0] || 'computed 无效';
+        else if (Object.keys(comp.computed).length) s.computed = comp.computed;
+        else delete s.computed;
       }
       if (bad) { console.warn(`[import] 拒绝坏工作台 ${raw.id}：${bad}`); continue; }
       for (const a of s.actions) {

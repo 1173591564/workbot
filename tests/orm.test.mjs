@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import { openFileEngine } from '../lib/orm/file-engine.js';
 import { migrateLegacyJson, putSession, putSurface, loadSessionsFromDb, loadSurfacesFromDb } from '../lib/orm/migrate.js';
 import { runMigrations, currentSchemaVersion } from '../lib/orm/migrations.js';
+import { SCHEMA_VERSION } from '../lib/orm/schema.js';
 import { persistSessionHead, persistNode, dropNodes } from '../lib/orm/rows.js';
 
 test('orm file engine: insert / get / update / delete / transaction rollback', () => {
@@ -153,9 +154,9 @@ test('orm putSession replaces nodes instead of appending', () => {
 test('orm migrations are numbered and idempotent', () => {
   const db = openFileEngine(join(tmpdir(), `orm-migver-${Date.now()}`));
   assert.equal(currentSchemaVersion(db), 0);
-  assert.equal(runMigrations(db), 1);
-  assert.equal(currentSchemaVersion(db), 1);
-  assert.equal(runMigrations(db), 1);
+  assert.equal(runMigrations(db), SCHEMA_VERSION);
+  assert.equal(currentSchemaVersion(db), SCHEMA_VERSION);
+  assert.equal(runMigrations(db), SCHEMA_VERSION);
 });
 
 test('orm write-through inserts a node once; rollback drops it', () => {

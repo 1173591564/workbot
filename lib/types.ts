@@ -138,6 +138,8 @@ export interface Surface {
   archivedAt?: string | null;
   components: { id: string; type?: string; bind?: string; props?: Record<string, any>; [k: string]: any }[];
   data: Record<string, unknown>;
+  computed?: Record<string, any> | null;
+  buildTrace?: { id: string; label: string; status: string; detail?: string; ms?: number }[] | null;
   fieldRev: Record<string, number>;
 }
 
