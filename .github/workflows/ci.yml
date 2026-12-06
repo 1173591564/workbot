@@ -32,6 +32,9 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          # check-roadmap.mjs 需要核对文档里引用的历史提交号；默认浅克隆 fetch-depth=1 只拉 HEAD 会误报
+          fetch-depth: 0
 
       - uses: actions/setup-node@v4
         with:
@@ -47,6 +50,9 @@ jobs:
       # 这类错读者发现不了，只会照着做错决定。
       - name: 文档体检（提交号与文件引用）
         run: node scripts/check-roadmap.mjs
+
+      - name: TypeScript 严格度棘轮
+        run: node scripts/check-strict.mjs
 
       - name: 类型检查
         run: npm run typecheck
