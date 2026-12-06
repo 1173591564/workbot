@@ -25,7 +25,9 @@ import {
   hasPendingSurface,
   clearSessionInFlight,
   syncSessionSurfaces,
+  syncPendingBriefs,
   mountSurface,
+  mountPendingBrief,
   stopAllSurfacePolls,
   startSurfacePoll,
 } from './surfaces-client.js';
@@ -173,7 +175,7 @@ export async function openSession(id: string) {
   state.streamToken += 1;   // 让旧会话里在途的流作废
   const openToken = state.streamToken;
   try {
-    const { session, surfaces } = await api(`/api/sessions/${id}`);
+    const { session, surfaces, pendingBriefs } = await api(`/api/sessions/${id}`);
     // 等待期间又开了别的会话——这份迟到的响应不得覆盖更新的状态
     if (openToken !== state.streamToken) return;
     hooks.untrackDeepRun();
@@ -183,6 +185,7 @@ export async function openSession(id: string) {
     state.messages = session.messages || [];
     state.branches = session.branches || {};
     syncSessionSurfaces(surfaces);
+    syncPendingBriefs(pendingBriefs);
     state.model = session.model || state.model;
     state.deepLocked = !!session.hermesId;
     state.hermesGen = session.hermesGen || 0;
@@ -289,9 +292,10 @@ export function renderMessages() {
       const preview = state.browserPreview;
       if (preview && m.id === preview.assistantId) showBrowserPreview(a.node, preview.image);
       if (m.artifactHtml && m === state.messages.at(-1)) showArtifactForm(a.node, m.id, m.artifactHtml);
-      // 工作台挂在「生成它的那条回答」下面
+      // 工作台挂在「生成它的那条回答」下面；若 GUI 编译曾失败则挂持久化重试卡
       const snapshot = surfaceFor(m.id);
       if (snapshot) mountSurface(a.node, snapshot);
+      else if (m.id && state.pendingBriefs.has(m.id)) mountPendingBrief(a.node, state.pendingBriefs.get(m.id)!);
     }
   }
   paintBranches();

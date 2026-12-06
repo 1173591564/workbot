@@ -2660,6 +2660,20 @@ html[data-theme="dark"] .s-btn.v-primary { color: #1a1710; }
   border-color: var(--accent);
   background: var(--accent-soft);
 }
+.surface-retry-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 16px;
+  border-top: 1px solid var(--line-soft);
+  background: var(--surface-2);
+}
+.surface-retry-bar[hidden] { display: none; }
+.surface-retry-hint { font-size: 12px; color: var(--text-dim); }
+.surface.is-retry-pending .surface-body,
+.surface.is-retry-pending .surface-compact,
+.surface.is-retry-pending .surface-expand { display: none; }
 /* 内联收起态：完工后藏掉轨迹（保持紧凑入口卡），构建中展示精简步骤列表并隐藏空骨架占位体 */
 .surface:not(.is-expanded):not(.is-building) .surface-trace { display: none; }
 .surface:not(.is-expanded).is-building .surface-trace-toggle { display: none; }

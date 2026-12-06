@@ -4,16 +4,17 @@
  */
 import { errorMessage, isAbortError } from './errors.js';
 import type { ServerResponse } from 'node:http';
-import type { ChatSession, ChatNode, ServerEvent, SessionTree, Surface, SurfaceAction } from './types.js';
-import { evictionProtected, addNode, setLeaf, getSession, updateSession, updateNodeContent, flush, findNode } from './sessions.js';
+import type { ChatSession, ChatNode, ServerEvent, SessionTree, Surface, SurfaceAction, UiBrief } from './types.js';
+import { evictionProtected, addNode, setLeaf, getSession, updateSession, updateNodeContent, flush, findNode, pathOf } from './sessions.js';
 import { chatDeep, fetchHermesMessages, hermesConfigured, type HermesStoredMessage } from './hermes.js';
 import { SurfaceStore } from './surfaces.js';
 import { paths } from './config.js';
 import { getDb } from './orm/index.js';
 import { splitArtifact } from '../public/artifact-contract.js';
-import { splitSurface } from '../public/surface-contract.js';
-import { SURFACE_HINT_PATCH } from './surface-hints.js';
+import { getPath, splitSurface } from '../public/surface-contract.js';
+import { GENUI_V2_ENABLED, SURFACE_HINT_PATCH, SURFACE_HINT_PATCH_V2 } from './surface-hints.js';
 import { StreamingFenceSplitter, SurfaceStreamCompiler } from './surface-compiler.js';
+import { extractUiBrief, synthesizeSurfaceStream } from './gui-agent.js';
 
 // 深度任务运行登记表: sessionId -> { startedAt, surfaceId?, actionId? }
 // 关键语义: 深度执行与客户端连接解耦——手机锁屏/断网只是观众离席,
@@ -220,22 +221,200 @@ export function buildActionPrompt(surface: Surface, action: SurfaceAction, draft
   const head = [
     `[工作台动作] 工作台 ${surface.id}（版本 r${surface.revision}，标题「${surface.title || '未命名'}」）`,
     `动作：${action.name}（「${actionLabel(surface, action)}」）`,
-    `参数：${clipText(action.context, 12_000)}`,
+    `参数与派生摘要：${clipText(action.context, 12_000)}`,
   ];
   if (action.payload !== undefined) {
     // 脚本岛的自由输入：形状服务端校验不了，原样转述，语义由模型自己判断
     head.push(`用户输入（脚本界面收集，自由形状）：${clipText(action.payload, 6_000)}`);
   }
   if (drafts.length) {
-    head.push('用户随动作提交的草稿（用户在工作台里改过、尚未写回的内容）：');
-    for (const d of drafts) head.push(`- ${d.path}：${clipText(d.value, 6_000)}`);
+    head.push('用户偏好变动与草稿（用户在工作台里调过、尚未写回的字段）：');
+    for (const d of drafts) {
+      const prev = getPath(surface.data, d.path);
+      const diffSuffix = prev !== undefined && JSON.stringify(prev) !== JSON.stringify(d.value)
+        ? `（原值：${clipText(prev, 200)}）`
+        : '';
+      head.push(`- ${d.path}：${clipText(d.value, 6_000)}${diffSuffix}`);
+    }
   }
-  head.push('', '请执行这个动作，并按下面的规则用补丁把结果写回工作台。',
+  head.push('', '请执行这个动作，并按下面的规则把更新结果写回工作台。',
     '如果这个动作的语义是把草稿写回（例如「保存」），就把上面草稿里的路径原样放进 patch.data。');
+  const patchHint = GENUI_V2_ENABLED ? SURFACE_HINT_PATCH_V2 : SURFACE_HINT_PATCH;
   const outline = `组件：\n${componentOutline(surface.components)}`;
-  const withState = `${head.join('\n')}\n当前状态（JSON，长文本只显示开头）：\n${stateView(surface.data)}\n${outline}${SURFACE_HINT_PATCH}`;
+  const withState = `${head.join('\n')}\n当前状态（JSON，长文本只显示开头）：\n${stateView(surface.data)}\n${outline}${patchHint}`;
   if (withState.length <= 60_000) return withState;
-  return `${head.join('\n')}\n（当前状态过长已省略，字段以参数、草稿和组件清单为准）\n${outline}${SURFACE_HINT_PATCH}`;
+  return `${head.join('\n')}\n（当前状态过长已省略，字段以参数、草稿和组件清单为准）\n${outline}${patchHint}`;
+}
+
+/* ---------------- 挂起的 ui-brief（GUI Synthesizer 独立重试） ---------------- */
+
+const PENDING_BRIEF_PREFIX = 'ui_brief:';
+
+export interface PendingBriefRecord {
+  sessionId: string;
+  anchorNodeId: string;
+  hermesGen: number;
+  brief: UiBrief;
+  userPrompt: string;
+  proseSummary: string;
+  allowScripts: boolean;
+  createdAt: number;
+  lastError?: string;
+}
+
+export function savePendingBrief(rec: PendingBriefRecord): void {
+  try {
+    getDb().upsert('meta', { key: `${PENDING_BRIEF_PREFIX}${rec.anchorNodeId}`, value: JSON.stringify(rec) });
+  } catch (err) {
+    console.warn('[genui-v2] 写入待重试 ui-brief 失败：', errorMessage(err));
+  }
+}
+
+export function markPendingBriefError(nodeId: string, error: string): void {
+  const rec = getPendingBrief(nodeId);
+  if (!rec) return;
+  savePendingBrief({ ...rec, lastError: error });
+}
+
+export function listPendingBriefsForSession(
+  sessionId: string,
+  onPath: Set<string>,
+  hermesGen: number,
+): { nodeId: string; title: string; error?: string }[] {
+  const out: { nodeId: string; title: string; error?: string }[] = [];
+  try {
+    for (const row of getDb().all('meta')) {
+      const key = typeof row.key === 'string' ? row.key : '';
+      if (!key.startsWith(PENDING_BRIEF_PREFIX)) continue;
+      const parsed = parseJson(typeof row.value === 'string' ? row.value : '');
+      if (
+        isPlainObject(parsed)
+        && parsed.sessionId === sessionId
+        && typeof parsed.anchorNodeId === 'string'
+        && onPath.has(parsed.anchorNodeId)
+        && (parsed.hermesGen || 0) === hermesGen
+        && isPlainObject(parsed.brief)
+      ) {
+        out.push({
+          nodeId: parsed.anchorNodeId,
+          title: typeof parsed.brief.title === 'string' ? parsed.brief.title : '交互工作台',
+          ...(typeof parsed.lastError === 'string' && parsed.lastError ? { error: parsed.lastError } : {}),
+        });
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+  return out;
+}
+
+export function getPendingBrief(nodeId: string): PendingBriefRecord | null {
+  try {
+    const row = getDb().get('meta', { key: `${PENDING_BRIEF_PREFIX}${nodeId}` });
+    if (!row || typeof row.value !== 'string') return null;
+    const parsed = parseJson(row.value);
+    if (
+      isPlainObject(parsed)
+      && typeof parsed.sessionId === 'string'
+      && typeof parsed.anchorNodeId === 'string'
+      && isPlainObject(parsed.brief)
+    ) {
+      return parsed as PendingBriefRecord;
+    }
+  } catch {
+    /* ignore */
+  }
+  return null;
+}
+
+export function clearPendingBrief(nodeId: string): void {
+  try {
+    getDb().delete('meta', { key: `${PENDING_BRIEF_PREFIX}${nodeId}` });
+  } catch {
+    /* ignore */
+  }
+}
+
+/** 独立重试 GUI Synthesizer：复用已落盘的 ui-brief，绝不重跑 Hermes */
+export async function retrySurfaceFromBrief(nodeId: string, send: (payload: ServerEvent) => void): Promise<{
+  ok: boolean;
+  surfaceId?: string;
+  error?: string;
+}> {
+  const rec = getPendingBrief(nodeId);
+  if (!rec) return { ok: false, error: '找不到可重试的工作台简报（可能已生成或已过期）' };
+  const session = getSession(rec.sessionId);
+  if (!session) {
+    clearPendingBrief(nodeId);
+    return { ok: false, error: '工作台所属会话已不存在' };
+  }
+  const onPath = new Set(pathOf(session).map((n) => n.id));
+  if (!onPath.has(rec.anchorNodeId) || (session.hermesGen || 0) !== rec.hermesGen) {
+    clearPendingBrief(nodeId);
+    return { ok: false, error: '该条回复已随回退或分支切换失效，无法再生成工作台' };
+  }
+  const existing = surfaces.bySession(session.id).find((s) => s.anchorNodeId === rec.anchorNodeId && s.status === 'active');
+  if (existing) {
+    clearPendingBrief(nodeId);
+    const snap = surfaces.snapshot(existing.id);
+    send({ type: 'surface_end', streamId: `retry-${nodeId}`, ok: true, surfaceId: existing.id, surface: snap, trace: existing.buildTrace || [] });
+    return { ok: true, surfaceId: existing.id };
+  }
+
+  const compiled = await synthesizeSurfaceStream({
+    mode: 'create',
+    brief: rec.brief,
+    userPrompt: rec.userPrompt,
+    proseSummary: rec.proseSummary,
+    allowScripts: rec.allowScripts,
+    emit: (se) => send(se),
+  });
+  if (compiled.mode !== 'create' || !compiled.ok || !compiled.surface) {
+    const why = compiled.errors.join('；') || '工作台编译未通过校验';
+    markPendingBriefError(nodeId, why);
+    send({
+      type: 'surface_end',
+      streamId: compiled.streamId,
+      ok: false,
+      error: why,
+      trace: compiled.trace,
+      retryNodeId: nodeId,
+    });
+    return { ok: false, error: why };
+  }
+  try {
+    flush();
+    const created = await surfaces.create({
+      sessionId: session.id,
+      anchorNodeId: rec.anchorNodeId,
+      surface: compiled.surface,
+      hermesGen: session.hermesGen || 0,
+      buildTrace: compiled.trace,
+    });
+    clearPendingBrief(nodeId);
+    const snap = surfaces.snapshot(created.surface.id);
+    send({
+      type: 'surface_end',
+      streamId: compiled.streamId,
+      ok: true,
+      surfaceId: created.surface.id,
+      surface: snap,
+      trace: compiled.trace,
+    });
+    return { ok: true, surfaceId: created.surface.id };
+  } catch (err) {
+    const why = errorMessage(err);
+    markPendingBriefError(nodeId, why);
+    send({
+      type: 'surface_end',
+      streamId: compiled.streamId,
+      ok: false,
+      error: why,
+      trace: compiled.trace,
+      retryNodeId: nodeId,
+    });
+    return { ok: false, error: why };
+  }
 }
 
 /** 写进消息树的动作节点：给人看的简版，完整参数在工作台的动作记录里 */
@@ -296,13 +475,15 @@ export function openSse(res: ServerResponse) {
  *   - 客户端断开只影响 send，执行与落库照常
  *   - surface 给定时是动作轮：只接受补丁；否则是聊天轮：可以新开一个工作台
  */
-export async function runDeepTurn({ session, userNode, prompt, images, textFiles, browserPreview = false, send = () => {}, signal, surface = null }: {
+export async function runDeepTurn({ session, userNode, prompt, rawUserPrompt, images, textFiles, browserPreview = false, allowScripts = true, send = () => {}, signal, surface = null }: {
   session: SessionTree;
   userNode: ChatNode | null;
   prompt: string;
+  rawUserPrompt?: string;
   images?: string[];
   textFiles?: { name: string; text: string }[];
   browserPreview?: boolean;
+  allowScripts?: boolean;
   send?: (payload: ServerEvent) => void;
   signal?: AbortSignal;
   surface?: Surface | null;
@@ -340,6 +521,8 @@ export async function runDeepTurn({ session, userNode, prompt, images, textFiles
   const toolLog: { key: string; tool: string; label: string; status: string; ts: number; ms?: number }[] = [];   // 前端工具卡的持久化摘要
 
   let streamCompiler: SurfaceStreamCompiler | null = null;
+  let sawBriefFence = false;
+  let briefBuf = '';
   const fenceSplitter = new StreamingFenceSplitter({
     onProse: (piece) => {
       proseContent += piece;
@@ -361,6 +544,14 @@ export async function runDeepTurn({ session, userNode, prompt, images, textFiles
     onFenceEnd: () => {
       /* 终态落库后统一发 surface_end，确保携带持久化后的真实 surfaceId */
     },
+    onBriefStart: () => {
+      sawBriefFence = true;
+      briefBuf = '';
+    },
+    onBriefChunk: (chunk) => {
+      briefBuf += chunk;
+    },
+    onBriefEnd: () => {},
   });
 
   const emitFn = (evt: any) => {
@@ -465,13 +656,18 @@ export async function runDeepTurn({ session, userNode, prompt, images, textFiles
   // 一旦跳过 setLeaf，会话就会停在「有节点但 leafId 为空」的坏状态。
   // 中止时 content 里已经有部分文字，也要落库（aborted 只表示没说完）。
   const hasStreamSurface = !streamError && !!streamCompiler;
+  const hasBriefFence = !streamError && !hasStreamSurface && sawBriefFence;
   const abortedWithText = !!streamError?.aborted && proseContent.trim().length > 0;
   if (((!streamError || abortedWithText) && (proseContent.trim() || content.trim())) && userNode) {
-    const rawVisible = hasStreamSurface ? proseContent.trim() : (streamError ? proseContent : content);
-    const artifact = !streamError && !hasStreamSurface ? splitArtifact(rawVisible) : null;
-    let visible = artifact?.content ?? rawVisible;
+    const rawVisible = (hasStreamSurface || hasBriefFence) ? proseContent.trim() : (streamError ? proseContent : content);
+    const briefExtracted = hasBriefFence
+      ? extractUiBrief(`\`\`\`ui-brief\n${briefBuf}\n\`\`\``)
+      : (!streamError && !hasStreamSurface ? extractUiBrief(rawVisible) : null);
+    const proseAfterBrief = !hasBriefFence && briefExtracted ? briefExtracted.content : rawVisible;
+    const artifact = !streamError && !hasStreamSurface && !briefExtracted ? splitArtifact(proseAfterBrief) : null;
+    let visible = artifact?.content ?? proseAfterBrief;
     let artifactHtml = artifact?.html;
-    const split = !streamError && !hasStreamSurface ? splitSurface(visible) : null;
+    const split = !streamError && !hasStreamSurface && !briefExtracted ? splitSurface(visible) : null;
     const parsed = split && !split.error ? parseJson(split.json) : undefined;
     if (split) {
       visible = split.content;
@@ -489,6 +685,7 @@ export async function runDeepTurn({ session, userNode, prompt, images, textFiles
       }
     }
 
+    // 阶段 1：先落库 Hermes 的调研正文——即使下游 GUI Synthesizer 失败或超时，调研结论也绝不丢失
     const assistantNode = addNode(sessionId, {
       parentId: userNode.id,
       role: 'assistant',
@@ -507,8 +704,117 @@ export async function runDeepTurn({ session, userNode, prompt, images, textFiles
     out.artifactHtml = artifactHtml;
 
     let surfaceHandled = false;   // 这一轮真的开出/更新了工作台（围栏里是补丁时不算）
-    let surfaceAttempted = parsed !== undefined;
-    if (hasStreamSurface && streamCompiler && assistantNode) {
+    let surfaceAttempted = parsed !== undefined || !!briefExtracted;
+    if (briefExtracted && assistantNode) {
+      flush();
+      if (!briefExtracted.brief) {
+        const why = briefExtracted.error || 'ui-brief 解析失败';
+        if (surface) out.surfaceResult = { ok: false, error: why };
+        else send({ type: 'notice', text: `工作台简报无效，已忽略：${why}` });
+      } else if (surface) {
+        // 动作轮的 ui-brief：交给 GUI Synthesizer 做增量补丁编译
+        const compiled = await synthesizeSurfaceStream({
+          mode: 'patch',
+          baseSurface: surface,
+          brief: briefExtracted.brief,
+          proseSummary: visible,
+          allowScripts,
+          emit: (se) => send(se),
+        });
+        if (compiled.mode !== 'patch' || !compiled.ok || !compiled.patch) {
+          const why = compiled.errors.join('；') || 'GUI 子代理补丁编译失败';
+          out.surfaceResult = { ok: false, error: why };
+          send({ type: 'surface_end', streamId: compiled.streamId, ok: false, error: why, trace: compiled.trace });
+        } else {
+          try {
+            const { changedPaths, warnings } = await surfaces.applyModelPatch(surface.id, { patch: compiled.patch });
+            out.surfaceResult = { ok: true, changedPaths, warnings: [...compiled.warnings, ...warnings] };
+            out.surfaceId = surface.id;
+            out.snapshot = surfaces.snapshot(surface.id);
+            surfaceHandled = true;
+            send({
+              type: 'surface_end',
+              streamId: compiled.streamId,
+              ok: true,
+              surfaceId: surface.id,
+              surface: out.snapshot,
+              changedComponentIds: compiled.changedComponentIds,
+              changedPaths,
+              trace: compiled.trace,
+            });
+          } catch (err) {
+            const why = errorMessage(err);
+            out.surfaceResult = { ok: false, error: why };
+            send({ type: 'surface_end', streamId: compiled.streamId, ok: false, error: why, trace: compiled.trace });
+          }
+        }
+      } else {
+        // 阶段 2（双 Agent 分工）：先落盘 ui-brief 供失败独立重试，再由 GUI Synthesizer 流式装配工作台
+        savePendingBrief({
+          sessionId,
+          anchorNodeId: assistantNode.id,
+          hermesGen: session.hermesGen || 0,
+          brief: briefExtracted.brief,
+          userPrompt: rawUserPrompt || prompt.slice(0, 800),
+          proseSummary: visible.slice(0, 1200),
+          allowScripts,
+          createdAt: Date.now(),
+        });
+        const compiled = await synthesizeSurfaceStream({
+          mode: 'create',
+          brief: briefExtracted.brief,
+          userPrompt: rawUserPrompt || prompt.slice(0, 800),
+          proseSummary: visible,
+          allowScripts,
+          emit: (se) => send(se),
+        });
+        if (compiled.mode !== 'create' || !compiled.ok || !compiled.surface) {
+          const why = compiled.errors.join('；') || '工作台编译未通过校验';
+          markPendingBriefError(assistantNode.id, why);
+          send({
+            type: 'surface_end',
+            streamId: compiled.streamId,
+            ok: false,
+            error: why,
+            trace: compiled.trace,
+            retryNodeId: assistantNode.id,
+          });
+        } else {
+          try {
+            const created = await surfaces.create({
+              sessionId,
+              anchorNodeId: assistantNode.id,
+              surface: compiled.surface,
+              hermesGen: session.hermesGen || 0,
+              buildTrace: compiled.trace,
+            });
+            clearPendingBrief(assistantNode.id);
+            out.surfaceId = created.surface.id;
+            out.snapshot = surfaces.snapshot(created.surface.id);
+            surfaceHandled = true;
+            send({
+              type: 'surface_end',
+              streamId: compiled.streamId,
+              ok: true,
+              surfaceId: created.surface.id,
+              surface: out.snapshot,
+              trace: compiled.trace,
+            });
+          } catch (err) {
+            const why = errorMessage(err);
+            markPendingBriefError(assistantNode.id, why);
+            send({
+              type: 'surface_end',
+              streamId: compiled.streamId,
+              ok: false,
+              error: why,
+              trace: compiled.trace,
+              retryNodeId: assistantNode.id,
+            });
+          }
+        }
+      }
+    } else if (hasStreamSurface && streamCompiler && assistantNode) {
       surfaceAttempted = true;
       flush();
       const compiled = streamCompiler.finalize();
@@ -663,6 +969,76 @@ export async function runSurfaceAction(
   flush();
   await surfaces.markActionRunning(surface.id, action.id, userNode?.id || null);
   send({ type: 'action', actionId: action.id, state: 'running', userNodeId: userNode?.id || null });
+
+  // L1 纯视图重构（Button.scope === 'ui_only'）：直达 GUI Synthesizer 局部打补丁，无需唤醒 Hermes
+  const sourceComp = surface.components.find((c: { id: string }) => c.id === action.sourceComponentId);
+  if (sourceComp?.type === 'Button' && sourceComp.scope === 'ui_only') {
+    let error: string | null = null;
+    let changedPaths: string[] = [];
+    let assistantNodeId: string | null = null;
+    try {
+      const compiled = await synthesizeSurfaceStream({
+        mode: 'patch',
+        baseSurface: surface,
+        actionRequest: { action, drafts, payload },
+        allowScripts: true,
+        emit: (se) => send(se),
+      });
+      if (compiled.mode !== 'patch' || !compiled.ok || !compiled.patch) {
+        error = compiled.errors.join('；') || '视图调整未通过校验';
+        send({ type: 'surface_end', streamId: compiled.streamId, ok: false, error, trace: compiled.trace });
+      } else {
+        const applied = await surfaces.applyModelPatch(surface.id, { patch: compiled.patch });
+        changedPaths = applied.changedPaths;
+        const assistantNode = userNode
+          ? addNode(session.id, {
+              parentId: userNode.id,
+              role: 'assistant',
+              deep: true,
+              content: `已直接调整工作台视图（${actionLabel(surface, action)}）。`,
+              model: session.model,
+            })
+          : null;
+        if (assistantNode) {
+          setLeaf(session.id, assistantNode.id);
+          assistantNodeId = assistantNode.id;
+        }
+        const snap = surfaces.snapshot(surface.id);
+        send({
+          type: 'surface_end',
+          streamId: compiled.streamId,
+          ok: true,
+          surfaceId: surface.id,
+          surface: snap,
+          changedComponentIds: compiled.changedComponentIds,
+          changedPaths,
+          trace: compiled.trace,
+        });
+        await surfaces.markActionDone(surface.id, action.id, {
+          assistantNodeId,
+          resultingRevision: surfaces.get(surface.id).revision,
+          patchSummary: { changedPaths, warnings: [...compiled.warnings, ...applied.warnings] },
+        });
+      }
+    } catch (err) {
+      error = errorMessage(err, '视图调整失败');
+    }
+    if (error) {
+      try {
+        await surfaces.markActionFailed(surface.id, action.id, error);
+      } catch { /* 会话可能已删 */ }
+    }
+    send({
+      type: 'action_end',
+      actionId: action.id,
+      state: error ? 'failed' : 'done',
+      error,
+      assistantId: assistantNodeId,
+      changedPaths,
+      surface: surfaces.snapshot(surface.id),
+    });
+    return;
+  }
 
   let turn;
   try {
@@ -878,10 +1254,12 @@ async function persistRecoveredAssistant(rec: InflightDeepRecord, content: strin
 
   const hasStreamOps = !!streamCompiler;
   const rawVisible = hasStreamOps ? streamProse.trim() : content;
-  const artifact = hasStreamOps ? null : splitArtifact(rawVisible);
-  let visible = artifact?.content ?? rawVisible;
+  const briefExtracted = hasStreamOps ? null : extractUiBrief(rawVisible);
+  const proseAfterBrief = briefExtracted ? briefExtracted.content : rawVisible;
+  const artifact = (hasStreamOps || briefExtracted) ? null : splitArtifact(proseAfterBrief);
+  let visible = artifact?.content ?? proseAfterBrief;
   let artifactHtml = artifact?.html;
-  const split = hasStreamOps ? null : splitSurface(visible);
+  const split = (hasStreamOps || briefExtracted) ? null : splitSurface(visible);
   const parsed = split && !split.error ? parseJson(split.json) : undefined;
   if (split) {
     visible = split.content;
@@ -906,8 +1284,19 @@ async function persistRecoveredAssistant(rec: InflightDeepRecord, content: strin
   setLeaf(rec.sessionId, assistantNode?.id || userNode.id);
 
   let surfaceHandled = false;
-  let surfaceAttempted = parsed !== undefined;
-  if (hasStreamOps && streamCompiler && assistantNode) {
+  let surfaceAttempted = parsed !== undefined || !!briefExtracted;
+  if (briefExtracted?.brief && assistantNode) {
+    savePendingBrief({
+      sessionId: rec.sessionId,
+      anchorNodeId: assistantNode.id,
+      hermesGen: session.hermesGen || 0,
+      brief: briefExtracted.brief,
+      userPrompt: userNode.content || '',
+      proseSummary: visible.slice(0, 1200),
+      allowScripts: true,
+      createdAt: Date.now(),
+    });
+  } else if (hasStreamOps && streamCompiler && assistantNode) {
     surfaceAttempted = true;
     const compiled = (streamCompiler as SurfaceStreamCompiler).finalize();
     if (compiled.ok && compiled.mode === 'create' && compiled.surface) {

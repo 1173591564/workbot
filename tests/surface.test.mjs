@@ -59,7 +59,7 @@ test('workbench: open, then two action rounds patch only what the model touched'
     '第二段已经够短了，不用改。',
   ];
   const hermes = await startFakeHermes(t, (entry, i, res) => streamText(res, replies[Math.min(i, replies.length - 1)]));
-  const bot = await startChatbot(t, { hermesUrl: hermes.url });
+  const bot = await startChatbot(t, { hermesUrl: hermes.url, env: { GENUI_V2: '0' } });
 
   const { sessionId, assistantId, surfaceId, snapshot, events } = await openWorkbench(bot);
   assert.equal(surfaceId, 'sf-' + surfaceId.slice(3));
@@ -368,7 +368,7 @@ test('workbench: a full workbench instead of a patch fails the action without to
 
 test('workbench: scripts:false 的深发不带脚本岛协议，声明式协议保留', async (t) => {
   const hermes = await startFakeHermes(t, (entry, i, res) => streamText(res, OPEN));
-  const bot = await startChatbot(t, { hermesUrl: hermes.url });
+  const bot = await startChatbot(t, { hermesUrl: hermes.url, env: { GENUI_V2: '0' } });
   // 默认（不带 scripts 字段）：提示词里带脚本岛协议
   await sseEvents(await bot.chat({ message: '一', deep: true }));
   assert.match(hermes.requests[0].text, /wb\.onState/);

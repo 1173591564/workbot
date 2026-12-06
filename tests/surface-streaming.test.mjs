@@ -421,8 +421,11 @@ test('Playwright E2E（桌面 + 手机）：实时骨架生长、Live Build Trac
   patchGate.release();
 
   await dp.waitForFunction(() => {
-    const badge = document.querySelector('.surface.is-expanded [data-component-id="badgeNew"]');
-    return !!badge && badge.textContent.includes('已补充 1 家大理高分推荐');
+    const s = document.querySelector('.surface.is-expanded');
+    const badge = s?.querySelector('[data-component-id="badgeNew"]');
+    return !!s && !s.classList.contains('is-building')
+      && !!badge && badge.textContent.includes('已补充 1 家大理高分推荐')
+      && (s.querySelector('.surface-meta')?.textContent || '').includes('v2');
   }, null, { timeout: 8000 });
   const afterPatch = await dp.evaluate(() => ({
     badgeText: document.querySelector('.surface.is-expanded [data-component-id="badgeNew"]')?.textContent || '',

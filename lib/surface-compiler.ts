@@ -33,7 +33,8 @@ import type {
   SurfaceTraceItem,
 } from './types.js';
 
-export const SURFACE_OPS_FENCE = /^```surface-ops[ \t]*\r?$/m;
+export const SURFACE_OPS_FENCE = /^ {0,3}```surface-ops[ \t]*\r?$/;
+export const UI_BRIEF_FENCE = /^ {0,3}```ui-brief[ \t]*\r?$/;
 const MAX_OPS = 240;
 
 const isPlainObject = (v: unknown): v is Record<string, any> =>
@@ -99,6 +100,7 @@ export interface CompilerEmit {
 export interface CompileCreateResult {
   ok: boolean;
   mode: 'create';
+  streamId: string;
   surface?: {
     title: string;
     components: { id: string; type?: string; [k: string]: any }[];
@@ -114,6 +116,7 @@ export interface CompileCreateResult {
 export interface CompilePatchResult {
   ok: boolean;
   mode: 'patch';
+  streamId: string;
   patch?: {
     data: Record<string, unknown>;
     components: { id: string; type?: string; [k: string]: any }[];
@@ -498,6 +501,7 @@ export class SurfaceStreamCompiler {
         return {
           ok: false,
           mode: 'patch',
+          streamId: this.streamId,
           changedComponentIds: [],
           changedPaths: [],
           trace,
@@ -520,6 +524,7 @@ export class SurfaceStreamCompiler {
         return {
           ok: false,
           mode: 'patch',
+          streamId: this.streamId,
           changedComponentIds: [],
           changedPaths: [],
           trace,
@@ -531,6 +536,7 @@ export class SurfaceStreamCompiler {
       return {
         ok: true,
         mode: 'patch',
+        streamId: this.streamId,
         patch: checked.patch as CompilePatchResult['patch'],
         changedComponentIds: [...this.patchCompIds],
         changedPaths: Object.keys(checked.patch.data || {}),
@@ -566,6 +572,7 @@ export class SurfaceStreamCompiler {
       return {
         ok: false,
         mode: 'create',
+        streamId: this.streamId,
         trace,
         errors: checked.errors,
         warnings,
@@ -575,6 +582,7 @@ export class SurfaceStreamCompiler {
     return {
       ok: true,
       mode: 'create',
+      streamId: this.streamId,
       surface: checked.surface,
       trace,
       errors: [],
@@ -590,46 +598,56 @@ export class SurfaceStreamCompiler {
 }
 
 /**
- * 增量围栏剥离器：识别正文里的 ```surface-ops 围栏，
- * 在流式接收期间实时把围栏之前的正文推给聊天区、把围栏内的 NDJSON 行喂给 SurfaceStreamCompiler。
+ * 增量围栏剥离器：识别正文里的 ```surface-ops 与 ```ui-brief 围栏，
+ * 在流式接收期间实时把正文推给聊天区、把 ```surface-ops 喂给 SurfaceStreamCompiler、
+ * 并把 ```ui-brief 静默截获留给下游 GUI Synthesizer，不让原始 JSON 在聊天泡泡里闪烁。
  */
 export class StreamingFenceSplitter {
   private buf = '';
-  private inFence = false;
+  private fenceKind: null | 'surface-ops' | 'ui-brief' = null;
   private fenceClosed = false;
   private readonly onProse: (text: string) => void;
   private readonly onFenceStart: () => void;
   private readonly onFenceChunk: (text: string) => void;
   private readonly onFenceEnd: () => void;
+  private readonly onBriefStart?: () => void;
+  private readonly onBriefChunk?: (text: string) => void;
+  private readonly onBriefEnd?: () => void;
 
   constructor(handlers: {
     onProse: (text: string) => void;
     onFenceStart: () => void;
     onFenceChunk: (text: string) => void;
     onFenceEnd: () => void;
+    onBriefStart?: () => void;
+    onBriefChunk?: (text: string) => void;
+    onBriefEnd?: () => void;
   }) {
     this.onProse = handlers.onProse;
     this.onFenceStart = handlers.onFenceStart;
     this.onFenceChunk = handlers.onFenceChunk;
     this.onFenceEnd = handlers.onFenceEnd;
+    this.onBriefStart = handlers.onBriefStart;
+    this.onBriefChunk = handlers.onBriefChunk;
+    this.onBriefEnd = handlers.onBriefEnd;
   }
 
   get foundFence(): boolean {
-    return this.inFence || this.fenceClosed;
+    return this.fenceKind === 'surface-ops' || this.fenceClosed;
   }
 
   feed(chunk: string): void {
     if (!chunk) return;
     this.buf += chunk;
-    // 按完整行切分处理，避免 ```surface-ops 被拆在两个 SSE chunk 边界上漏判
+    // 按完整行切分处理，避免围栏头被拆在两个 SSE chunk 边界上漏判
     let nl: number;
     while ((nl = this.buf.indexOf('\n')) >= 0) {
       const lineWithNl = this.buf.slice(0, nl + 1);
       this.buf = this.buf.slice(nl + 1);
       this.processLine(lineWithNl);
     }
-    // 若当前未进入围栏且缓冲首部不可能形成 ```surface-ops，可提前吐出正文以保持逐字流畅度
-    if (!this.inFence && !this.fenceClosed && this.buf && !this.couldStartFence(this.buf)) {
+    // 若当前未进入围栏且缓冲首部不可能形成受管围栏，可提前吐出正文以保持逐字流畅度
+    if (!this.fenceKind && !this.fenceClosed && this.buf && !this.couldStartFence(this.buf)) {
       const safe = this.buf;
       this.buf = '';
       this.onProse(safe);
@@ -637,42 +655,52 @@ export class StreamingFenceSplitter {
   }
 
   flush(): void {
-    if (!this.buf) return;
-    const tail = this.buf;
-    this.buf = '';
-    this.processLine(tail);
-    if (this.inFence) {
-      this.inFence = false;
+    if (this.buf) {
+      const tail = this.buf;
+      this.buf = '';
+      this.processLine(tail);
+    }
+    if (this.fenceKind) {
+      const kind = this.fenceKind;
+      this.fenceKind = null;
       this.fenceClosed = true;
-      this.onFenceEnd();
+      if (kind === 'surface-ops') this.onFenceEnd();
+      else this.onBriefEnd?.();
     }
   }
 
   private couldStartFence(s: string): boolean {
     const trimmed = s.replace(/^ {0,3}/, '');
     if (!trimmed) return true;
-    const prefix = '```surface-ops';
-    if (trimmed.length <= prefix.length) return prefix.startsWith(trimmed);
-    return trimmed.startsWith(prefix);
+    const candidates = this.onBriefStart ? ['```surface-ops', '```ui-brief'] : ['```surface-ops'];
+    return candidates.some((prefix) => (trimmed.length <= prefix.length ? prefix.startsWith(trimmed) : trimmed.startsWith(prefix)));
   }
 
   private processLine(lineWithNl: string): void {
     const line = lineWithNl.replace(/\r?\n$/, '');
-    if (!this.inFence) {
+    if (!this.fenceKind) {
       if (!this.fenceClosed && SURFACE_OPS_FENCE.test(line)) {
-        this.inFence = true;
+        this.fenceKind = 'surface-ops';
         this.onFenceStart();
+        return;
+      }
+      if (!this.fenceClosed && this.onBriefStart && UI_BRIEF_FENCE.test(line)) {
+        this.fenceKind = 'ui-brief';
+        this.onBriefStart();
         return;
       }
       this.onProse(lineWithNl);
     } else {
       if (/^ {0,3}`{3,}[ \t]*$/.test(line)) {
-        this.inFence = false;
+        const kind = this.fenceKind;
+        this.fenceKind = null;
         this.fenceClosed = true;
-        this.onFenceEnd();
+        if (kind === 'surface-ops') this.onFenceEnd();
+        else this.onBriefEnd?.();
         return;
       }
-      this.onFenceChunk(lineWithNl);
+      if (this.fenceKind === 'surface-ops') this.onFenceChunk(lineWithNl);
+      else this.onBriefChunk?.(lineWithNl);
     }
   }
 }

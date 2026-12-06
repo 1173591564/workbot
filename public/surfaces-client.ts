@@ -100,6 +100,56 @@ function rememberHighlight(surfaceId: string, componentIds?: string[], paths?: s
   recentHighlights.set(surfaceId, { componentIds, paths, until: Date.now() + 2000 });
 }
 
+export function syncPendingBriefs(list: { nodeId: string; title: string; error?: string }[] | null | undefined) {
+  const next = new Map<string, { nodeId: string; title: string; error?: string }>();
+  for (const item of list || []) {
+    if (item && typeof item.nodeId === 'string') next.set(item.nodeId, item);
+  }
+  state.pendingBriefs = next;
+}
+
+/** 为 GUI Synthesizer 失败的消息挂载持久化重试卡片（刷新/重绘后仍可一键重编译，无需重跑 Hermes） */
+export function mountPendingBrief(msgNode: HTMLElement, item: { nodeId: string; title: string; error?: string }) {
+  const key = `pending-${item.nodeId}`;
+  const placeholder: SurfaceSnapshot = {
+    surfaceId: key,
+    sessionId: state.sessionId || undefined,
+    title: item.title || '交互工作台',
+    revision: 1,
+    status: 'active',
+    components: [],
+    data: {},
+    fieldRev: {},
+    actions: [],
+  };
+  let liveId = key;
+  const current = () => state.surfaces.get(liveId) || placeholder;
+  const view = createSurfaceView({
+    snapshot: placeholder,
+    drafts: {},
+    streaming: false,
+    isBusy: () => state.surfaceRuns.has(liveId) || inFlight.has(liveId),
+    onDraft: (path, value) => {
+      view.setDrafts(setDraft(liveId, current(), path, value), path);
+      scheduleHeightRefresh();
+    },
+    onResolve: (path, choice) => {
+      view.setDrafts(resolveConflict(liveId, current(), path, choice));
+      scheduleHeightRefresh();
+    },
+    onAction: (button) => runSurfaceAction(liveId, button),
+    onRetry: (retryId) => { void retrySurfaceSynthesis(retryId, view, msgNode); },
+  });
+  (view as any).__rebindId = (nextId: string) => { liveId = nextId; };
+  view.finalizeStream(null, {
+    ok: false,
+    error: item.error || '工作台构建未完成，可点击下方按钮重试',
+    retryNodeId: item.nodeId,
+  });
+  msgNode.querySelector('.prose')?.after(view.node);
+  return view;
+}
+
 export function mountSurface(msgNode: HTMLElement, snapshot: SurfaceSnapshot) {
   const surfaceId = snapshot.surfaceId;
   const current = () => state.surfaces.get(surfaceId) || snapshot;
@@ -177,6 +227,7 @@ export function handleStreamSurfaceEvent(msgNode: HTMLElement, evt: any): { fina
         scheduleHeightRefresh();
       },
       onAction: (button) => runSurfaceAction(liveId, button),
+      onRetry: (retryId) => { void retrySurfaceSynthesis(retryId, view, msgNode); },
     });
     msgNode.querySelector('.prose')?.after(view.node);
     state.surfaces.set(streamId, placeholder);
@@ -233,6 +284,7 @@ export function handleStreamSurfaceEvent(msgNode: HTMLElement, evt: any): { fina
       } else if (realId) {
         state.surfaces.set(realId, evt.surface);
       }
+      if (evt.surface?.anchorNodeId) state.pendingBriefs.delete(evt.surface.anchorNodeId);
       mergeSnapshot(realId, evt.surface);
       rememberHighlight(realId, evt.changedComponentIds, evt.changedPaths);
       entry.view.finalizeStream(evt.surface, {
@@ -247,15 +299,102 @@ export function handleStreamSurfaceEvent(msgNode: HTMLElement, evt: any): { fina
       return { finalizedSnapshot: evt.surface };
     }
     if (entry.mode === 'create') {
+      const prevTitle = state.surfaces.get(entry.key)?.title || '交互工作台';
       state.surfaces.delete(entry.key);
       state.surfaceViews.delete(entry.key);
+      if (entry.view.isExpanded?.()) entry.view.setExpanded(false);
+      if (evt.retryNodeId) {
+        state.pendingBriefs.set(evt.retryNodeId, {
+          nodeId: evt.retryNodeId,
+          title: prevTitle,
+          error: evt.error,
+        });
+      }
     }
-    entry.view.finalizeStream(null, { ok: false, error: evt.error, trace: evt.trace });
+    entry.view.finalizeStream(null, {
+      ok: false,
+      error: evt.error,
+      trace: evt.trace,
+      retryNodeId: evt.retryNodeId,
+    });
     scheduleHeightRefresh();
     return {};
   }
 
   return {};
+}
+
+/** 独立重试 GUI Synthesizer：复用服务端落盘的 ui-brief，直接流回当前卡片而不重跑 Hermes */
+export async function retrySurfaceSynthesis(nodeId: string, existingView: any, msgNode: HTMLElement) {
+  let boundStreamId = '';
+  try {
+    const res = await fetch('/api/surfaces/retry', {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ nodeId }),
+    });
+    if (res.status === 401) {
+      showAuthGate();
+      return;
+    }
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      const msg = err.error || `HTTP ${res.status}`;
+      existingView.finalizeStream(null, { ok: false, error: msg, retryNodeId: nodeId });
+      toast(msg, true);
+      return;
+    }
+    if (!res.body) throw new Error('浏览器不支持流式读取');
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      let sep: number;
+      while ((sep = buf.indexOf('\n\n')) >= 0) {
+        const raw = buf.slice(0, sep);
+        buf = buf.slice(sep + 2);
+        for (const line of raw.split('\n')) {
+          if (!line.startsWith('data:')) continue;
+          const payload = line.slice(5).trim();
+          if (!payload) continue;
+          let evt: any;
+          try { evt = JSON.parse(payload); } catch { continue; }
+          if (evt.type === 'surface_start' && evt.streamId) {
+            boundStreamId = String(evt.streamId);
+            existingView.resetForStream(boundStreamId, evt.title);
+            (existingView as any).__rebindId?.(boundStreamId);
+            const placeholder: SurfaceSnapshot = {
+              surfaceId: boundStreamId,
+              sessionId: state.sessionId || undefined,
+              title: evt.title || '正在重新构建工作台…',
+              revision: 1,
+              status: 'active',
+              components: [],
+              data: {},
+              fieldRev: {},
+              actions: [],
+            };
+            state.surfaces.set(boundStreamId, placeholder);
+            state.surfaceViews.set(boundStreamId, existingView);
+            streamingViews.set(boundStreamId, { view: existingView, key: boundStreamId, mode: 'create' });
+            if (!isNarrowViewport() && !existingView.isExpanded?.()) {
+              queueMicrotask(() => { if (existingView.node.isConnected) existingView.setExpanded(true); });
+            }
+          } else if (evt.type === 'surface_op' || evt.type === 'surface_trace' || evt.type === 'surface_end') {
+            handleStreamSurfaceEvent(msgNode, evt);
+          }
+        }
+      }
+    }
+  } catch (err) {
+    if (boundStreamId) streamingViews.delete(boundStreamId);
+    const msg = err instanceof Error ? err.message : '重试工作台失败';
+    existingView.finalizeStream(null, { ok: false, error: msg, retryNodeId: nodeId });
+    toast(msg, true);
+  }
 }
 
 /** 动作结果提示写进模块状态：renderMessages() 会销毁视图，提示不能跟着 DOM 一起没 */

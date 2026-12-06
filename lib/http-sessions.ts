@@ -23,6 +23,7 @@ import {
   surfaces,
   deepRuns,
   surfaceQueue,
+  listPendingBriefsForSession,
 } from './workbench.js';
 import {
   json,
@@ -116,6 +117,7 @@ export async function handleSessions(req: Req, res: Res, { pathname, method }: R
         surfaces: surfaces.bySession(s.id)
           .filter((sf) => onPath.has(sf.anchorNodeId))
           .map((sf) => surfaces.snapshot(sf.id)),
+        pendingBriefs: listPendingBriefsForSession(s.id, onPath, s.hermesGen || 0),
         session: {
           id: s.id,
           title: s.title,
