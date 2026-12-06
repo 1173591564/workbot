@@ -62,7 +62,9 @@ flowchart LR
 - **树形历史与并发保护**：支持编辑任意历史提问生成分支；`lib/session-lock.ts` 对快速通道实施会话级并发互斥，第二发并发请求返回 `409` 并安全退回草稿。
 
 ### 2. 长耗时深度任务（Hermes Agent）
-- **断连续跑与进度镜像**：提问落库即推进叶节点，`deepRuns` 在内存中持续镜像内容、思考与工具事件；客户端重连后通过会话详情接口自动轮询对账并在完成后重载。
+- **断连续跑与重启自动恢复**：提问落库即推进叶节点，`deepRuns` 在内存中持续镜像内容、思考与工具事件；同时在 `meta` 表登记在途记录，即使服务在任务执行中途重启，启动后也会自动只读轮询 Hermes 会话把完成的回答与工作台补回落库（绝不重复发问）。
+- **深度模式附件**：支持向 Hermes 发送多模态图片（经原生 `image_url` 通道）与纯文本/代码文件（以 `<attachment>` 块内联发送，数据库仅保存轻量附件芯片元数据）。
+- **任务完成提醒**：后台页签自动更新标题栏并触发浏览器桌面通知（已授权时，仅首次发起深度任务询问一次），前台轮询或锁屏回前台自动轻提示结果已就绪。
 - **上下文桥接与换线回退**：由快速会话切入深度模式时自动压缩近期历史作为背景；回退（`POST /api/sessions/:id/rewind`）通过本地截断、新一代 `hermesId` 绑定及下轮摘要重播实现线程一致性。
 - **浏览器视角预览（可选）**：启用 `HERMES_BROWSER_PREVIEW=1` 后，每轮任务可附带 Hermes 浏览器工作区截图用于观测进度，聊天页不落盘保存图像。
 
@@ -266,7 +268,7 @@ public/
   surface-contract.ts         工作台组件白名单、补丁、三方合并与动作校验（前后端共享）
   surface-drafts.ts / surface-renderer.ts / surfaces-client.ts
   artifact-contract.ts / artifact-form.ts
-  session-watch.ts / backup.ts / native.ts
+  session-watch.ts / backup.ts / native.ts / notify.ts
   http.ts / store.ts / shell.ts / layout.ts / errors.ts
 android-app/                  Android WebView 原生壳工程
   app/src/main/assets/www/migrate.html      旧版离线记录一次性迁移与跳转入口

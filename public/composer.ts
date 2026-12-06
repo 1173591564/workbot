@@ -4,6 +4,7 @@ import { ARTIFACT_FENCE, formatArtifactResponse } from './artifact-contract.js';
 import { SURFACE_FENCE } from './surface-contract.js';
 import { state, els, LS, el, fmtNum, hooks, ui, type Attachment } from './store.js';
 import { api, authHeaders, showAuthGate, toast } from './http.js';
+import { notifyDeepComplete, requestNotifyPermissionOnce } from './notify.js';
 import { capturePhoto, inShell } from './native.js';
 import {
   syncSessionSurfaces,
@@ -48,6 +49,33 @@ const PURPOSE_MAP = [
 export function isImageFileLike(name: string, type?: string): boolean {
   if (/^image\//i.test(type || '')) return true;
   return /\.(png|jpe?g|webp|gif|bmp|tiff?)$/i.test(String(name || ''));
+}
+
+export function isTextFileLike(name: string, type?: string): boolean {
+  if (/^text\//i.test(type || '')) return true;
+  if (/^application\/(json|xml|javascript|x-yaml|yaml|sql|x-sh)/i.test(type || '')) return true;
+  return /\.(txt|md|markdown|csv|tsv|json|js|ts|tsx|jsx|mjs|cjs|py|java|c|cpp|h|hpp|go|rs|html|htm|css|xml|yml|yaml|log|sh|sql|ini|toml|conf)$/i.test(String(name || ''));
+}
+
+const MAX_DEEP_TEXT_CHARS = 48_000;
+
+export async function readTextAttachment(file: File, maxChars = MAX_DEEP_TEXT_CHARS): Promise<string | null> {
+  try {
+    const raw = await file.text();
+    if (!raw || raw.includes('\u0000')) return null;
+    if (raw.length > maxChars) return `${raw.slice(0, maxChars)}\n…[已截断，原文共 ${raw.length} 字符]`;
+    return raw;
+  } catch {
+    return null;
+  }
+}
+
+async function prepareDeepImageUrl(file: File): Promise<{ url: string | null; tooBig: boolean }> {
+  let url = await shrinkImage(file);
+  if (!url) url = await fileToDataUrl(file);
+  if (!url || !url.startsWith('data:image/')) return { url: null, tooBig: false };
+  if (url.length > 1_200_000) return { url: null, tooBig: true };
+  return { url, tooBig: false };
 }
 
 export function purposeFor(name: string, type: string | undefined) {
@@ -210,9 +238,12 @@ export function convertImageToJpegFile(file: File, maxSpan = 2048, quality = 0.9
 
 export async function addFiles(fileList: FileList | File[]) {
   let warnedPro = false;
+  const deepOnly = state.deepLocked;
+  const preferDeep = state.deepLocked || state.deepMode;
   for (const file of Array.from(fileList)) {
     if (!file) continue;
     const isImg = isImageFileLike(file.name, file.type);
+    const isTxt = !isImg && isTextFileLike(file.name, file.type);
     const initialPurpose = purposeFor(file.name, file.type);
     const sizeLimit = isImg && initialPurpose === 'user_data' ? MAX_IMAGE_UPLOAD : MAX_UPLOAD;
     if (file.size > sizeLimit) {
@@ -224,46 +255,92 @@ export async function addFiles(fileList: FileList | File[]) {
       );
       continue;
     }
+    if (deepOnly && !isImg && !isTxt) {
+      toast(`深度模式目前支持图片与纯文本/代码文件，暂不支持「${file.name}」（PDF/Office 请在快速模式会话中解析）`, true);
+      continue;
+    }
     const item: Attachment = {
       name: file.name,
       size: file.size,
       purpose: initialPurpose,
       isImage: isImg || undefined,
+      rawFile: file,
       uploading: true,
     };
     state.attachments.push(item);
     renderAttachments();
     try {
-      let uploadTarget: File = file;
-      if (isImg && item.purpose !== 'user_data') {
-        const converted = await convertImageToJpegFile(file);
-        if (converted && converted.size <= MAX_IMAGE_UPLOAD) {
-          uploadTarget = converted;
-          item.purpose = 'user_data';
+      // 深度会话（已锁定）直接本地制备内联图片/文本，不消耗 DeepSeek Files 上传
+      if (deepOnly) {
+        if (isImg) {
+          const { url, tooBig } = await prepareDeepImageUrl(file);
+          if (tooBig || !url) throw new Error(tooBig ? '图片压缩后仍过大，请换小一点的图' : '无法读取该图片');
+          item.image = url;
+          item.deepInline = true;
+        } else {
+          const txt = await readTextAttachment(file);
+          if (!txt) throw new Error('无法作为纯文本读取该文件');
+          item.textContent = txt;
+          item.deepInline = true;
         }
-      }
-      const r = await uploadFile(uploadTarget, item.purpose);
-      item.fileId = r.fileId;
-      item.purpose = r.purpose;
-      item.uploading = false;
-      // user_data 图片直接靠 file_id 多轮原生视觉引用，无需额外内联 base64；
-      // 仅非常规图片且转码失败落回 text_recognition 时，才保留首轮 data URL 兜底
-      if (isImg && item.purpose !== 'user_data') {
-        let url = await shrinkImage(file);
-        if (!url) url = await fileToDataUrl(file);
-        if (url) {
-          const bytes = Math.round((url.length * 3) / 4);
-          if (bytes > 1.2 * 1024 * 1024) {
-            item.imageTooBig = true;
-            item.image = undefined;
-          } else {
-            item.image = url;
+        item.uploading = false;
+      } else {
+        // 未锁定时先同时兼容快速与深度：尝试上传官方 Files API，同时按需准备深度内联载荷
+        let uploadTarget: File = file;
+        if (isImg && item.purpose !== 'user_data') {
+          const converted = await convertImageToJpegFile(file);
+          if (converted && converted.size <= MAX_IMAGE_UPLOAD) {
+            uploadTarget = converted;
+            item.purpose = 'user_data';
           }
         }
-      }
-      if (isImg && state.model === 'deepseek-v4-pro' && !warnedPro) {
-        warnedPro = true;
-        toast('当前模型 deepseek-v4-pro 不支持看图，切到 deepseek-flash 即可识别图片');
+        let uploadErr: unknown = null;
+        try {
+          const r = await uploadFile(uploadTarget, item.purpose);
+          item.fileId = r.fileId;
+          item.purpose = r.purpose;
+        } catch (err) {
+          uploadErr = err;
+        }
+        if (preferDeep && isImg) {
+          const { url, tooBig } = await prepareDeepImageUrl(file);
+          if (url) {
+            item.image = url;
+            item.deepInline = true;
+          } else if (tooBig) {
+            item.imageTooBig = true;
+          }
+        } else if (preferDeep && isTxt) {
+          const txt = await readTextAttachment(file);
+          if (txt) {
+            item.textContent = txt;
+            item.deepInline = true;
+          }
+        }
+        // 非深度模式或深度内联也没成功时，按原上传错误失败
+        if (uploadErr && !(preferDeep && item.deepInline)) {
+          throw uploadErr;
+        }
+        item.uploading = false;
+        // 快速模式：user_data 图片直接靠 file_id 多轮原生视觉引用，无需额外内联 base64；
+        // 仅非常规图片且转码失败落回 text_recognition 时，才保留首轮 data URL 兜底
+        if (!preferDeep && isImg && item.purpose !== 'user_data') {
+          let url = await shrinkImage(file);
+          if (!url) url = await fileToDataUrl(file);
+          if (url) {
+            const bytes = Math.round((url.length * 3) / 4);
+            if (bytes > 1.2 * 1024 * 1024) {
+              item.imageTooBig = true;
+              item.image = undefined;
+            } else {
+              item.image = url;
+            }
+          }
+        }
+        if (!preferDeep && isImg && state.model === 'deepseek-v4-pro' && !warnedPro) {
+          warnedPro = true;
+          toast('当前模型 deepseek-v4-pro 不支持看图，切到 deepseek-flash 即可识别图片');
+        }
       }
     } catch (err) {
       item.uploading = false;
@@ -344,7 +421,7 @@ export function retrySend() {
   els.input.value = ctx.text;
   // 附件也要带回——否则重试的消息只剩文本,附件静默丢失
   if (ctx.files?.length) {
-    state.attachments = ctx.files.filter((f) => f.fileId && !f.error);
+    state.attachments = ctx.files.filter((f) => (f.fileId || f.deepInline || f.image || f.textContent) && !f.error);
     renderAttachments();
   }
   autosize();
@@ -360,14 +437,65 @@ export async function send(regenNodeId: string | null = null, artifactResponse: 
   const text = artifactResponse ? formatArtifactResponse(artifactResponse.fields) : regenNodeId
     ? (state.messages.find((m) => m.id === regenNodeId)?.content || '')
     : els.input.value.trim();
-  const files = regenNodeId ? [] : state.attachments.filter((f) => f.fileId && !f.error);
+  const useDeep = state.deepLocked || state.deepMode;
+  const files = regenNodeId
+    ? []
+    : state.attachments.filter((f) => (f.fileId || (useDeep && (f.deepInline || f.image || f.textContent || f.rawFile))) && !f.error);
   if (state.attachments.some((f) => f.uploading)) {
     toast('还有文件在上传，稍等一下', true);
     return;
   }
   if (!text && !files.length) return;
 
-  const useDeep = state.deepLocked || state.deepMode;
+  // 若用户先在快速模式下添了附件、发送前才打开深度模式，按需从 rawFile 制备深度载荷
+  if (useDeep && files.length) {
+    const unsupported: string[] = [];
+    for (const f of files) {
+      if (typeof f.image === 'string' && f.image.startsWith('data:image/')) {
+        f.deepInline = true;
+        continue;
+      }
+      if (f.textContent) {
+        f.deepInline = true;
+        continue;
+      }
+      if (f.rawFile) {
+        const isImg = f.isImage === true || isImageFileLike(f.name || '', f.rawFile.type);
+        const isTxt = !isImg && isTextFileLike(f.name || '', f.rawFile.type);
+        if (isImg) {
+          const { url, tooBig } = await prepareDeepImageUrl(f.rawFile);
+          if (tooBig || !url) {
+            toast(`图片「${f.name}」${tooBig ? '压缩后仍过大' : '无法读取'}，请换小一点的图`, true);
+            return;
+          }
+          f.image = url;
+          f.isImage = true;
+          f.deepInline = true;
+          continue;
+        }
+        if (isTxt) {
+          const txt = await readTextAttachment(f.rawFile);
+          if (txt) {
+            f.textContent = txt;
+            f.deepInline = true;
+            continue;
+          }
+        }
+      }
+      unsupported.push(f.name || '文件');
+    }
+    if (unsupported.length) {
+      toast(`深度模式目前支持图片与纯文本/代码文件，暂不支持「${unsupported.slice(0, 3).join('、')}」（PDF/Office 请关闭深度模式解析）`, true);
+      return;
+    }
+  } else if (!useDeep && files.length) {
+    // 反向场景：先开了深度模式添附件后又关回快速模式，缺少 fileId 时提示重新上传
+    const missingId = files.filter((f) => !f.fileId);
+    if (missingId.length) {
+      toast(`「${missingId[0].name}」尚未上传到快速模式文件服务，请移除后重新添加`, true);
+      return;
+    }
+  }
   const wantsBrowserPreview = !artifactResponse && useDeep && state.config?.browserPreview
     && els.btnBrowserPreview.getAttribute('aria-pressed') === 'true';
   // 深度会话是线性的：编辑/重生成入口在 UI 层已隐藏,这里再拦一道
@@ -395,6 +523,8 @@ export async function send(regenNodeId: string | null = null, artifactResponse: 
   renderAttachments();
   autosize();
   updateSendState();
+
+  if (useDeep) requestNotifyPermissionOnce();
 
   // 深度首轮的乐观锁必须在回声 DOM 创建之前——deep-linear 类在创建时读取，
   // 否则首轮的编辑/重生成按钮会暴露出来
@@ -477,10 +607,11 @@ export async function send(regenNodeId: string | null = null, artifactResponse: 
           ? {
               files: files.map((f) => ({
                 name: f.name,
-                fileId: f.fileId,
-                purpose: f.purpose,
+                ...(f.fileId ? { fileId: f.fileId } : {}),
+                ...(f.purpose ? { purpose: f.purpose } : {}),
                 ...(f.isImage ? { isImage: true } : {}),
-                ...(f.image ? { image: f.image } : {}),
+                ...(typeof f.image === 'string' && (useDeep || f.purpose !== 'user_data') ? { image: f.image } : {}),
+                ...(useDeep && f.textContent ? { textContent: f.textContent } : {}),
               })),
             }
           : {}),
@@ -750,6 +881,10 @@ export async function send(regenNodeId: string | null = null, artifactResponse: 
       await refreshSession({ minCount: before });
       updateAnchorSpacer();
       els.scroll.scrollTop = y;
+      if (useDeep && !wasAborted) {
+        const title = state.sessions.find((s) => s.id === state.sessionId)?.title || els.chatTitle?.textContent || '';
+        notifyDeepComplete({ title, body: content, sessionId: state.sessionId, fromPoll: false });
+      }
     } else if (!staleSession && artifactResponse && !localUser.id) {
       await refreshSession();
     }

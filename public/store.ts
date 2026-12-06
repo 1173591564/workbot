@@ -57,8 +57,14 @@ export interface Attachment {
   fileId?: string;
   /** 图片通道：是否图片附件（user_data 原生视觉或历史图片） */
   isImage?: boolean;
-  /** 兼容兜底：浏览器转码失败时的图片 data URL */
+  /** 图片 data URL（深度模式原生视觉 / 非常规格式兜底） */
   image?: string | boolean;
+  /** 深度模式内联文本附件内容（仅内存，不落盘） */
+  textContent?: string;
+  /** 深度模式内联附件标记（落盘芯片展示用） */
+  deepInline?: boolean;
+  /** 原始 File 对象（仅内存，用于发送前临时切模式时按需转换） */
+  rawFile?: File;
   imageDropped?: boolean;
   imageTooBig?: boolean;
   uploading?: boolean;

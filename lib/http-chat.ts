@@ -143,7 +143,54 @@ export async function handleChat(req: Req, res: Res, { pathname, method }: Route
     // 本地 parentId 开叉会让 transcript 与 agent 记忆永久分叉（播种/锚点全错位）
     if (deep && 'parentId' in body) throw new UserError('深度任务是线性线程——不能开分支,要修正请用回退', 400);
     if (deep && sessionId && deepRuns.has(sessionId)) throw new UserError('这个会话的深度任务还在执行中，等它跑完再发', 409);
-    if (deep && Array.isArray(body.files) && body.files.length) throw new UserError('深度模式暂时不支持附件', 400);
+
+    // 深度附件预检：在占锁/发 SSE 头之前校验，坏请求直接返回 JSON 400
+    const MAX_INLINE_IMAGE = 1_200_000; // 约 0.9MB 原始字节
+    const MAX_DEEP_TEXT_PER_FILE = 48_000;
+    const MAX_DEEP_TEXT_TOTAL = 120_000;
+    const MAX_DEEP_IMAGES = 8;
+    const rawFiles = (Array.isArray(body.files) ? body.files : [])
+      .filter((f: unknown) => f && typeof f === 'object') as Record<string, any>[];
+    if (rawFiles.length > 20) {
+      throw new UserError(`一次最多带 20 个附件（这次传了 ${rawFiles.length} 个）`, 400);
+    }
+    const deepImages: string[] = [];
+    const deepTextFiles: { name: string; text: string }[] = [];
+    if (deep && rawFiles.length) {
+      const unsupported: string[] = [];
+      let totalChars = 0;
+      for (const f of rawFiles) {
+        const name = String(f.name || 'file').slice(0, 180);
+        if (typeof f.image === 'string' && /^data:image\/[a-z0-9.+-]+;base64,/i.test(f.image)) {
+          if (f.image.length > MAX_INLINE_IMAGE) {
+            throw new UserError(`图片「${name}」压缩后仍超过深度模式单图上限，请换小一点的图`, 400);
+          }
+          deepImages.push(f.image);
+          continue;
+        }
+        if (typeof f.textContent === 'string' && f.textContent.length > 0) {
+          const piece = f.textContent.length > MAX_DEEP_TEXT_PER_FILE
+            ? f.textContent.slice(0, MAX_DEEP_TEXT_PER_FILE) + `\n…[已截断，原文共 ${f.textContent.length} 字符]`
+            : f.textContent;
+          if (totalChars + piece.length > MAX_DEEP_TEXT_TOTAL) {
+            throw new UserError('深度模式单轮文本附件总长度超过上限（120K 字符），请精简或分批发送', 400);
+          }
+          totalChars += piece.length;
+          deepTextFiles.push({ name, text: piece });
+          continue;
+        }
+        unsupported.push(name);
+      }
+      if (unsupported.length) {
+        throw new UserError(
+          `深度模式附件目前支持图片与纯文本/代码文件，暂不支持「${unsupported.slice(0, 3).join('、')}」（PDF/Office 请切回快速模式解析）`,
+          400,
+        );
+      }
+      if (deepImages.length > MAX_DEEP_IMAGES) {
+        throw new UserError(`深度模式单轮最多附带 ${MAX_DEEP_IMAGES} 张图片`, 400);
+      }
+    }
 
     // v4-pro 不支持官方联网工具：切到它时前端要提示，避免用户以为还在联网
     const toolsOff = !supportsServerTools(model);
@@ -163,9 +210,6 @@ export async function handleChat(req: Req, res: Res, { pathname, method }: Route
     }
     if (resumed && deep && typeof body.hermesGen === 'number' && body.hermesGen !== (session.hermesGen || 0)) {
       throw new UserError('会话已回退到新代际，请刷新页面后重试', 409);
-    }
-    if (Array.isArray(body.files) && body.files.length > 20) {
-      throw new UserError(`一次最多带 20 个附件（这次传了 ${body.files.length} 个）`, 400);
     }
 
     // 接在哪条消息下面：编辑旧提问时前端会传被编辑提问的父节点，
@@ -270,33 +314,44 @@ export async function handleChat(req: Req, res: Res, { pathname, method }: Route
     // 附件元数据：name/fileId 是必须的；image 是图片的 data URL，只用于本轮请求。
     // 不限制大小会把「一张手机照片」原样写进 sessions.json，还会在后续每一轮
     // 都被重新塞回请求体——文件会越滚越大，因此这里做两道闸。
-    const MAX_INLINE_IMAGE = 1_200_000; // 约 0.9MB 原始字节
-    const files = (Array.isArray(body.files) ? body.files : [])
-      .filter((f) => f && typeof f === 'object')
-      .map((f) => {
-        const out: { name: string; fileId?: string; purpose?: string; isImage?: boolean; image?: string; imageDropped?: boolean } = { name: String(f.name || 'file').slice(0, 180) };
-        if (f.fileId) out.fileId = String(f.fileId);
-        if (f.purpose) out.purpose = String(f.purpose);
-        if (f.isImage === true) out.isImage = true;
-        if (typeof f.image === 'string' && f.image.startsWith('data:image/')) {
-          if (f.image.length <= MAX_INLINE_IMAGE) out.image = f.image;
-          else out.imageDropped = true;
-        }
-        return out;
-      });
-    // 落盘版附件：剥掉图片 base64（体积大、且后续轮次用 file_id 引用即可），
-    // 但保持「有附件」这个事实，刷新后仍能看到附件条。
+    const files = rawFiles.map((f) => {
+      const out: {
+        name: string;
+        fileId?: string;
+        purpose?: string;
+        isImage?: boolean;
+        image?: string;
+        imageDropped?: boolean;
+        deepInline?: boolean;
+      } = { name: String(f.name || 'file').slice(0, 180) };
+      if (f.fileId) out.fileId = String(f.fileId);
+      if (f.purpose) out.purpose = String(f.purpose);
+      if (f.isImage === true) out.isImage = true;
+      if (typeof f.image === 'string' && f.image.startsWith('data:image/')) {
+        if (f.image.length <= MAX_INLINE_IMAGE) out.image = f.image;
+        else out.imageDropped = true;
+      }
+      if (deep && (out.image || (typeof f.textContent === 'string' && f.textContent.length > 0))) {
+        out.deepInline = true;
+        if (out.image) out.isImage = true;
+      }
+      return out;
+    });
+    // 落盘版附件：剥掉图片 base64（深度文本也从未写入 out），保持轻量附件元数据，刷新后仍可展示芯片。
     const filesForStore = files.map((f) => {
       if (!f.image) return f;
       const { image, ...rest } = f;
-      return { ...rest, imageDropped: true };
+      return f.deepInline ? rest : { ...rest, imageDropped: true };
     });
+    const userDisplayText = text || (deep && files.length
+      ? (deepImages.length && !deepTextFiles.length ? '请看看这些图片。' : '请看看这些内容。')
+      : '');
     const userNode =
       regenFrom ||
       addNode(session.id, {
         parentId,
         role: 'user',
-        content: text,
+        content: userDisplayText,
         files: filesForStore.length ? filesForStore : undefined,
         deep: deep || undefined,
       });
@@ -318,7 +373,9 @@ export async function handleChat(req: Req, res: Res, { pathname, method }: Route
         await runDeepTurn({
           session,
           userNode,
-          prompt: text + hint,
+          prompt: userDisplayText + hint,
+          images: deepImages.length ? deepImages : undefined,
+          textFiles: deepTextFiles.length ? deepTextFiles : undefined,
           browserPreview,
           send: trySend,
           signal: abort.signal,

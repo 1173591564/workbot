@@ -445,12 +445,14 @@ export function addUserMessage(text: string, nodeId: string | null, files: Attac
       chip.append(el('span', 'c-name', f.name || '文件'));
       const isImg = f.isImage === true || /\.(png|jpe?g|webp|gif|bmp|tiff?)$/i.test(f.name || '');
       if (isImg) {
-        if (f.image || (f.fileId && f.purpose === 'user_data')) {
+        if (f.image || f.deepInline || (f.fileId && f.purpose === 'user_data')) {
           chip.append(el('span', 'c-size', '图片'));
         } else {
           chip.append(el('span', 'c-size', '仅当轮可见'));
           chip.title = '旧版本上传的图片仅在当轮可见，如需继续追问请重新附图';
         }
+      } else if (f.deepInline) {
+        chip.append(el('span', 'c-size', '已附文本'));
       } else if (f.fileId) {
         chip.append(el('span', 'c-size', '已解析'));
       } else if (f.imageDropped) {

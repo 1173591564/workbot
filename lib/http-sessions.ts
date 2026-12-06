@@ -130,6 +130,7 @@ export async function handleSessions(req: Req, res: Res, { pathname, method }: R
                 const r = deepRuns.get(s.id);
                 return {
                   startedAt: r.startedAt,
+                  recovering: r.recovering || undefined,
                   content: r.content || '',
                   reasoning: r.reasoning || '',
                   tools: r.tools || [],
