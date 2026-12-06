@@ -14,6 +14,7 @@
     /* 渐进收口：这几条在现有代码上是零错误/一条，先钉住，防止新代码再退回去。
        真正的大头（noImplicitAny ~448 处）走 scripts/check-strict.mjs 的下行棘轮：
        只许变少不许变多，见 ROADMAP「L1 strict 收口」。 */
+    "noImplicitAny": true,
     "noImplicitThis": true,
     "strictBindCallApply": true,
     "strictFunctionTypes": true,

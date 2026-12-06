@@ -11,7 +11,8 @@
     "gate": "npm run check && npm run typecheck && npm run build",
     "test": "node scripts/run-tests.mjs",
     "test:raw": "node --test tests/",
-    "selfcheck": "node scripts/selfcheck.mjs"
+    "selfcheck": "node scripts/selfcheck.mjs",
+    "deploy": "node scripts/deploy.mjs"
   },
   "devDependencies": {
     "typescript": "6.0.3",
