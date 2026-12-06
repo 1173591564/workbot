@@ -399,7 +399,11 @@ test('image upload: uses purpose=user_data without base64, preserves 图片 chip
 
   await page.fill('#input', '这是什么颜色');
   await page.click('#btnSend');
-  await page.waitForSelector('.msg.assistant .prose p');
+  // 等首轮流式完全收尾（含服务端放锁与 refreshSession），避免刷新瞬间撞上首轮未释放的会话锁
+  await page.waitForFunction(() => (
+    document.querySelectorAll('.msg.assistant .prose p').length >= 1
+    && !document.querySelector('#btnSend')?.classList.contains('stop')
+  ));
 
   assert.deepEqual(uploadPurposes, ['user_data']);
   assert.deepEqual(chatBodies[0].messages.at(-1).content, [
@@ -410,13 +414,19 @@ test('image upload: uses purpose=user_data without base64, preserves 图片 chip
   // 刷新页面后芯片依然显示「图片」
   await page.reload();
   await page.waitForSelector('.msg.user .msg-files .chip .c-size');
+  await page.waitForSelector('.msg.assistant .prose p');
   const chipLabel = await page.textContent('.msg.user .msg-files .chip .c-size');
   assert.equal(chipLabel, '图片');
 
   // 第二轮追问上游仍收到首轮的 file_id
   await page.fill('#input', '再确认一次颜色');
   await page.click('#btnSend');
-  await page.waitForFunction(() => document.querySelectorAll('.msg.assistant .prose p').length >= 2);
+  await page.waitForFunction(() => {
+    const ps = [...document.querySelectorAll('.msg.assistant .prose p')];
+    return ps.filter((p) => p.textContent?.includes('看见一张红点图')).length >= 2
+      && !document.querySelector('#btnSend')?.classList.contains('stop');
+  });
+  assert.equal(chatBodies.length, 2, `第二轮应命中上游，实际请求数：${chatBodies.length}`);
   const firstUser = chatBodies[1].messages.find((m) => m.role === 'user');
   assert.deepEqual(firstUser.content, [
     { type: 'file', file_id: 'file-browser-img-1' },
