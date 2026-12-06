@@ -16,6 +16,7 @@ import {
   getPath,
   INPUT_TYPES,
   isPathRef,
+  parsePath,
   scriptReadPaths,
   setPath,
   sliceData,
@@ -51,6 +52,13 @@ interface Component {
 type Data = Record<string, unknown>;
 /** 一个路径上的未提交草稿；conflict 是服务端改过且值不同的那一版 */
 interface Draft { value?: unknown; conflict?: { rev: number; value: unknown } | null }
+interface TraceItem {
+  id: string;
+  label: string;
+  status: 'running' | 'done' | 'warn';
+  detail?: string;
+  ms?: number;
+}
 interface Snapshot {
   surfaceId: string;
   status: 'active' | 'archived';
@@ -59,7 +67,7 @@ interface Snapshot {
   components: Component[];
   data: Data;
   computed?: Record<string, any> | null;
-  buildTrace?: { id: string; label: string; status: string; detail?: string; ms?: number }[] | null;
+  buildTrace?: TraceItem[] | null;
   fieldRev: Record<string, number>;
   archivedReason?: string | null;
   actions: { state: string; error?: string | null }[];
@@ -931,12 +939,25 @@ interface ViewOptions {
   onResolve: (path: string, choice: 'server' | 'mine') => void;
   onAction: (button: Component) => void;
   isBusy?: () => boolean;
+  streaming?: boolean;
 }
 
-export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onAction, isBusy }: ViewOptions) {
-  const surfaceId = snapshot.surfaceId;
+function setPathCreatingLocal(rootObj: Record<string, any>, path: string, value: unknown): void {
+  const keys = parsePath(path);
+  if (!keys || !keys.length) return;
+  let cur: any = rootObj;
+  for (let i = 0; i < keys.length - 1; i += 1) {
+    const k = keys[i];
+    if (!cur[k] || typeof cur[k] !== 'object' || Array.isArray(cur[k])) cur[k] = {};
+    cur = cur[k];
+  }
+  cur[keys[keys.length - 1]] = value;
+}
+
+export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onAction, isBusy, streaming = false }: ViewOptions) {
+  let currentId = snapshot.surfaceId;
   const root = el('section', 'surface');
-  root.dataset.surfaceId = surfaceId;
+  root.dataset.surfaceId = currentId;
   const head = el('header', 'surface-head');
   const headMain = el('div', 'surface-head-main');
   const title = el('span', 'surface-title');
@@ -958,6 +979,18 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
   const bannerText = el('span');
   banner.append(icon('lock'), bannerText);
   banner.hidden = true;
+  /* Live Build Trace：构建期间实时展示每一步编译动作，完工后收起为一行可展开胶囊 */
+  const traceBox = el('div', 'surface-trace');
+  const traceToggle = el('button', 'surface-trace-toggle');
+  traceToggle.type = 'button';
+  const traceToggleIcon = icon('spinner', 'is-trace-ico');
+  const traceToggleText = el('span', 'surface-trace-summary');
+  const traceToggleHint = el('span', 'surface-trace-hint');
+  traceToggle.append(traceToggleIcon, traceToggleText, traceToggleHint);
+  const traceList = el('ol', 'surface-trace-list');
+  traceBox.append(traceToggle, traceList);
+  traceBox.hidden = true;
+
   const body = el('div', 'surface-body');
   // 脚本岛/已被补丁删掉的字段没有输入组件来承载冲突选边——没有这块，
   // 冲突永远解不掉（服务端一直 409），整个工作台就死在那儿
@@ -976,20 +1009,34 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
   status.setAttribute('role', 'status');
   status.hidden = true;
   const foot = el('p', 'surface-foot');
-  foot.append(icon('info'), el('span', '', '由 Hermes 生成 · 按钮只请求 Hermes 执行，不会替你对外提交'));
+  foot.append(icon('info'), el('span', '', '由 AI 实时装配 · 按钮只请求服务端执行，不会替你对外提交'));
   const compact = el('button', 'surface-compact');
   compact.type = 'button';
   const compactText = el('span', 'surface-compact-text');
   compact.append(compactText, icon('expand', 'is-end'));
-  root.append(head, compact, banner, body, clashBar, consentBar, status, foot);
+  root.append(head, compact, banner, traceBox, body, clashBar, consentBar, status, foot);
 
   let current = snapshot;
   let currentDrafts = drafts;
   let data = withDrafts(snapshot, drafts);
   let evalData = evaluateComputed(data, snapshot.computed);
   let signature: string | null = null;
+  let building = !!streaming;
+  let traceItems: TraceItem[] = Array.isArray(snapshot.buildTrace) ? snapshot.buildTrace.map((t) => ({ ...t })) : [];
+  let traceOpen = building;
   let syncers: (() => void)[] = [];
   let disposers: (() => void)[] = [];   // 脚本岛的卸载钩子（重建/销毁时必须调）
+  // 流式渐进挂载索引：按组件 id 就地替换骨架或增量更新节点，避免整树闪屏重建
+  const mountedParts = new Map<string, {
+    node: HTMLElement;
+    container?: HTMLElement;
+    sync?: () => void;
+    visSync?: () => void;
+    dispose?: () => void;
+  }>();
+  const slotSkeletons = new Map<string, HTMLElement>();
+  const orphanNodes = new Map<string, HTMLElement>();
+
   let running = false;  // 动作是否正在执行（本视图的即时状态，不等快照回填）
   /* 脚本动作的待确认队列与黑名单（都是本视图内的 UI 状态，不进快照） */
   const pendingScriptActions: { componentId: string; action: string; label?: string; payload?: unknown; at: number }[] = [];
@@ -1008,47 +1055,74 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
   window.addEventListener('message', onMessage);
 
   const ctx = {
-    surfaceId,
+    get surfaceId() { return currentId; },
     getData: () => evalData,
     getDrafts: () => currentDrafts,
     getSnapshot: () => current,
     onDraft,
     onResolve,
     onAction,
-    isBusy: () => running || busyIn(current) || !!isBusy?.(),
+    isBusy: () => building || running || busyIn(current) || !!isBusy?.(),
     /* 脚本想执行动作：默认排队等用户确认；WORKBENCH_SCRIPT_ACTIONS=auto 时退回旧行为 */
     requestScriptAction: (req: { componentId: string; action: string; label?: string; payload?: unknown }) => queueScriptAction(req),
     registerIsland: (h: (e: MessageEvent) => void) => islands.add(h),
     unregisterIsland: (h: (e: MessageEvent) => void) => islands.delete(h),
   };
 
-  function rebuild() {
-    const byId = new Map(current.components.map((c) => [c.id, c]));
-    for (const dispose of disposers) { try { dispose(); } catch { /* ignore */ } }
-    disposers = [];
-    syncers = [];
-    const build = (c: Component) => {
-      const part = createComponent(c, ctx) as { node: HTMLElement; container?: HTMLElement; sync?: () => void; dispose?: () => void };
-      part.node.dataset.componentId = c.id;
-      if (part.sync) syncers.push(part.sync);
-      if (c.visibleWhen) {
-        const rule = c.visibleWhen as VisibleWhenRule;
-        syncers.push(() => { part.node.hidden = !evalVisibleWhen(rule, ctx.getData()); });
+  traceToggle.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (building) return;
+    traceOpen = !traceOpen;
+    renderTrace();
+  });
+
+  function renderTrace() {
+    const show = building || traceItems.length > 0;
+    traceBox.hidden = !show;
+    root.classList.toggle('is-building', building);
+    if (!show) return;
+
+    const compCount = current.components.length;
+    const computedCount = current.computed ? Object.keys(current.computed).length : 0;
+    const totalMs = traceItems.reduce((sum, t) => sum + (t.ms || 0), 0);
+
+    if (building) {
+      const active = [...traceItems].reverse().find((t) => t.status === 'running') || traceItems[traceItems.length - 1];
+      traceToggleIcon.innerHTML = ICONS.spinner;
+      traceToggleIcon.className = 's-ico is-trace-ico is-spin';
+      traceToggleText.textContent = active ? `正在构建 · ${active.label}` : '正在装配工作台…';
+      traceToggleHint.textContent = compCount ? `已落位 ${compCount} 个组件` : '';
+      traceList.hidden = false;
+    } else {
+      const hasWarn = traceItems.some((t) => t.status === 'warn');
+      traceToggleIcon.innerHTML = ICONS[hasWarn ? 'alert' : 'check'];
+      traceToggleIcon.className = `s-ico is-trace-ico ${hasWarn ? 'is-warn' : 'is-ok'}`;
+      const bits = [`已装配 ${compCount} 个组件`];
+      if (computedCount) bits.push(`${computedCount} 条响应式规则`);
+      if (totalMs > 0) bits.push(`${(totalMs / 1000).toFixed(1)}s`);
+      traceToggleText.textContent = bits.join(' · ');
+      traceToggleHint.textContent = traceOpen ? '收起过程' : '查看构建过程';
+      traceList.hidden = !traceOpen;
+    }
+
+    traceList.replaceChildren(...traceItems.map((item) => {
+      const li = el('li', `s-trace-row is-${item.status}`);
+      const dot = el('span', 's-trace-dot');
+      dot.innerHTML = ICONS[item.status === 'running' ? 'spinner' : item.status === 'warn' ? 'alert' : 'check'];
+      const labelEl = el('span', 's-trace-label', item.label);
+      li.append(dot, labelEl);
+      if (item.detail) li.append(el('span', 's-trace-detail', item.detail));
+      if (item.status !== 'running' && typeof item.ms === 'number') {
+        li.append(el('span', 's-trace-ms', item.ms >= 1000 ? `${(item.ms / 1000).toFixed(1)}s` : `${item.ms}ms`));
       }
-      if (part.dispose) disposers.push(part.dispose);
-      if (c.children) {
-        const kids = c.children.map((id) => byId.get(id)).filter(Boolean).map(build);
-        (part.container || part.node).append(...kids);
-      }
-      return part.node;
-    };
-    const rootDef = byId.get('root');
-    body.replaceChildren(rootDef ? build(rootDef) : el('p', 's-text', '（工作台结构无效）'));
-    signature = JSON.stringify(current.components);
-    // 紧凑态的内容摘要：给用户「里面有什么」的信息气味
+      return li;
+    }));
+  }
+
+  function refreshCountsSummary() {
     let inputs = 0;
     let buttons = 0;
-    const parts = [];
+    const parts: string[] = [];
     for (const c of current.components) {
       if (c.type === 'Table') parts.push('表格');
       else if (c.type === 'Script') parts.push('交互面板');
@@ -1058,6 +1132,230 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
     if (inputs) parts.push(`控件 ×${inputs}`);
     if (buttons) parts.push(`按钮 ×${buttons}`);
     countsSummary = parts.length ? parts.join(' · ') : '查看内容';
+  }
+
+  function flashClass(node: HTMLElement, cls: string, ms: number) {
+    node.classList.remove(cls);
+    // 强制一次 reflow，让连续更新也能重新触发过渡动画
+    void node.offsetWidth;
+    node.classList.add(cls);
+    window.setTimeout(() => node.classList.remove(cls), ms);
+  }
+
+  function mountComponentPart(c: Component, animateClass?: string) {
+    const part = createComponent(c, ctx) as {
+      node: HTMLElement;
+      container?: HTMLElement;
+      sync?: () => void;
+      visSync?: () => void;
+      dispose?: () => void;
+    };
+    part.node.dataset.componentId = c.id;
+    if (c.visibleWhen) {
+      const rule = c.visibleWhen as VisibleWhenRule;
+      part.visSync = () => { part.node.hidden = !evalVisibleWhen(rule, ctx.getData()); };
+    }
+    if (animateClass) flashClass(part.node, animateClass, animateClass === 's-updated' ? 1400 : 480);
+    return part;
+  }
+
+  function rebuildSyncersFromMounted() {
+    syncers = [];
+    disposers = [];
+    for (const p of mountedParts.values()) {
+      if (p.sync) syncers.push(p.sync);
+      if (p.visSync) syncers.push(p.visSync);
+      if (p.dispose) disposers.push(p.dispose);
+    }
+  }
+
+  function rebuild() {
+    const byId = new Map(current.components.map((c) => [c.id, c]));
+    for (const dispose of disposers) { try { dispose(); } catch { /* ignore */ } }
+    disposers = [];
+    syncers = [];
+    mountedParts.clear();
+    slotSkeletons.clear();
+    orphanNodes.clear();
+    const build = (c: Component) => {
+      const part = mountComponentPart(c);
+      mountedParts.set(c.id, part);
+      if (part.sync) syncers.push(part.sync);
+      if (part.visSync) syncers.push(part.visSync);
+      if (part.dispose) disposers.push(part.dispose);
+      if (c.children) {
+        const kids = c.children.map((id) => byId.get(id)).filter(Boolean).map(build);
+        (part.container || part.node).append(...kids);
+      }
+      return part.node;
+    };
+    const rootDef = byId.get('root');
+    if (rootDef) {
+      body.replaceChildren(build(rootDef));
+    } else if (building) {
+      const skel = el('div', 's-slot-skeleton is-root');
+      skel.setAttribute('aria-hidden', 'true');
+      body.replaceChildren(skel);
+    } else {
+      body.replaceChildren(el('p', 's-text', '（工作台结构无效）'));
+    }
+    signature = JSON.stringify(current.components);
+    refreshCountsSummary();
+  }
+
+  /** 流式渐进挂载单个组件：优先原地替换前向骨架，避免整页闪屏重绘 */
+  function mountStreamingComponent(comp: Component) {
+    const existing = mountedParts.get(comp.id);
+    const part = mountComponentPart(comp, existing ? 's-updated' : 's-entering');
+
+    if (comp.children) {
+      const host = part.container || part.node;
+      for (const kidId of comp.children) {
+        const orphan = orphanNodes.get(kidId);
+        if (orphan) {
+          orphanNodes.delete(kidId);
+          host.append(orphan);
+        } else if (mountedParts.has(kidId)) {
+          host.append(mountedParts.get(kidId).node);
+        } else {
+          const skel = el('div', 's-slot-skeleton');
+          skel.dataset.slotId = kidId;
+          skel.setAttribute('aria-hidden', 'true');
+          slotSkeletons.set(kidId, skel);
+          host.append(skel);
+        }
+      }
+    }
+
+    if (existing) {
+      existing.node.replaceWith(part.node);
+      try { existing.dispose?.(); } catch { /* ignore */ }
+    } else if (slotSkeletons.has(comp.id)) {
+      const skel = slotSkeletons.get(comp.id);
+      slotSkeletons.delete(comp.id);
+      skel.replaceWith(part.node);
+    } else if (comp.id === 'root') {
+      body.replaceChildren(part.node);
+    } else {
+      orphanNodes.set(comp.id, part.node);
+    }
+
+    mountedParts.set(comp.id, part);
+    rebuildSyncersFromMounted();
+    signature = JSON.stringify(current.components);
+    refreshCountsSummary();
+  }
+
+  function applyStreamOp(op: any) {
+    if (!op || typeof op.op !== 'string') return;
+    building = true;
+    switch (op.op) {
+      case 'meta':
+        if (typeof op.title === 'string') current = { ...current, title: op.title };
+        renderChrome();
+        break;
+      case 'data':
+        if (typeof op.path === 'string') {
+          setPathCreatingLocal(current.data as Record<string, any>, op.path, op.value);
+          setPathCreatingLocal(data, op.path, op.value);
+          evalData = evaluateComputed(data, current.computed);
+          syncAll();
+        }
+        break;
+      case 'data_append':
+        if (typeof op.path === 'string' && Array.isArray(op.items)) {
+          let target = getPath(data, op.path);
+          if (!Array.isArray(target)) {
+            target = [];
+            setPathCreatingLocal(data, op.path, target);
+          }
+          target.push(...op.items);
+          setPathCreatingLocal(current.data as Record<string, any>, op.path, JSON.parse(JSON.stringify(target)));
+          evalData = evaluateComputed(data, current.computed);
+          syncAll();
+        }
+        break;
+      case 'compute':
+        if (typeof op.path === 'string' && op.expr) {
+          current = { ...current, computed: { ...(current.computed || {}), [op.path]: op.expr } };
+          evalData = evaluateComputed(data, current.computed);
+          syncAll();
+        }
+        break;
+      case 'component':
+        if (op.value && typeof op.value.id === 'string') {
+          const idx = current.components.findIndex((c) => c.id === op.value.id);
+          const nextComps = [...current.components];
+          if (idx >= 0) nextComps[idx] = op.value;
+          else nextComps.push(op.value);
+          current = { ...current, components: nextComps };
+          mountStreamingComponent(op.value);
+          syncAll();
+        }
+        break;
+      case 'remove':
+        if (typeof op.id === 'string' && op.id !== 'root') {
+          current = { ...current, components: current.components.filter((c) => c.id !== op.id) };
+          const old = mountedParts.get(op.id);
+          if (old) {
+            old.node.remove();
+            try { old.dispose?.(); } catch { /* ignore */ }
+            mountedParts.delete(op.id);
+            rebuildSyncersFromMounted();
+          }
+          signature = JSON.stringify(current.components);
+          refreshCountsSummary();
+          syncAll();
+        }
+        break;
+      default:
+        break;
+    }
+  }
+
+  function pushTrace(item: TraceItem) {
+    const idx = traceItems.findIndex((t) => t.id === item.id);
+    if (idx >= 0) traceItems[idx] = { ...item };
+    else traceItems.push({ ...item });
+    renderTrace();
+    renderChrome();
+  }
+
+  function highlightUpdated(componentIds?: string[], paths?: string[]) {
+    for (const id of componentIds || []) {
+      const node = root.querySelector<HTMLElement>(`[data-component-id="${CSS.escape(id)}"]`);
+      if (node) flashClass(node, 's-updated', 1400);
+    }
+    for (const p of paths || []) {
+      const field = root.querySelector<HTMLElement>(`.s-field[data-path="${CSS.escape(p)}"]`);
+      if (field) flashClass(field, 's-updated', 1400);
+    }
+  }
+
+  function finalizeStream(
+    finalSnapshot: Snapshot | null,
+    opts: { ok: boolean; error?: string; trace?: TraceItem[]; drafts?: Record<string, Draft>; changedComponentIds?: string[]; changedPaths?: string[] },
+  ) {
+    for (const skel of slotSkeletons.values()) skel.remove();
+    slotSkeletons.clear();
+    orphanNodes.clear();
+    building = false;
+    traceOpen = false;
+    if (Array.isArray(opts.trace)) traceItems = opts.trace.map((t) => ({ ...t }));
+
+    if (opts.ok && finalSnapshot) {
+      if (finalSnapshot.surfaceId && finalSnapshot.surfaceId !== currentId) {
+        if (expandedSurfaceId === currentId) expandedSurfaceId = finalSnapshot.surfaceId;
+        currentId = finalSnapshot.surfaceId;
+        root.dataset.surfaceId = currentId;
+      }
+      update(finalSnapshot, opts.drafts ?? currentDrafts);
+      highlightUpdated(opts.changedComponentIds, opts.changedPaths);
+    } else {
+      flash = { text: opts.error || '工作台构建未完成', err: true };
+      renderTrace();
+      renderChrome();
+    }
   }
 
   /* ---------- 脚本动作的确认条 ---------- */
@@ -1161,18 +1459,28 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
   function renderChrome() {
     renderClashBar();
     renderConsentBar();
+    renderTrace();
     // 内联只是入口卡：正文、交互、冲突选边全部只在展开面板里发生。
-    // 有冲突时入口卡给警告——用户点进面板再做决策。
+    // 构建中优先在内联卡片显示当前正在执行的构建步骤（手机端不抢屏也能看到实时装配进度）。
     const clashCount = (Object.values(currentDrafts) as { conflict?: any }[]).filter((d) => d?.conflict).length;
     compact.classList.toggle('has-clash', clashCount > 0);
-    compactText.textContent = clashCount
-      ? `${clashCount} 处冲突待选择 · ${countsSummary}`
-      : countsSummary;
+    if (building) {
+      const active = [...traceItems].reverse().find((t) => t.status === 'running') || traceItems[traceItems.length - 1];
+      compactText.textContent = active
+        ? `正在构建 · ${active.label}${active.detail ? `（${active.detail}）` : ''}…`
+        : '正在实时构建工作台…';
+    } else {
+      compactText.textContent = clashCount
+        ? `${clashCount} 处冲突待选择 · ${countsSummary}`
+        : countsSummary;
+    }
     const archived = current.status !== 'active';
     root.classList.toggle('is-archived', archived);
-    title.textContent = current.title || '工作台';
+    title.textContent = current.title || (building ? '正在构建工作台…' : '工作台');
     const draftCount = Object.keys(currentDrafts).length;
-    meta.textContent = `v${current.revision}${draftCount ? ` · ${draftCount} 处未提交` : ''}`;
+    meta.textContent = building
+      ? `构建中 · ${current.components.length} 组件`
+      : `v${current.revision}${draftCount ? ` · ${draftCount} 处未提交` : ''}`;
     banner.hidden = !archived;
     if (archived) {
       bannerText.textContent = current.archivedReason === 'session-missing'
@@ -1217,6 +1525,9 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
   function update(next: Snapshot, nextDrafts: Record<string, Draft>) {
     current = next;
     currentDrafts = nextDrafts;
+    if (!building && Array.isArray(next.buildTrace) && next.buildTrace.length && !traceItems.length) {
+      traceItems = next.buildTrace.map((t) => ({ ...t }));
+    }
     data = withDrafts(next, nextDrafts);
     evalData = evaluateComputed(data, next.computed);
     if (JSON.stringify(next.components) !== signature) rebuild();
@@ -1254,10 +1565,10 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
     if (expanded === on) return;
     // restore 判定要抢在赋值前：重画恢复时模块级 id 已是这个工作台；
     // 用户点入口卡时它要么为空要么是别的工作台——面板据此决定抢不抢标签
-    const restored = on && expandedSurfaceId === surfaceId;
+    const restored = on && expandedSurfaceId === currentId;
     expanded = on;
-    if (on) expandedSurfaceId = surfaceId;
-    else if (!teardown && expandedSurfaceId === surfaceId) expandedSurfaceId = null;
+    if (on) expandedSurfaceId = currentId;
+    else if (!teardown && expandedSurfaceId === currentId) expandedSurfaceId = null;
     root.classList.toggle('is-expanded', on);
     expandBtn.classList.toggle('is-on', on);
     expandBtn.title = on ? '收起，回到聊天（Esc）' : '展开为独立面板（Esc 收回）';
@@ -1268,8 +1579,9 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
     iconExpand.hidden = on;
     iconCollapse.hidden = !on;
     // 聊天列压缩由面板外壳统一负责（has-panel-open）——工作台只是面板的一个页型
-    if (!teardown) hooks.surfaceExpanded?.(on ? surfaceId : null, { restored });
+    if (!teardown) hooks.surfaceExpanded?.(on ? currentId : null, { restored });
     if (on) {
+      root.closest('.msg')?.classList.add('has-expanded-surface');
       let n = root.parentElement;
       while (n && n !== document.body) {
         if (getComputedStyle(n).contentVisibility !== 'visible') {
@@ -1283,6 +1595,7 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
       backdrop.addEventListener('click', () => setExpanded(false));
       document.body.append(backdrop);
     } else {
+      root.closest('.msg')?.classList.remove('has-expanded-surface');
       backdrop?.remove();
       backdrop = null;
       if (cvVictim) { cvVictim.style.contentVisibility = ''; cvVictim = null; }
@@ -1329,12 +1642,12 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
    * 选项组、甚至整块工作台都可能已经被补丁重建过，所以按 value 认人，不按节点。
    */
   const applyPendingFocus = () => {
-    const pending = pendingFocus.get(surfaceId);
+    const pending = pendingFocus.get(currentId);
     if (!pending) return false;
     const active = document.activeElement;
     // 5 秒还没等到重挂结束就别还了：那不是「被动作打断」，是用户早就走开了
     if (Date.now() - pending.at > 5000 || (active && active !== document.body) || current.status !== 'active') {
-      pendingFocus.delete(surfaceId);
+      pendingFocus.delete(currentId);
       return false;
     }
     const scope = pending.path
@@ -1354,14 +1667,14 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
   };
 
   // 用户自己一动手，这条记账就不再算数——别跟他抢焦点
-  const dropPending = () => pendingFocus.delete(surfaceId);
+  const dropPending = () => pendingFocus.delete(currentId);
   root.addEventListener('pointerdown', dropPending, true);
   root.addEventListener('keydown', dropPending, true);
 
   /** 锁一解除就记账并尝试归还；节点稍后被换掉也没关系，新视图挂载时会再还一次 */
   const restoreFocusAfterRun = () => {
     if (!lastFocus || current.status !== 'active') return;
-    pendingFocus.set(surfaceId, { ...lastFocus, at: Date.now() });
+    pendingFocus.set(currentId, { ...lastFocus, at: Date.now() });
     applyPendingFocus();
   };
   const onSafeArea = () => {
@@ -1374,9 +1687,9 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
   const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape' && expanded) setExpanded(false); };
   document.addEventListener('keydown', onKey);
   // 视图重建后恢复展开（在同一个 microtask 之后，等节点先挂进文档）
-  if (expandedSurfaceId === surfaceId) queueMicrotask(() => { if (root.isConnected) setExpanded(true); });
+  if (expandedSurfaceId === currentId) queueMicrotask(() => { if (root.isConnected) setExpanded(true); });
   // 动作收尾的会话刷新会把这个视图整个换掉——换完再把焦点还回去
-  if (pendingFocus.has(surfaceId)) queueMicrotask(() => { if (root.isConnected) applyPendingFocus(); });
+  if (pendingFocus.has(currentId)) queueMicrotask(() => { if (root.isConnected) applyPendingFocus(); });
 
   return {
     node: root,
@@ -1384,6 +1697,10 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
     setDrafts,
     setExpanded,
     isExpanded: () => expanded,
+    applyStreamOp,
+    pushTrace,
+    finalizeStream,
+    highlightUpdated,
     setProgress(text: string | null) {
       progress = text || null;
       if (progress) flash = null;
@@ -1397,7 +1714,7 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
       syncAll();
       if (!next) restoreFocusAfterRun();
     },
-    isBusy: () => running || busyIn(current) || !!isBusy?.(),
+    isBusy: () => building || running || busyIn(current) || !!isBusy?.(),
     setFlash(text: string | null, err = false) {
       flash = text ? { text, err } : null;
       renderChrome();
@@ -1405,9 +1722,13 @@ export function createSurfaceView({ snapshot, drafts, onDraft, onResolve, onActi
     destroy() {
       setExpanded(false, true);
       document.removeEventListener('keydown', onKey);
+      window.removeEventListener('safearea', onSafeArea);
       for (const dispose of disposers) { try { dispose(); } catch { /* ignore */ } }
       disposers = [];
       syncers = [];
+      mountedParts.clear();
+      slotSkeletons.clear();
+      orphanNodes.clear();
       islands.clear();
       window.removeEventListener('message', onMessage);
       root.remove();

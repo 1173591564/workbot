@@ -78,10 +78,61 @@ export interface SseActionEndEvt {
   surface: Surface;
 }
 
+export interface SurfaceTraceItem {
+  id: string;
+  label: string;
+  status: 'running' | 'done' | 'warn';
+  detail?: string;
+  ms?: number;
+}
+
+export type SurfaceStreamOp =
+  | { op: 'meta'; title: string; ambiguities?: string[] }
+  | { op: 'step'; label: string; detail?: string }
+  | { op: 'data'; path: string; value: unknown }
+  | { op: 'data_append'; path: string; items: unknown[] }
+  | { op: 'component'; value: Record<string, any> }
+  | { op: 'compute'; path: string; expr: Record<string, any> }
+  | { op: 'remove'; id: string };
+
+export interface SseSurfaceStartEvt {
+  type: 'surface_start';
+  streamId: string;
+  mode: 'create' | 'patch';
+  surfaceId?: string;
+  title?: string;
+}
+
+export interface SseSurfaceOpEvt {
+  type: 'surface_op';
+  streamId: string;
+  seq: number;
+  op: SurfaceStreamOp;
+}
+
+export interface SseSurfaceTraceEvt {
+  type: 'surface_trace';
+  streamId: string;
+  item: SurfaceTraceItem;
+}
+
+export interface SseSurfaceEndEvt {
+  type: 'surface_end';
+  streamId: string;
+  ok: boolean;
+  surfaceId?: string;
+  surface?: any;
+  changedComponentIds?: string[];
+  changedPaths?: string[];
+  trace?: SurfaceTraceItem[];
+  error?: string;
+}
+
 export type ServerEvent =
   | SseSessionEvt | SseUserEvt | SseContentEvt | SseReasoningEvt | SseAnnotationsEvt
   | SseToolStartEvt | SseToolResultEvt | SseNoticeEvt | SseDoneEvt | SseErrorEvt
-  | SseEndEvt | SseTitleEvt | SseActionEvt | SseActionEndEvt | SseStepDoneEvt | SseBrowserPreviewEvt;
+  | SseEndEvt | SseTitleEvt | SseActionEvt | SseActionEndEvt | SseStepDoneEvt | SseBrowserPreviewEvt
+  | SseSurfaceStartEvt | SseSurfaceOpEvt | SseSurfaceTraceEvt | SseSurfaceEndEvt;
 
 /* ---------- 领域对象（内存形态，orm/rows.ts 负责与表行互转） ---------- */
 
@@ -139,7 +190,7 @@ export interface Surface {
   components: { id: string; type?: string; bind?: string; props?: Record<string, any>; [k: string]: any }[];
   data: Record<string, unknown>;
   computed?: Record<string, any> | null;
-  buildTrace?: { id: string; label: string; status: string; detail?: string; ms?: number }[] | null;
+  buildTrace?: SurfaceTraceItem[] | null;
   fieldRev: Record<string, number>;
 }
 
