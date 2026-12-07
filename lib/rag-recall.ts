@@ -11,14 +11,15 @@
  */
 import { getDb } from './orm/index.js';
 import { hybridSearchChunks, type SearchChunkHit } from './search.js';
+import { getSession, pathOf } from './sessions.js';
 import { formatDateYmd } from './tokenizer.js';
 import type { StoredSearchChunk } from './search-index.js';
 import type { RecallItem } from './types.js';
 
 const DEFAULT_LIMIT = 3;
 const AGGREGATION_LIMIT = 7;
-const DEFAULT_MAX_CHARS = 2200;
-const AGGREGATION_MAX_CHARS = 3200;
+const DEFAULT_MAX_CHARS = 2800;
+const AGGREGATION_MAX_CHARS = 3800;
 const MIN_RRF_SCORE = 0.012;
 /**
  * 经真模型实测校准（BAAI/bge-reranker-v2-m3）：
@@ -31,7 +32,29 @@ const AGGREGATION_RE =
   /(?:一共|总共|合计|总计|累计|多少次|几次|多少天|几天|多少个|几个|几种|多少种|多少钱|花[了过]多少|盘点|汇总|列举|统计|有哪些|都有哪些|所有.*(?:记录|历史|之前|过去|买过|去过|做过))|\b(?:how many|how much|total|combined|in total|altogether|count of|list all|all the .* i )\b/i;
 
 const MULTI_HOP_RE =
-  /(?:前一天|后一天|那天之前|那天之后|相比之前|对比之前|两次.*对比|分别.*哪个先|先.*还是先|哪次更)|\b(?:day before|day after|before i had|after i |which .* first|compare .* previous|between .* and )\b/i;
+  /(?:前一天|后一天|那天之前|那天之后|相比之前|对比之前|两次.*对比|分别.*哪个先|先.*还是先|哪次更|先后顺序|时间顺序|时间线|按时间|最早|最晚|从早到晚|从晚到早|排[个一下]*序|依次|哪[个次件]更[早晚先后])|\b(?:day before|day after|before i had|after i |which .* first|compare .* previous|between .* and |order\s+of|chronological|timeline|earliest|latest|first\s+to\s+last|last\s+to\s+first|in\s+order)\b/i;
+
+export interface RecallDiagnostics {
+  rawHitCount: number;
+  rawTopVecSim: number;
+  strongVecSessions: number;
+  maxRerankScore: number;
+  usedVector: boolean;
+  usedRerank: boolean;
+}
+
+/**
+ * 信号驱动的自适应放缩判断（零额外查询）：
+ * 当单轮 Stage 0 被 QA Reranker 0.20 绝对门槛挡空（items=0），但粗排分布呈现出明显的强语义候选或跨会话分散信号时，
+ * 自动升级到 Agentic 多步核查，彻底消除手写正则漏判导致的检索断崖，同时保持低相关假前提零多余开销。
+ */
+export function shouldEscalateFromStage0(diag?: RecallDiagnostics | null): boolean {
+  if (!diag || !diag.usedVector || !diag.usedRerank || diag.rawHitCount === 0) return false;
+  if (diag.maxRerankScore >= 0.10) return true;
+  if (diag.rawTopVecSim >= 0.62 && diag.maxRerankScore >= 0.005) return true;
+  if (diag.strongVecSessions >= 3 && diag.maxRerankScore >= 0.002) return true;
+  return false;
+}
 
 /** 检测是否为跨会话计数/盘点/聚合类问句（需更大 Top-K 与局部线索门控放宽） */
 export function isAggregationQuery(query: string): boolean {
@@ -107,7 +130,7 @@ function passesRecallGate(
   return h.lexCoverage >= 0.25;
 }
 
-/** 懒加载同消息相邻分块（[idx-1, idx+1]），仅用于最终选中的 ≤ 3 条召回片段 */
+/** 懒加载同消息相邻分块（[idx-1, idx+1]）并附带跨节点「问答对」上下文（user ↔ paired assistant） */
 function stitchAdjacentChunks(hit: SearchChunkHit, maxTotalChars: number): string {
   const base = String(hit.content || '').trim();
   if (hit.kind !== 'message' || !hit.nodeId || maxTotalChars <= base.length + 60) {
@@ -140,8 +163,6 @@ function stitchAdjacentChunks(hit: SearchChunkHit, maxTotalChars: number): strin
     neighbors = rows.map((r) => ({ chunkIndex: Number(r.chunkIndex ?? 0), content: String(r.content || '') }));
   }
 
-  if (!neighbors.length) return base;
-
   let stitched = base;
   const nextChunk = neighbors.find((n) => n.chunkIndex === nextIdx)?.content.trim();
   if (nextChunk) {
@@ -165,7 +186,54 @@ function stitchAdjacentChunks(hit: SearchChunkHit, maxTotalChars: number): strin
       }
     }
   }
+
+  // 跨节点问答对拼补：真实人机对话以 user → assistant 成对展开，
+  // 命中提问节点时补紧邻助手回复（防“只看见当年提问却丢失答案”），命中助手回复时补触发它的提问前提
+  const sess = getSession(hit.sessionId);
+  if (sess) {
+    const nodes = pathOf(sess);
+    const nodeIdx = nodes.findIndex((n) => n.id === hit.nodeId);
+    if (nodeIdx >= 0) {
+      if (hit.role === 'user') {
+        const replyNode = nodes[nodeIdx + 1];
+        const replyText = replyNode && replyNode.role === 'assistant' ? String(replyNode.content || '').trim() : '';
+        const room = maxTotalChars - stitched.length - 10;
+        if (replyText && room >= 80) {
+          const clippedReply = replyText.length > room ? `${replyText.slice(0, room - 1)}…` : replyText;
+          stitched = `${stitched}\n[助手回复] ${clippedReply}`;
+        }
+      } else if (hit.role === 'assistant') {
+        const askNode = nodes[nodeIdx - 1];
+        const askText = askNode && askNode.role === 'user' ? String(askNode.content || '').trim() : '';
+        const askBudget = Math.min(240, Math.floor(maxTotalChars * 0.28), maxTotalChars - stitched.length - 16);
+        if (askText && askBudget >= 40) {
+          const clippedAsk = askText.length > askBudget ? `${askText.slice(0, askBudget - 1)}…` : askText;
+          stitched = `[用户提问] ${clippedAsk}\n[助手回复] ${stitched}`;
+        }
+      }
+    }
+  }
+
   return stitched;
+}
+
+function buildRecallDiagnostics(res: Awaited<ReturnType<typeof hybridSearchChunks>>): RecallDiagnostics {
+  let rawTopVecSim = 0;
+  let maxRerankScore = 0;
+  const strongSess = new Set<string>();
+  for (const h of res.hits) {
+    if (h.vecSim > rawTopVecSim) rawTopVecSim = h.vecSim;
+    if (h.vecSim >= 0.56) strongSess.add(h.sessionId);
+    if ((h.rerankScore ?? 0) > maxRerankScore) maxRerankScore = h.rerankScore ?? 0;
+  }
+  return {
+    rawHitCount: res.hits.length,
+    rawTopVecSim: Number(rawTopVecSim.toFixed(4)),
+    strongVecSessions: strongSess.size,
+    maxRerankScore: Number(maxRerankScore.toFixed(4)),
+    usedVector: res.usedVector,
+    usedRerank: res.usedRerank,
+  };
 }
 
 export async function recallCrossSessionMemory(opts: {
@@ -177,7 +245,7 @@ export async function recallCrossSessionMemory(opts: {
   dateFrom?: string | null;
   dateTo?: string | null;
   nowMs?: number;
-}): Promise<{ items: RecallItem[]; promptBlock: string }> {
+}): Promise<{ items: RecallItem[]; promptBlock: string; stats?: RecallDiagnostics }> {
   const q = String(opts.query || '').trim();
   if (q.length < 2) return { items: [], promptBlock: '' };
 
@@ -185,7 +253,7 @@ export async function recallCrossSessionMemory(opts: {
   const defaultLim = aggregation ? AGGREGATION_LIMIT : DEFAULT_LIMIT;
   const limit = Math.max(1, Math.min(10, opts.limit || defaultLim));
   const defaultMaxChars = aggregation ? AGGREGATION_MAX_CHARS : DEFAULT_MAX_CHARS;
-  const maxChars = Math.max(400, Math.min(4800, opts.maxChars || defaultMaxChars));
+  const maxChars = Math.max(400, Math.min(5400, opts.maxChars || defaultMaxChars));
 
   const autoWindow = !opts.dateFrom && !opts.dateTo ? parseTemporalWindow(q, opts.nowMs) : { dateFrom: '', dateTo: '' };
   const dateFrom = opts.dateFrom || autoWindow.dateFrom || null;
@@ -201,8 +269,9 @@ export async function recallCrossSessionMemory(opts: {
     });
 
   const collectPicked = (res: Awaited<ReturnType<typeof hybridSearchChunks>>) => {
-    const out: Array<{ item: RecallItem; hit: SearchChunkHit }> = [];
+    const out: Array<{ item: RecallItem; hit: SearchChunkHit; extraHit?: SearchChunkHit }> = [];
     const seenSessions = new Set<string>();
+    let top1NodesOrder: Map<string, number> | null = null;
     for (const h of res.hits) {
       if (!passesRecallGate(h, {
         usedVector: res.usedVector,
@@ -210,8 +279,37 @@ export async function recallCrossSessionMemory(opts: {
         contentTermCount: res.contentTermCount,
         aggregation,
       })) continue;
-      // 每个历史会话优先取最高分 1 条，确保跨会话多样性（知识演进新旧两会话与多会话盘点天然各自独立入选）
-      if (seenSessions.has(h.sessionId)) continue;
+
+      if (seenSessions.has(h.sessionId)) {
+        // 信号驱动的同会话高分多块合并：Top-1 会话若存在第二条独立高置信命中（如同一场对话里的初稿→修订终版），
+        // 在不挤占跨会话多样性名额的前提下并入同一条目，避免硬去重丢失会话内演进
+        if (
+          out.length > 0 &&
+          out[0].hit.sessionId === h.sessionId &&
+          !out[0].extraHit &&
+          h.kind === 'message' &&
+          h.nodeId &&
+          h.nodeId !== out[0].hit.nodeId
+        ) {
+          const strongExtra = res.usedRerank
+            ? (h.rerankScore ?? 0) >= 0.45
+            : (h.strictHit || h.vecSim >= 0.65);
+          if (strongExtra) {
+            if (!top1NodesOrder) {
+              top1NodesOrder = new Map();
+              const s = getSession(h.sessionId);
+              if (s) pathOf(s).forEach((n, idx) => top1NodesOrder!.set(n.id, idx));
+            }
+            const idxA = out[0].hit.nodeId ? top1NodesOrder.get(out[0].hit.nodeId) : undefined;
+            const idxB = top1NodesOrder.get(h.nodeId);
+            const alreadyPaired = idxA !== undefined && idxB !== undefined && Math.abs(idxA - idxB) === 1;
+            if (!alreadyPaired) out[0].extraHit = h;
+          }
+        }
+        continue;
+      }
+
+      if (out.length >= limit) continue;
       seenSessions.add(h.sessionId);
       const sourceDate = h.sourceDate || formatDateYmd(h.sourceCreatedAt || h.updatedAt);
       out.push({
@@ -231,16 +329,25 @@ export async function recallCrossSessionMemory(opts: {
         },
         hit: h,
       });
-      if (out.length >= limit) break;
     }
     return out;
   };
 
   const firstRes = await runSearch(dateFrom, dateTo);
+  let stats = buildRecallDiagnostics(firstRes);
   let picked = collectPicked(firstRes);
   // 若自动时间窗过滤过严导致召回不足 2 条，自动回退无时间窗补全（严防边界日期误漏）
   if ((dateFrom || dateTo) && !opts.dateFrom && !opts.dateTo && picked.length < Math.min(2, limit)) {
     const broadRes = await runSearch(null, null);
+    const broadStats = buildRecallDiagnostics(broadRes);
+    stats = {
+      rawHitCount: Math.max(stats.rawHitCount, broadStats.rawHitCount),
+      rawTopVecSim: Math.max(stats.rawTopVecSim, broadStats.rawTopVecSim),
+      strongVecSessions: Math.max(stats.strongVecSessions, broadStats.strongVecSessions),
+      maxRerankScore: Math.max(stats.maxRerankScore, broadStats.maxRerankScore),
+      usedVector: stats.usedVector || broadStats.usedVector,
+      usedRerank: stats.usedRerank || broadStats.usedRerank,
+    };
     const broadPicked = collectPicked(broadRes);
     const seen = new Set(picked.map((p) => p.item.sessionId));
     for (const bp of broadPicked) {
@@ -251,7 +358,7 @@ export async function recallCrossSessionMemory(opts: {
     }
   }
 
-  if (!picked.length) return { items: [], promptBlock: '' };
+  if (!picked.length) return { items: [], promptBlock: '', stats };
 
   const lines: string[] = [
     '【跨会话历史参考】以下是用户此前在其他对话中留下的高相关历史片段或工作记忆（每条均标明记录日期；若不同日期的记录存在偏好、预算或方案变更，请优先采信较新日期的决定；若与当前对话的最新要求冲突，一律以当前对话为准）：',
@@ -260,15 +367,32 @@ export async function recallCrossSessionMemory(opts: {
   const accepted: RecallItem[] = [];
 
   for (let i = 0; i < picked.length; i += 1) {
-    const { item, hit } = picked[i];
+    const { item, hit, extraHit } = picked[i];
     const kindLabel = item.kind === 'memory' ? '工作记忆' : '历史消息';
     const dateTag = item.sourceDate ? `[${item.sourceDate}] ` : '';
     const secTag = item.section && item.section !== '工作记忆' ? ` · ${item.section}` : '';
     const header = `\n[历史${i + 1} · ${dateTag}《${item.sessionTitle}》${secTag} · ${kindLabel}]\n`;
     const room = budget - header.length;
     if (room < 60) break;
-    const stitched = stitchAdjacentChunks(hit, Math.min(room, 920));
-    const body = String(stitched || item.snippet || '').trim();
+
+    let body = '';
+    if (extraHit) {
+      const s = getSession(hit.sessionId);
+      const orderMap = new Map<string, number>();
+      if (s) pathOf(s).forEach((n, idx) => orderMap.set(n.id, idx));
+      const pair = [hit, extraHit].sort((a, b) => {
+        const ia = a.nodeId ? (orderMap.get(a.nodeId) ?? 0) : 0;
+        const ib = b.nodeId ? (orderMap.get(b.nodeId) ?? 0) : 0;
+        return ia - ib;
+      });
+      const halfBudget = Math.min(Math.floor((room - 8) / 2), 900);
+      const p1 = stitchAdjacentChunks(pair[0], halfBudget).trim();
+      const p2 = stitchAdjacentChunks(pair[1], Math.min(room - p1.length - 6, 950)).trim();
+      body = [p1, p2].filter(Boolean).join('\n---\n');
+    } else {
+      body = String(stitchAdjacentChunks(hit, Math.min(room, 1200)) || item.snippet || '').trim();
+    }
+
     const clipped = body.length > room ? `${body.slice(0, room - 1)}…` : body;
     lines.push(`${header}${clipped}`);
     budget -= header.length + clipped.length;
@@ -278,5 +402,6 @@ export async function recallCrossSessionMemory(opts: {
   return {
     items: accepted,
     promptBlock: accepted.length ? lines.join('') : '',
+    stats,
   };
 }

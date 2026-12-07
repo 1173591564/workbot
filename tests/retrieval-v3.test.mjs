@@ -16,7 +16,7 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { isAggregationQuery, isComplexHistoryQuery, parseTemporalWindow } from '../lib/rag-recall.js';
+import { isAggregationQuery, isComplexHistoryQuery, parseTemporalWindow, shouldEscalateFromStage0 } from '../lib/rag-recall.js';
 import { openFileEngine } from '../lib/orm/file-engine.js';
 import { openSqliteEngine } from '../lib/orm/sqlite-engine.js';
 import { currentSchemaVersion, runMigrations } from '../lib/orm/migrations.js';
@@ -327,6 +327,52 @@ test('V3 HTTP E2E：独立用户画像层（CRUD/仅读用户发言/置顶保护
   assert.ok(fbEnd?.assistantId, 'Agentic 异常时必须无缝降级回单轮召回并正常落库');
   const fbRecall = evFallback.find((e) => e.type === 'recall');
   assert.ok(fbRecall && !fbRecall.agentic && fbRecall.items.length >= 1, '降级后仍应通过阶段 0 聚合放宽召回历史片段');
+
+  // 5. v3.1 通用修复回归：跨节点问答对拼接（命中旧提问节点时必须自动带入紧邻助手回答节点，避免丢答案）
+  ds.state.failAgentic = false;
+  const turnPairS = (await sseEvents(await bot.chat({
+    message: '请问 nginx 配置 SSE 流式输出必须关闭哪个缓冲指令？',
+    model: 'deepseek-flash',
+  }))).find((e) => e.type === 'session').sessionId;
+  assert.ok(turnPairS);
+  const pairBefore = ds.state.mainStreamRequests.length;
+  const pairEvts = await sseEvents(await bot.chat({
+    message: '上次问的 nginx 配置 SSE 缓冲指令是什么来着',
+    model: 'deepseek-flash',
+    recall: true,
+  }));
+  const pairRecall = pairEvts.find((e) => e.type === 'recall');
+  assert.ok(pairRecall && pairRecall.items.some((it) => it.sessionId === turnPairS), '应命中 nginx SSE 历史会话');
+  const pairPrompt = JSON.stringify(ds.state.mainStreamRequests[pairBefore]?.messages || []);
+  assert.match(pairPrompt, /\[助手回复\]/, '命中用户提问节点时应自动拼接配对的 [助手回复] 节点');
+
+  // 6. getSession O(1) 索引删后一致性
+  const delRes = await fetch(`${bot.base}/api/sessions/${turnPairS}`, { method: 'DELETE', headers: bot.headers });
+  assert.equal(delRes.status, 200);
+  const getAfterDel = await fetch(`${bot.base}/api/sessions/${turnPairS}`, { headers: bot.headers });
+  assert.equal(getAfterDel.status, 404, '删除会话后 O(1) 索引必须同步清除');
+});
+
+test('V3.1 单元：时间线排序识别与信号驱动放缩 shouldEscalateFromStage0 边界门控', () => {
+  assert.equal(isComplexHistoryQuery('What is the order of the three trips I took from earliest to latest?'), true);
+  assert.equal(isComplexHistoryQuery('帮我把这三个项目的先后顺序按时间排一下'), true);
+  assert.equal(isComplexHistoryQuery('我每天通勤多久？'), false);
+
+  assert.equal(shouldEscalateFromStage0({
+    rawHitCount: 10, rawTopVecSim: 0.59, strongVecSessions: 1, maxRerankScore: 0.14, usedVector: true, usedRerank: true,
+  }), true, '边界精排分 [0.10, 0.20) 应触发自适应放缩');
+  assert.equal(shouldEscalateFromStage0({
+    rawHitCount: 12, rawTopVecSim: 0.66, strongVecSessions: 1, maxRerankScore: 0.01, usedVector: true, usedRerank: true,
+  }), true, '强语义单块被 0.20 误杀应触发自适应放缩');
+  assert.equal(shouldEscalateFromStage0({
+    rawHitCount: 12, rawTopVecSim: 0.59, strongVecSessions: 4, maxRerankScore: 0.004, usedVector: true, usedRerank: true,
+  }), true, '多会话强语义分散线索应触发自适应放缩');
+  assert.equal(shouldEscalateFromStage0({
+    rawHitCount: 12, rawTopVecSim: 0.49, strongVecSessions: 0, maxRerankScore: 0.001, usedVector: true, usedRerank: true,
+  }), false, '低相关真拒答题不得误触发 Agentic');
+  assert.equal(shouldEscalateFromStage0({
+    rawHitCount: 12, rawTopVecSim: 0.80, strongVecSessions: 5, maxRerankScore: 0.15, usedVector: false, usedRerank: false,
+  }), false, '未启用向量与精排时不应触发信号放缩');
 });
 
 test('V3 浏览器 E2E：设置页长期画像管理、深度回忆折叠条与桌面/360px 窄屏零溢出视觉自查', async (t) => {

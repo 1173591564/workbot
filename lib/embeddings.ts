@@ -226,6 +226,14 @@ export async function embedTexts(
         break;
       } catch (err) {
         if (isAbortError(err)) {
+          // 上游偶发连接挂起触发内部超时（非调用方主动取消）时重试 1 次，降低后台批量向量化偶发掉点
+          if (!opts?.signal?.aborted && attempt < 1) {
+            attempt += 1;
+            clearTimeout(timer);
+            opts?.signal?.removeEventListener('abort', onAbort);
+            await new Promise((r) => setTimeout(r, 1000));
+            continue;
+          }
           throw Object.assign(new Error('Embedding 请求超时'), { status: 504, isUserError: true });
         }
         if ((err as { isUserError?: boolean })?.isUserError) throw err;

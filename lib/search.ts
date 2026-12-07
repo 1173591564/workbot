@@ -576,9 +576,14 @@ export async function hybridSearchChunks(
     }
 
     const isStrict = strictHitIds.has(id);
+    const lexCoverage = computeLexCoverage(hayNorm, parsed.bm25Terms);
     let score = 0;
-    // 严格 AND 词法精确命中（尤其是超长报告里的精确参数/代码标识符）权重略高于纯向量近邻，防止同文档泛泛开头段挤掉精确针孔块
-    if (rFts) score += (isStrict ? 1.35 : wFts) / (RRF_K + rFts);
+    // 严格 AND 词法精确命中权重略高于纯向量近邻；宽松 OR（非严格）在启用向量时按实词覆盖率折减权重，
+    // 防止只蹭到 1–2 个高频泛词的噪音文档借双路 RRF 红利压过纯语义高匹配正例（模型无关、语种无关）
+    const effFtsW = isStrict
+      ? 1.35
+      : (usedVector ? wFts * (0.25 + 0.75 * lexCoverage) : wFts);
+    if (rFts) score += effFtsW / (RRF_K + rFts);
     if (rVec) score += wVec / (RRF_K + rVec);
     if (c.kind === 'memory') score *= 1.15;
     if (titleDirectMatch) score *= 1.25;
@@ -589,7 +594,6 @@ export async function hybridSearchChunks(
     else if (usedVector && rVec && !rFts) matchType = 'vector';
 
     const sourceCreatedAt = c.sourceCreatedAt || sess.updatedAt || c.updatedAt || 0;
-    const lexCoverage = computeLexCoverage(hayNorm, parsed.bm25Terms);
 
     merged.push({
       chunkId: c.id,

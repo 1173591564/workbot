@@ -23,7 +23,13 @@ import type { Db } from './orm/db.js';
 const MAX_SESSIONS = 200;
 
 let store: { sessions: SessionTree[] } = { sessions: [] };
+let sessionById = new Map<string, SessionTree>();
 let hermesFloors: Record<string, number> = {};
+
+function rebuildSessionIndex(): void {
+  sessionById = new Map();
+  for (const s of store.sessions) sessionById.set(s.id, s);
+}
 
 function loadHermesFloors(db: Db): void {
   try {
@@ -54,10 +60,12 @@ function load() {
   try {
     const db = getDb();
     store = { sessions: loadSessionsFromDb(db) };
+    rebuildSessionIndex();
     loadHermesFloors(db);
   } catch (err) {
     console.warn('[sessions] 读取失败，使用空存储：', errorMessage(err));
     store = { sessions: [] };
+    rebuildSessionIndex();
     hermesFloors = {};
   }
 }
@@ -232,7 +240,10 @@ export function importSessions(incoming: unknown): { imported: number; skipped: 
     imported += 1;
   }
   // 第二阶段才动内存与库——验证期任何拒绝都不留半提交状态
-  for (const s of staged) store.sessions.push(s);
+  for (const s of staged) {
+    store.sessions.push(s);
+    sessionById.set(s.id, s);
+  }
   if (imported) {
     store.sessions.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
     write((db) => {
@@ -331,7 +342,7 @@ function branchPointCount(session: SessionTree): number {
 }
 
 export function getSession(id: string): SessionTree | null {
-  return store.sessions.find((s) => s.id === id) || null;
+  return sessionById.get(id) || null;
 }
 
 export function createSession({ title = '新对话', model = 'deepseek-flash' }: { title?: string; model?: string } = {}) {
@@ -346,6 +357,7 @@ export function createSession({ title = '新对话', model = 'deepseek-flash' }:
     leafId: null,
   };
   store.sessions.unshift(session);
+  sessionById.set(session.id, session);
   write((db) => persistSessionHead(db, session));
   evictOverflow();
   return session;
@@ -390,6 +402,7 @@ export function deleteSession(id: string): boolean {
   const target = getSession(id);
   const before = store.sessions.length;
   store.sessions = store.sessions.filter((s) => s.id !== id);
+  sessionById.delete(id);
   if (store.sessions.length !== before) {
     write((db) => {
       if (target && (target.hermesId || target.hermesGen)) {
@@ -492,6 +505,7 @@ function evictOverflow() {
   if (!victims.length) return [];
   const victimIds = new Set(victims.map((v) => v.id));
   store.sessions = store.sessions.filter((s) => !victimIds.has(s.id));
+  for (const vid of victimIds) sessionById.delete(vid);
   write((db) => {
     for (const v of victims) dropSessionRows(db, v.id);
   });

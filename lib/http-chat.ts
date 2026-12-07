@@ -47,7 +47,7 @@ import { computeSessionContextBudget, normalizeUsage } from './token-budget.js';
 import { recordUsage } from './usage.js';
 import { activeCheckpointForPath, formatWorkingMemoryForPrompt, hasMemoryContent, toBudgetCheckpointHint } from './memory.js';
 import { compactSessionMemory } from './memory-compactor.js';
-import { recallCrossSessionMemory } from './rag-recall.js';
+import { recallCrossSessionMemory, shouldEscalateFromStage0 } from './rag-recall.js';
 import { matchProfileFacts, scheduleProfileExtraction } from './user-profile.js';
 import { runAgenticRecall, shouldUseAgenticRecall } from './agentic-recall.js';
 import {
@@ -463,6 +463,24 @@ export async function handleChat(req: Req, res: Res, { pathname, method }: Route
             if (recalled.items.length && recalled.promptBlock) {
               recallItems = recalled.items;
               blocks.push(recalled.promptBlock);
+            } else if (
+              cfg.agenticRecall !== false &&
+              shouldEscalateFromStage0(recalled.stats) &&
+              shouldUseAgenticRecall(userDisplayText, { excludeSessionId: session.id, forceAgentic: true })
+            ) {
+              // 信号驱动自适应放缩：单轮 Stage 0 被 0.20 绝对分挡空但粗排呈现强语义/多会话分散信号时自动下钻 Agentic 核查
+              const ag = await runAgenticRecall({
+                query: userDisplayText,
+                excludeSessionId: session.id,
+                signal: deep ? undefined : abort.signal,
+                onTrace: (step) => trySend({ type: 'recall_trace', step }),
+              });
+              if (ag && ag.items.length && ag.promptBlock) {
+                recallItems = ag.items;
+                usedAgentic = true;
+                recallTrace = ag.trace;
+                blocks.push(ag.promptBlock);
+              }
             }
           }
         } catch (err) {
