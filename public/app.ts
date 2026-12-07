@@ -30,7 +30,9 @@ import {
 import { addFiles, attachMenuOpen, closeAttach, openAttach, send, stopStreaming, retrySend, refreshSession, takePhoto } from './composer.js';
 import { bindBackup } from './backup.js';
 import { applyRemoteUpdate, markSessionSynced, startSessionWatch, stopSessionWatch } from './session-watch.js';
-import { initPanel, closePanel } from './panel.js';
+import { initPanel, closePanel, openPanel } from './panel.js';
+import { bindUsageUi, closeUsageModal, renderContextMeter } from './usage-ui.js';
+import { syncMemoryBtn } from './memory-ui.js';
 import {
   fillSettingsForm,
   openSettings,
@@ -41,6 +43,8 @@ import {
   syncDeepUI,
   trackDeepRun,
   untrackDeepRun,
+  testEmbeddingFromSettings,
+  reindexSearchFromSettings,
 } from './shell.js';
 
 hooks.applyAccurateCV = applyAccurateCV;
@@ -51,6 +55,7 @@ hooks.stopStreaming = stopStreaming;
 hooks.trackDeepRun = trackDeepRun;
 hooks.untrackDeepRun = untrackDeepRun;
 hooks.syncDeepUI = syncDeepUI;
+hooks.renderMessages = renderMessages;
 
 async function init() {
   initPanel();
@@ -175,6 +180,11 @@ function bindEvents() {
     state.sessionId = null;
     state.messages = [];
     state.surfaces = new Map();
+    state.contextBudget = null;
+    state.sessionUsage = null;
+    state.memoryCheckpoint = null;
+    renderContextMeter(null);
+    syncMemoryBtn();
     clearSessionInFlight();
     state.surfaceFlashes.clear();
     state.deepLocked = false;
@@ -192,6 +202,7 @@ function bindEvents() {
   }
   bindSessionSearch();
   bindBackup();
+  bindUsageUi();
   // 多设备：空闲时用会话列表当哨兵，发现别处改过就摆提示条（不自动重画）
   hooks.sessionBaseline = markSessionSynced;
   startSessionWatch();
@@ -201,6 +212,10 @@ function bindEvents() {
   });
   $('#btnNew').addEventListener('click', newSession);
   $('#btnNewTop')?.addEventListener('click', newSession);
+  els.btnMemory?.addEventListener('click', () => {
+    if (state.panel?.open && state.panel.tab === 'memory') closePanel();
+    else openPanel('memory');
+  });
 
   /* 模型切换 */
   els.modelSelect.addEventListener('change', async () => {
@@ -229,6 +244,13 @@ function bindEvents() {
     api('/api/config', { method: 'POST', body: JSON.stringify({ webSearch: state.useSearch }) }).catch(
       () => {}
     );
+  });
+
+  /* 跨会话召回开关（默认关闭，按需点亮，不写回全局持久化配置） */
+  els.btnRecall?.addEventListener('click', () => {
+    state.recallMode = !state.recallMode;
+    els.btnRecall?.setAttribute('aria-pressed', String(state.recallMode));
+    toast(state.recallMode ? '已开启跨会话召回：提问时将自动检索其他历史对话与工作记忆' : '已关闭跨会话召回');
   });
 
   /* 深度思考开关：按轮生效，同时同步全局默认值 */
@@ -371,11 +393,14 @@ function bindEvents() {
   $('#btnSettings').addEventListener('click', openSettings);
   $('#btnCloseSettings').addEventListener('click', closeSettings);
   $('#btnSaveSettings').addEventListener('click', saveSettings);
+  els.btnTestEmbed?.addEventListener('click', () => void testEmbeddingFromSettings());
+  els.btnReindexSearch?.addEventListener('click', () => void reindexSearchFromSettings());
   /* 安卓壳返回键委派：能关 UI 就关 UI，没事可关才退出 app。
      MainActivity.onBackPressed 只看这个函数的返回值——返回 false 就 finish()。
      顺序按「离用户最近的浮层先关」排，并且必须覆盖所有会盖住聊天流的层级：
      设置弹层 > 工作台/引用面板 > 浏览器预览 > 手机端抽屉 > 编辑态。 */
   window.__handleBack = function () {
+    if (els.usageModal && !els.usageModal.hidden) { closeUsageModal(); return true; }
     if (!els.settingsModal.hidden) { closeSettings(); return true; }
     // 面板展开时聊天流被整块让位——不关它就等于「返回键把 app 退了，工作台还开着」
     if (state.panel?.open) { closePanel(); return true; }
@@ -432,6 +457,7 @@ function bindEvents() {
         cancelEdit();
         return;
       }
+      if (els.usageModal && !els.usageModal.hidden) { closeUsageModal(); return; }
       if (!els.settingsModal.hidden) closeSettings();
       els.app.classList.remove('mobile-open');
     }

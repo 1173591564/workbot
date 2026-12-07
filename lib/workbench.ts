@@ -14,7 +14,10 @@ import { splitArtifact } from '../public/artifact-contract.js';
 import { getPath, splitSurface } from '../public/surface-contract.js';
 import { GENUI_V2_ENABLED, SURFACE_HINT_PATCH, SURFACE_HINT_PATCH_V2 } from './surface-hints.js';
 import { StreamingFenceSplitter, SurfaceStreamCompiler } from './surface-compiler.js';
-import { extractUiBrief, synthesizeSurfaceStream } from './gui-agent.js';
+import { extractUiBrief, guiAgentModel, synthesizeSurfaceStream } from './gui-agent.js';
+import { computeSessionContextBudget, normalizeUsage } from './token-budget.js';
+import { recordUsage } from './usage.js';
+import { activeCheckpointForPath, formatWorkingMemoryForPrompt, hasMemoryContent, toBudgetCheckpointHint } from './memory.js';
 
 // 深度任务运行登记表: sessionId -> { startedAt, surfaceId?, actionId? }
 // 关键语义: 深度执行与客户端连接解耦——手机锁屏/断网只是观众离席,
@@ -102,8 +105,22 @@ export function shortUrl(u = ''): string {
  * 压缩成背景块置顶——hermes 线程只看得到深度消息,不带背景它会失忆。
  */
 export function buildDeepPrompt(session: SessionTree, userNode: ChatNode | null, text: string, firstDeep: boolean): string {
-  if (!firstDeep && !session.deepSeedPending) return text;
-  const path = [];
+  const cp = activeCheckpointForPath(session, userNode?.parentId || null);
+  const hasStructured = cp && hasMemoryContent(cp.memory);
+  if (!firstDeep && !session.deepSeedPending) {
+    // 非换线轮：若用户有手动置顶的永久约束，轻量附在消息前确保 Hermes 始终遵守
+    if (hasStructured && cp.memory.pinnedNotes.length) {
+      return [
+        '（置顶约束提醒：请严格遵守以下永久要求，无需复述）',
+        ...cp.memory.pinnedNotes.map((x) => `- ${x}`),
+        '',
+        text,
+      ].join('\n');
+    }
+    return text;
+  }
+
+  const path: ChatNode[] = [];
   // Set 环检测：导入可带入环链 parentId——无保护回走会永久循环卡死事件循环
   const seen = new Set();
   let cur = userNode?.parentId ? findNode(session, userNode.parentId) : null;
@@ -112,23 +129,41 @@ export function buildDeepPrompt(session: SessionTree, userNode: ChatNode | null,
     path.unshift(cur);
     cur = cur.parentId ? findNode(session, cur.parentId) : null;
   }
-  if (!path.length) return text;
-  const lines = path.slice(-8).map((n) => {
+  if (!path.length && !hasStructured) return text;
+
+  const sections: string[] = [];
+  let recentSource = path;
+  if (hasStructured) {
+    sections.push(formatWorkingMemoryForPrompt(cp.memory, {
+      title: '（背景：以下是本次对话已提炼的结构化工作记忆，仅供你掌握目标、硬约束与已核实事实，不需要回应）',
+    }));
+    if (cp.watermarkNodeId) {
+      const wmIdx = path.findIndex((n) => n.id === cp.watermarkNodeId);
+      if (wmIdx >= 0) recentSource = path.slice(wmIdx + 1);
+    }
+  }
+
+  const recentLimit = hasStructured ? 4 : 8;
+  const charCap = hasStructured ? 800 : 400;
+  const recentLines = recentSource.slice(-recentLimit).map((n) => {
     const who = n.role === 'user' ? '用户' : '助手';
-    const bodyText = String(n.content || '').replace(/\s+/g, ' ').slice(0, 400);
+    const bodyText = String(n.content || '').replace(/\s+/g, ' ').slice(0, charCap);
     const fileNames = Array.isArray(n.files)
       ? (n.files as { name?: string }[]).map((f) => f?.name).filter(Boolean)
       : [];
     const suffix = fileNames.length ? `（附：${fileNames.slice(0, 4).join('、')}）` : '';
     return `${who}: ${bodyText}${suffix}`;
   });
-  return [
-    '（背景：以下是这次对话此前在快速模式下的问答摘要，仅供你了解上下文，不需要回应）',
-    ...lines,
-    '（背景结束。以下是用户现在要说的话：）',
-    '',
-    text,
-  ].join('\n');
+  if (recentLines.length) {
+    sections.push(
+      hasStructured
+        ? '（以下为工作记忆之后的最近几轮原始对话：）'
+        : '（背景：以下是这次对话此前在快速模式下的问答摘要，仅供你了解上下文，不需要回应）',
+      ...recentLines,
+    );
+  }
+  sections.push('（背景结束。以下是用户现在要说的话：）', '', text);
+  return sections.join('\n');
 }
 
 export function describeCall(call: { action?: { type?: string; queries?: string[]; url?: string; pattern?: string; [k: string]: unknown }; kind?: string; status?: string; sources?: { title?: string; url?: string; snippet?: string }[]; page?: unknown; error?: { code?: string }; index?: number } = {}) {
@@ -369,6 +404,15 @@ export async function retrySurfaceFromBrief(nodeId: string, send: (payload: Serv
     allowScripts: rec.allowScripts,
     emit: (se) => send(se),
   });
+  if (compiled.usage) {
+    recordUsage({
+      sessionId: session.id,
+      nodeId: rec.anchorNodeId,
+      source: 'gui',
+      model: compiled.model || guiAgentModel(),
+      usage: compiled.usage,
+    });
+  }
   if (compiled.mode !== 'create' || !compiled.ok || !compiled.surface) {
     const why = compiled.errors.join('；') || '工作台编译未通过校验';
     markPendingBriefError(nodeId, why);
@@ -612,7 +656,9 @@ export async function runDeepTurn({ session, userNode, prompt, rawUserPrompt, im
     });
     fenceSplitter.flush();
     persistBinding();   // 空流边缘：成功完成本身也证明线程存在
-    send({ type: 'done', usage: result.usage, finishReason: result.finishReason });
+    const deepUsage = normalizeUsage(result.usage);
+    if (deepUsage) result.usage = deepUsage;
+    send({ type: 'done', usage: deepUsage || undefined, finishReason: result.finishReason });
   } catch (err) {
     fenceSplitter.flush();
     streamError = err;
@@ -685,6 +731,7 @@ export async function runDeepTurn({ session, userNode, prompt, rawUserPrompt, im
       }
     }
 
+    const deepUsage = normalizeUsage(result?.usage);
     // 阶段 1：先落库 Hermes 的调研正文——即使下游 GUI Synthesizer 失败或超时，调研结论也绝不丢失
     const assistantNode = addNode(sessionId, {
       parentId: userNode.id,
@@ -694,11 +741,21 @@ export async function runDeepTurn({ session, userNode, prompt, rawUserPrompt, im
       artifactHtml,
       reasoning: reasoning || undefined,
       model: session.model,
+      usage: deepUsage || undefined,
       tools: toolLog.length
         ? toolLog.map((t) => ({ tool: t.tool, label: t.label, status: t.status, ms: t.ms }))
         : undefined,
     });
     setLeaf(sessionId, assistantNode?.id || userNode.id);
+    if (deepUsage) {
+      recordUsage({
+        sessionId,
+        nodeId: assistantNode?.id || null,
+        source: surface ? 'action' : 'deep',
+        model: 'hermes-agent',
+        usage: deepUsage,
+      });
+    }
     out.assistantNode = assistantNode;
     out.visible = visible;
     out.artifactHtml = artifactHtml;
@@ -721,6 +778,15 @@ export async function runDeepTurn({ session, userNode, prompt, rawUserPrompt, im
           allowScripts,
           emit: (se) => send(se),
         });
+        if (compiled.usage) {
+          recordUsage({
+            sessionId,
+            nodeId: assistantNode.id,
+            source: 'gui',
+            model: compiled.model || guiAgentModel(),
+            usage: compiled.usage,
+          });
+        }
         if (compiled.mode !== 'patch' || !compiled.ok || !compiled.patch) {
           const why = compiled.errors.join('；') || 'GUI 子代理补丁编译失败';
           out.surfaceResult = { ok: false, error: why };
@@ -768,6 +834,15 @@ export async function runDeepTurn({ session, userNode, prompt, rawUserPrompt, im
           allowScripts,
           emit: (se) => send(se),
         });
+        if (compiled.usage) {
+          recordUsage({
+            sessionId,
+            nodeId: assistantNode.id,
+            source: 'gui',
+            model: compiled.model || guiAgentModel(),
+            usage: compiled.usage,
+          });
+        }
         if (compiled.mode !== 'create' || !compiled.ok || !compiled.surface) {
           const why = compiled.errors.join('；') || '工作台编译未通过校验';
           markPendingBriefError(assistantNode.id, why);
@@ -927,10 +1002,14 @@ export async function runDeepTurn({ session, userNode, prompt, rawUserPrompt, im
       out.visible = visible;
     }
 
+    const freshForBudget = getSession(sessionId);
+    const budgetHint = freshForBudget ? toBudgetCheckpointHint(activeCheckpointForPath(freshForBudget)) : null;
     send({
       type: 'end',
       assistantId: assistantNode?.id || null,
       content: visible,
+      ...(deepUsage ? { usage: deepUsage } : {}),
+      ...(freshForBudget ? { contextBudget: computeSessionContextBudget(freshForBudget, budgetHint) } : {}),
       ...(artifactHtml ? { artifactHtml } : {}),
       ...(out.surfaceId ? { surfaceId: out.surfaceId, surface: out.snapshot } : {}),
     });
@@ -984,6 +1063,15 @@ export async function runSurfaceAction(
         allowScripts: true,
         emit: (se) => send(se),
       });
+      if (compiled.usage) {
+        recordUsage({
+          sessionId: session.id,
+          nodeId: userNode?.id || null,
+          source: 'gui',
+          model: compiled.model || guiAgentModel(),
+          usage: compiled.usage,
+        });
+      }
       if (compiled.mode !== 'patch' || !compiled.ok || !compiled.patch) {
         error = compiled.errors.join('；') || '视图调整未通过校验';
         send({ type: 'surface_end', streamId: compiled.streamId, ok: false, error, trace: compiled.trace });

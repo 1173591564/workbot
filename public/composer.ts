@@ -4,6 +4,8 @@ import { ARTIFACT_FENCE, formatArtifactResponse } from './artifact-contract.js';
 import { SURFACE_FENCE } from './surface-contract.js';
 import { state, els, LS, el, fmtNum, hooks, ui, type Attachment } from './store.js';
 import { api, authHeaders, showAuthGate, toast } from './http.js';
+import { fmtTokens, formatMsgUsageText, renderContextMeter } from './usage-ui.js';
+import { syncMemoryBtn, triggerManualCompact } from './memory-ui.js';
 import { notifyDeepComplete, requestNotifyPermissionOnce } from './notify.js';
 import { capturePhoto, inShell } from './native.js';
 import {
@@ -450,6 +452,21 @@ export async function send(regenNodeId: string | null = null, artifactResponse: 
   }
   if (!text && !files.length) return;
 
+  // 快捷命令 /compact [可选保留重点]：直接触发当前会话手动记忆压缩
+  if (!regenNodeId && !artifactResponse && !files.length) {
+    const compactMatch = text.match(/^\/compact(?:\s+([\s\S]+))?$/i);
+    if (compactMatch) {
+      els.input.value = '';
+      autosize();
+      updateSendState();
+      await triggerManualCompact({
+        focus: compactMatch[1]?.trim() || '',
+        onUpdated: () => renderMessages(),
+      });
+      return;
+    }
+  }
+
   // 若用户先在快速模式下添了附件、发送前才打开深度模式，按需从 rawFile 制备深度载荷
   if (useDeep && files.length) {
     const unsupported: string[] = [];
@@ -590,6 +607,7 @@ export async function send(regenNodeId: string | null = null, artifactResponse: 
   let artifactHtml;
   let surfaceSnapshot: SurfaceSnapshot | null = null;
   let streamedSurfaceId: string | null = null;
+  let recallItems: import('../lib/types.js').RecallItem[] = [];
 
   let resStatus = 0;
   try {
@@ -603,6 +621,7 @@ export async function send(regenNodeId: string | null = null, artifactResponse: 
         model: state.model,
         useSearch: state.useSearch,
         thinking: state.thinking,
+        ...(state.recallMode ? { recall: true } : {}),
         ...(useDeep ? { deep: true, scripts: state.scriptsMode, ...(state.sessionId && !optimisticLock ? { hermesGen: state.hermesGen } : {}) } : {}),
         ...(wantsBrowserPreview ? { browserPreview: true } : {}),
         ...(editing ? { parentId } : {}),
@@ -726,6 +745,25 @@ export async function send(regenNodeId: string | null = null, artifactResponse: 
           break;
         case 'step_done':
           break;
+        case 'recall':
+          if (Array.isArray(evt.items) && evt.items.length) {
+            recallItems = evt.items;
+            handle.setRecall(recallItems);
+          }
+          break;
+        case 'memory_compact_start':
+          els.hintText.textContent = '上下文达到阈值，正在自动压缩较早记忆…';
+          break;
+        case 'memory_compact_end':
+          if (evt.ok) {
+            const saved = fmtTokens(evt.savedTokens || 0);
+            toast(`已自动压缩较早记忆（省 ~${saved} tokens）`);
+            syncMemoryBtn();
+          } else {
+            toast('自动记忆压缩已跳过，继续正常回答');
+          }
+          els.hintText.textContent = '正在生成…';
+          break;
         case 'notice':
           toast(evt.text);
           break;
@@ -753,10 +791,18 @@ export async function send(regenNodeId: string | null = null, artifactResponse: 
           loadSessions(state.sessionQuery, { baseline: true });
           break;
         case 'end':
-          if (evt.assistantId) endAssistantId = evt.assistantId;
+          if (evt.assistantId) {
+            endAssistantId = evt.assistantId;
+            if (recallItems.length) state.recallByNode.set(evt.assistantId, recallItems);
+          }
           if (typeof evt.content === 'string') content = evt.content;
           if (evt.artifactHtml) artifactHtml = evt.artifactHtml;
           if (evt.surface) surfaceSnapshot = evt.surface;
+          if (evt.usage) usage = evt.usage;
+          if (evt.contextBudget) {
+            state.contextBudget = evt.contextBudget;
+            renderContextMeter(evt.contextBudget);
+          }
           handle.setContent(content);
           break;
         default:
@@ -854,9 +900,8 @@ export async function send(regenNodeId: string | null = null, artifactResponse: 
       }
     }
     if (usage) {
-      const bits = [`输入 ${fmtNum(usage.prompt_tokens)}`, `输出 ${fmtNum(usage.completion_tokens)}`];
-      if (usage.reasoning_tokens) bits.push(`思考 ${fmtNum(usage.reasoning_tokens)}`);
-      els.usageText.textContent = `${bits.join(' · ')} tokens`;
+      const txt = formatMsgUsageText(usage);
+      els.usageText.textContent = txt ? `本轮 ${txt}` : '';
     }
     els.hintText.textContent = '内容由 AI 生成，请注意核实';
 
@@ -912,13 +957,20 @@ export async function refreshSession({ minCount = 0 } = {}) {
   const owner = state.streamToken;
   if (!sessionId) return;
   try {
-    const { session, surfaces, pendingBriefs } = await api(`/api/sessions/${sessionId}`);
+    const { session, surfaces, pendingBriefs, contextBudget, sessionUsage, memoryCheckpoint } = await api(`/api/sessions/${sessionId}`);
     if (state.sessionId !== sessionId || state.streamToken !== owner) return;
     const msgs = session.messages || [];
     // 服务端还没写完时拉到的可能比本地少，这种情况直接放弃这次重画
     if (msgs.length < minCount) return;
     state.messages = msgs;
     state.branches = session.branches || {};
+    state.memoryCheckpoint = memoryCheckpoint || null;
+    syncMemoryBtn();
+    if (contextBudget) {
+      state.contextBudget = contextBudget;
+      renderContextMeter(contextBudget);
+    }
+    if (sessionUsage) state.sessionUsage = sessionUsage;
     syncSessionSurfaces(surfaces);
     syncPendingBriefs(pendingBriefs);
     renderMessages();

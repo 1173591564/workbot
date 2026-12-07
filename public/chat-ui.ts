@@ -19,6 +19,8 @@ interface UrlCitationLike {
   url_citation?: UrlCitationLike;
 }
 import { api, toast } from './http.js';
+import { fmtTokens, formatMsgUsageText, renderContextMeter } from './usage-ui.js';
+import { syncMemoryBtn } from './memory-ui.js';
 import {
   surfaceFor,
   surfaceBusy,
@@ -102,6 +104,37 @@ export function bindSessionSearch() {
 
 /* ============ 5. 会话列表 ============ */
 
+const MATCH_BADGES: Record<string, string> = {
+  hybrid: '混合',
+  vector: '语义',
+  memory: '记忆',
+};
+
+/** XSS 安全的关键词高亮节点构造（纯 textNode + <mark>，绝不拼接 raw HTML） */
+function buildHighlightedSnippet(text: string, terms: string[] = []): HTMLElement {
+  const span = el('span', 's-snippet');
+  const cleanTerms = [...new Set(terms.map((t) => String(t || '').trim()).filter((t) => t.length >= 1))]
+    .sort((a, b) => b.length - a.length)
+    .slice(0, 8);
+  if (!cleanTerms.length) {
+    span.textContent = text;
+    return span;
+  }
+  const escaped = cleanTerms.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  const re = new RegExp(`(${escaped.join('|')})`, 'gi');
+  let last = 0;
+  for (const m of text.matchAll(re)) {
+    const idx = m.index ?? -1;
+    if (idx < last) continue;
+    if (idx > last) span.append(document.createTextNode(text.slice(last, idx)));
+    const mark = el('mark', '', m[0]);
+    span.append(mark);
+    last = idx + m[0].length;
+  }
+  if (last < text.length) span.append(document.createTextNode(text.slice(last)));
+  return span;
+}
+
 export function renderSessionList() {
   els.sessionList.innerHTML = '';
   if (!state.sessions.length) {
@@ -111,10 +144,15 @@ export function renderSessionList() {
         : '还没有对话记录\n点上面「开启新对话」开始'));
     return;
   }
-  const groups: Record<string, typeof state.sessions> = { 今天: [], 更早: [] };
-  const today = new Date().toDateString();
-  for (const s of state.sessions) {
-    (new Date(s.updatedAt).toDateString() === today ? groups['今天'] : groups['更早']).push(s);
+  // 搜索态按服务端 RRF 相关度排序（不再按「今天/更早」打散相关度顺序）
+  const groups: Record<string, typeof state.sessions> = state.sessionQuery
+    ? { [`相关对话 · ${state.sessions.length}`]: state.sessions }
+    : { 今天: [], 更早: [] };
+  if (!state.sessionQuery) {
+    const today = new Date().toDateString();
+    for (const s of state.sessions) {
+      (new Date(s.updatedAt).toDateString() === today ? groups['今天'] : groups['更早']).push(s);
+    }
   }
   for (const [label, list] of Object.entries(groups)) {
     if (!list.length) continue;
@@ -125,8 +163,15 @@ export function renderSessionList() {
       // 正文命中时标题下面再挂一行摘要，所以标题/摘要要包成一块竖排，
       // 不然它们会被 .session-item 的横排 flex 摆成同一行
       const main = el('div', 's-main');
-      main.append(el('span', 's-title', s.title || '新对话'));
-      if (s.snippet) main.append(el('span', 's-snippet', s.snippet));
+      const titleRow = el('div', 's-title-row');
+      titleRow.append(el('span', 's-title', s.title || '新对话'));
+      if (state.sessionQuery && s.matchType && MATCH_BADGES[s.matchType]) {
+        titleRow.append(el('span', `s-match-tag is-${s.matchType}`, MATCH_BADGES[s.matchType]));
+      }
+      main.append(titleRow);
+      if (s.snippet) {
+        main.append(buildHighlightedSnippet(s.snippet, Array.isArray(s.matchedTerms) ? s.matchedTerms : [state.sessionQuery]));
+      }
       item.append(main);
       if (s.model === 'deepseek-v4-pro') item.append(el('span', 's-badge', 'Pro'));
       if (s.hermesId) item.append(el('span', 's-badge deep', '深度'));
@@ -143,6 +188,11 @@ export function renderSessionList() {
           state.sessionId = null;
           state.messages = [];
           state.surfaces = new Map();
+          state.contextBudget = null;
+          state.sessionUsage = null;
+          state.memoryCheckpoint = null;
+          renderContextMeter(null);
+          syncMemoryBtn();
           clearSessionInFlight();
           state.surfaceFlashes.clear();
           stopAllSurfacePolls();
@@ -161,7 +211,7 @@ export function renderSessionList() {
       });
       item.append(del);
       item.addEventListener('click', () => {
-        openSession(s.id);
+        openSession(s.id, { focusNodeId: s.hitNodeId || null });
         els.app.classList.remove('mobile-open');
       });
       els.sessionList.append(item);
@@ -169,13 +219,13 @@ export function renderSessionList() {
   }
 }
 
-export async function openSession(id: string) {
+export async function openSession(id: string, opts?: { focusNodeId?: string | null }) {
   clearStreamAnchor();
   if (state.streaming) hooks.stopStreaming();
   state.streamToken += 1;   // 让旧会话里在途的流作废
   const openToken = state.streamToken;
   try {
-    const { session, surfaces, pendingBriefs } = await api(`/api/sessions/${id}`);
+    const { session, surfaces, pendingBriefs, contextBudget, sessionUsage, memoryCheckpoint } = await api(`/api/sessions/${id}`);
     // 等待期间又开了别的会话——这份迟到的响应不得覆盖更新的状态
     if (openToken !== state.streamToken) return;
     hooks.untrackDeepRun();
@@ -184,6 +234,11 @@ export async function openSession(id: string) {
     state.sessionId = session.id;
     state.messages = session.messages || [];
     state.branches = session.branches || {};
+    state.contextBudget = contextBudget || null;
+    state.sessionUsage = sessionUsage || null;
+    state.memoryCheckpoint = memoryCheckpoint || null;
+    renderContextMeter(state.contextBudget);
+    syncMemoryBtn();
     syncSessionSurfaces(surfaces);
     syncPendingBriefs(pendingBriefs);
     state.model = session.model || state.model;
@@ -198,7 +253,20 @@ export async function openSession(id: string) {
     els.chatTitle.textContent = session.title || '';
     renderMessages();
     renderSessionList();
-    scrollToBottom(true);
+    if (opts?.focusNodeId) {
+      const hitEl = els.messages.querySelector<HTMLElement>(`.msg[data-id="${cssEscape(opts.focusNodeId)}"]`);
+      if (hitEl) {
+        requestAnimationFrame(() => {
+          hitEl.scrollIntoView({ block: 'center', behavior: 'smooth' });
+          hitEl.classList.add('msg-search-hit');
+          window.setTimeout(() => hitEl.classList.remove('msg-search-hit'), 2200);
+        });
+      } else {
+        scrollToBottom(true);
+      }
+    } else {
+      scrollToBottom(true);
+    }
     // 刚切到这个会话：以服务端当前状态为基线，别把「切会话」当外部更新
     hooks.sessionBaseline();
     // 断连恢复: 这个会话的深度任务还在跑——开始追踪,跑完自动更新
@@ -278,12 +346,13 @@ export function renderMessages() {
     refreshPanel();   // 空会话不得残留旧会话的引用页/工作台标签
     return;
   }
+  const wmId = state.memoryCheckpoint?.watermarkNodeId || null;
   for (const m of state.messages) {
     if (m.role === 'user') addUserMessage(m.content, m.id, m.files);
     else if (m.role === 'assistant') {
       // finish() 触发同步冲刷：setContent 走的是为流式输出设计的 60ms 节流渲染，
       // 历史消息若不冲刷，openSession 的 scrollToBottom 会在空壳状态下量出错误高度
-      const a = addAssistantMessage(m.content, m.reasoning, m.tools, m.model, m.id, m.annotations || null);
+      const a = addAssistantMessage(m.content, m.reasoning, m.tools, m.model, m.id, m.annotations || null, m.usage || null);
       a.finish();
       // 统一引用入口：annotations(快速)与正文内联链接(深度)都归并成「参考来源 · N」。
       // 带 annotations 的消息在 flush 里已经挂过一次——这里是幂等重挂,不深究谁先谁后
@@ -296,6 +365,19 @@ export function renderMessages() {
       const snapshot = surfaceFor(m.id);
       if (snapshot) mountSurface(a.node, snapshot);
       else if (m.id && state.pendingBriefs.has(m.id)) mountPendingBrief(a.node, state.pendingBriefs.get(m.id)!);
+      if (m.id && state.recallByNode.has(m.id)) a.setRecall(state.recallByNode.get(m.id)!);
+    }
+    if (wmId && m.id === wmId) {
+      const cp = state.memoryCheckpoint!;
+      const saved = Math.max(0, (cp.beforeTokens || 0) - (cp.afterTokens || 0));
+      const div = el('div', 'compact-divider');
+      const lbl = el('span', 'compact-divider-text',
+        `以上 ${cp.compactedCount || '较早'} 条已压缩至工作记忆${saved > 0 ? `（省 ~${fmtTokens(saved)} tokens）` : ''}`);
+      const btn = el('button', 'compact-divider-btn', '查看记忆');
+      btn.type = 'button';
+      btn.addEventListener('click', () => openPanel('memory'));
+      div.append(lbl, btn);
+      els.messages.append(div);
     }
   }
   paintBranches();
@@ -484,10 +566,14 @@ export function addUserMessage(text: string, nodeId: string | null, files: Attac
         autosize();
         updateSendState();
         // 重载会话视图
-        const { session, surfaces } = await api(`/api/sessions/${state.sessionId}`);
+        const { session, surfaces, memoryCheckpoint, contextBudget } = await api(`/api/sessions/${state.sessionId}`);
         state.messages = session.messages || [];
         state.branches = session.branches || {};
         state.hermesGen = session.hermesGen || 0;
+        state.memoryCheckpoint = memoryCheckpoint || null;
+        state.contextBudget = contextBudget || null;
+        renderContextMeter(state.contextBudget);
+        syncMemoryBtn();
         clearSessionInFlight();
         syncSessionSurfaces(surfaces);
         stopAllSurfacePolls();
@@ -578,7 +664,7 @@ export function confirmEdit() {
 /**
  * 创建助手消息容器，返回操作句柄
  */
-export function addAssistantMessage(text = '', reasoning = '', tools: ToolCard[] = [], model = '', nodeId = '', annotationList: UrlCitationLike[] | null = null) {
+export function addAssistantMessage(text = '', reasoning = '', tools: ToolCard[] = [], model = '', nodeId = '', annotationList: UrlCitationLike[] | null = null, usage: import('../lib/types.js').Usage | null = null) {
   els.messages.querySelector('.welcome')?.remove();
   const msg = el('div', 'msg assistant');
   if (state.deepLocked) msg.classList.add('deep-linear');   // 线性线程: 隐藏重生成入口
@@ -591,6 +677,7 @@ export function addAssistantMessage(text = '', reasoning = '', tools: ToolCard[]
     </svg></div>
     <div class="msg-body">
       <div class="msg-role"><span>DeepSeek</span>${model === 'deepseek-v4-pro' ? '<span class="model-tag">V4 Pro</span>' : '<span class="model-tag">Flash</span>'}</div>
+      <div class="recall-slot"></div>
       <div class="process-box open" hidden>
         <button class="process-head" type="button">
           <span class="spinner"></span>
@@ -638,7 +725,12 @@ export function addAssistantMessage(text = '', reasoning = '', tools: ToolCard[]
   const reasoningBody = reasoningEl.querySelector('.reasoning-body');
   const reasoningMore = reasoningEl.querySelector('.r-more');
   const sourcesSlot = msg.querySelector('.sources-slot');
+  const recallSlot = msg.querySelector<HTMLElement>('.recall-slot');
   const actions = msg.querySelector('.msg-actions');
+  const usageLabel = formatMsgUsageText(usage);
+  if (usageLabel && actions) {
+    actions.append(el('span', 'msg-usage-pill', usageLabel));
+  }
 
   let raw = text;
   let think = reasoning;
@@ -706,6 +798,10 @@ export function addAssistantMessage(text = '', reasoning = '', tools: ToolCard[]
         dirty = true;
         if (!renderTimer) flush();
       }
+    },
+    setRecall(items: import('../lib/types.js').RecallItem[]) {
+      if (!recallSlot || !items?.length) return;
+      renderRecallBar(recallSlot, items);
     },
     tools: toolStack,
     actions,
@@ -920,4 +1016,39 @@ export function fillToolResult(handle: { card: HTMLElement; head: HTMLElement; b
       <span class="r-snip">${evt.page.chars ? `已读取 ${evt.page.chars} 字符` : '已读取网页'}${evt.page.truncated ? '（已截断）' : ''}</span>
     </a>`;
   }
+}
+
+/** 渲染跨会话主动 RAG 召回的可折叠引用条，点击可跳回原历史会话与定位消息 */
+function renderRecallBar(slot: HTMLElement, items: import('../lib/types.js').RecallItem[]) {
+  slot.innerHTML = '';
+  if (!items.length) return;
+  const box = el('div', 'recall-box');
+  const head = el('button', 'recall-head');
+  head.type = 'button';
+  head.innerHTML = `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2Z"/></svg>`;
+  head.append(el('strong', '', `已参考 ${items.length} 条历史记忆`));
+  const more = el('span', 'recall-more', '展开查看');
+  head.append(more);
+  head.addEventListener('click', () => {
+    const opened = box.classList.toggle('open');
+    more.textContent = opened ? '收起' : '展开查看';
+  });
+
+  const list = el('div', 'recall-list');
+  for (const it of items) {
+    const btn = el('button', 'recall-item');
+    btn.type = 'button';
+    const itemHead = el('div', 'recall-item-head');
+    itemHead.append(el('span', '', it.sessionTitle || '历史对话'));
+    const tagText = it.kind === 'memory' ? '工作记忆' : (MATCH_BADGES[it.matchType] || '历史');
+    itemHead.append(el('span', `s-match-tag is-${it.matchType}`, tagText));
+    btn.append(itemHead);
+    btn.append(el('span', 'recall-item-snip', it.snippet || ''));
+    btn.addEventListener('click', () => {
+      void openSession(it.sessionId, { focusNodeId: it.nodeId || null });
+    });
+    list.append(btn);
+  }
+  box.append(head, list);
+  slot.append(box);
 }

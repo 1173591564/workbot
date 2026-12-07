@@ -31,6 +31,7 @@ export const hooks: {
   surfaceExpanded: null | ((surfaceId: string, opts?: { restored?: boolean }) => void);
   /** 会话列表刷新后重设「已看过」的基线（多设备提示用，见 session-watch.ts） */
   sessionBaseline: () => void;
+  renderMessages: () => void;
 } = {
   applyAccurateCV: () => {},
   refreshSession: async () => {},
@@ -42,6 +43,7 @@ export const hooks: {
   syncDeepUI: () => {},
   surfaceExpanded: null,   // panel.js 装配：工作台展开/收回驱动面板开合
   sessionBaseline: () => {},
+  renderMessages: () => {},
 };
 
 /** 纯 UI 瞬时状态（不进 localStorage） */
@@ -85,6 +87,7 @@ export const state = {
   abortCtrl: null as AbortController | null,
   useSearch: true,
   thinking: false,
+  recallMode: false,   // 跨会话主动 RAG 召回：默认关闭，按需点亮
   branches: {} as Record<string, { index: number; count: number; ids: string[] }>,   // nodeId → { index, count, ids }
   editing: null as null | { nodeId: string; parentId: string | null },   // 正在编辑的旧提问
   attachments: [] as Attachment[],   // 待发送的附件（已上传到官方 Files API）
@@ -96,6 +99,10 @@ export const state = {
   browserPreview: null as null | { assistantId: string; image: string },
   surfaces: new Map<string, any>(),   // surfaceId → 服务端快照（权威状态）
   pendingBriefs: new Map<string, { nodeId: string; title: string; error?: string }>(), // GUI 编译失败待独立重试的 ui-brief
+  contextBudget: null as import('../lib/types.js').ContextBudget | null,
+  sessionUsage: null as any,
+  memoryCheckpoint: null as import('../lib/types.js').MemoryCheckpoint | null,
+  recallByNode: new Map<string, import('../lib/types.js').RecallItem[]>(),
   surfaceViews: new Map(),  // surfaceId → 当前挂载的视图
   surfacePolls: new Map(),  // surfaceId → 动作轮询 timer
   surfaceRuns: new Set(),   // 正在流式执行动作的 surfaceId
@@ -152,9 +159,24 @@ export const els = {
   btnSend: $('#btnSend'),
   modelSelect: $<HTMLSelectElement>('#modelSelect'),
   btnSearch: $('#btnSearch'),
+  btnRecall: $<HTMLButtonElement>('#btnRecall'),
   chatTitle: $('#chatTitle'),
   composer: $('#composer'),
   usageText: $('#usageText'),
+  btnContextMeter: $<HTMLButtonElement>('#btnContextMeter'),
+  btnUsage: $<HTMLButtonElement>('#btnUsage'),
+  btnMemory: $<HTMLButtonElement>('#btnMemory'),
+  usageModal: $('#usageModal'),
+  usageRanges: $('#usageRanges'),
+  usageModalBody: $('#usageModalBody'),
+  btnCloseUsage: $<HTMLButtonElement>('#btnCloseUsage'),
+  autoCompactSelect: $<HTMLSelectElement>('#autoCompactSelect'),
+  embedBaseUrlInput: $<HTMLInputElement>('#embedBaseUrlInput'),
+  embedApiKeyInput: $<HTMLInputElement>('#embedApiKeyInput'),
+  embedModelInput: $<HTMLInputElement>('#embedModelInput'),
+  embedStatusPill: $('#embedStatusPill'),
+  btnTestEmbed: $<HTMLButtonElement>('#btnTestEmbed'),
+  btnReindexSearch: $<HTMLButtonElement>('#btnReindexSearch'),
   hintText: $('#hintText'),
   settingsModal: $('#settingsModal'),
   apiKeyInput: $<HTMLInputElement>('#apiKeyInput'),

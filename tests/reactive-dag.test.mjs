@@ -244,17 +244,18 @@ test('orm-migration-v2: 老 v1 SQLite 数据库幂等升至 v2 并持久化 comp
     await rm(dir, { recursive: true, force: true, maxRetries: 5 });
   });
 
-  // 模拟一个只有 v1 列的老数据库（不含 computed 与 buildTrace 列）
+  // 模拟一个只有 v1 列的老数据库（不含 computed / buildTrace / usage 列）
   db.exec('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)');
   db.exec('CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, model TEXT, createdAt INTEGER, updatedAt INTEGER, leafId TEXT, hermesId TEXT, hermesGen INTEGER, deepSeedPending INTEGER)');
+  db.exec('CREATE TABLE nodes (id TEXT PRIMARY KEY, sessionId TEXT, parentId TEXT, role TEXT, content TEXT, reasoning TEXT, model TEXT, createdAt INTEGER, deep INTEGER, artifactHtml TEXT, tools TEXT, files TEXT, annotations TEXT, serverCalls TEXT)');
   db.exec('CREATE TABLE surfaces (id TEXT PRIMARY KEY, sessionId TEXT, anchorNodeId TEXT, hermesGen INTEGER, title TEXT, revision INTEGER, createdAt TEXT, updatedAt TEXT, status TEXT, archivedReason TEXT, archivedAt TEXT, components TEXT, data TEXT, fieldRev TEXT)');
   db.exec('CREATE TABLE actions (id TEXT PRIMARY KEY, surfaceId TEXT, eventId TEXT, name TEXT, sourceComponentId TEXT, context TEXT, payloadPreview TEXT, drafts TEXT, baseRevision INTEGER, state TEXT, createdAt TEXT, startedAt TEXT, finishedAt TEXT, error TEXT, userNodeId TEXT, assistantNodeId TEXT, resultingRevision INTEGER, patchSummary TEXT)');
   db.exec('CREATE TABLE surfaceHistory (id TEXT PRIMARY KEY, surfaceId TEXT, revision INTEGER, at TEXT, origin TEXT)');
   db.upsert('meta', { key: 'schema_version', value: '1' });
 
   const ver = runMigrations(db);
-  assert.equal(ver, 2);
-  assert.equal(currentSchemaVersion(db), 2);
+  assert.ok(ver >= 2, `老 v1 库应成功升级到最新 schema（>=2），实际 ${ver}`);
+  assert.equal(currentSchemaVersion(db), ver);
 
   // 写入并回读带 computed 的工作台
   db.upsert('sessions', { id: 's1', title: 't', model: 'deepseek-flash', createdAt: 1, updatedAt: 1 });

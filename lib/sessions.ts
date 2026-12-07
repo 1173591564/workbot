@@ -190,6 +190,7 @@ export function importSessions(incoming: unknown): { imported: number; skipped: 
         serverCalls: Array.isArray(n.serverCalls) ? n.serverCalls : undefined,
         artifactHtml: typeof n.artifactHtml === 'string' ? n.artifactHtml : undefined,
         deep: n.deep ? true : undefined,
+        usage: n.usage && typeof n.usage === 'object' ? n.usage : undefined,
         createdAt: typeof n.createdAt === 'number' ? n.createdAt : (raw.updatedAt || now),
       }));
     if (!nodes.length) { skipped += 1; continue; }
@@ -238,6 +239,7 @@ export function importSessions(incoming: unknown): { imported: number; skipped: 
       for (const s of store.sessions) putSession(db, s);
     });
     evictOverflow();
+    emitSessionChange({ type: 'sessions_imported' });
   }
   return { imported, skipped, rejected };
 }
@@ -343,6 +345,7 @@ export function createSession({ title = '新对话', model = 'deepseek-flash' }:
 export function updateSession(id: string, patch: Partial<ChatSession> & { forceHermes?: boolean } = {}) {
   const s = getSession(id);
   if (!s) return null;
+  const prevTitle = s.title;
   if (typeof patch.title === 'string') s.title = patch.title.slice(0, 80);
   if (typeof patch.model === 'string') s.model = patch.model;
   // hermesId: 深度模式会话绑定的 hermes 会话 id（cb-<sessionId>），绑定后不变——
@@ -357,6 +360,7 @@ export function updateSession(id: string, patch: Partial<ChatSession> & { forceH
   }
   s.updatedAt = Date.now();
   write((db) => persistSessionHead(db, s));
+  if (s.title !== prevTitle) emitSessionChange({ type: 'title_updated', sessionId: s.id, title: s.title });
   return s;
 }
 
@@ -367,6 +371,7 @@ export function updateNodeContent(sessionId: string, nodeId: string, content: st
   if (!n) return null;
   n.content = content;
   write((db) => upsertNode(db, sessionId, n));
+  emitSessionChange({ type: 'node_upsert', sessionId, title: s.title, node: n });
   return n;
 }
 
@@ -381,6 +386,7 @@ export function deleteSession(id: string): boolean {
       }
       dropSessionRows(db, id);
     });
+    emitSessionChange({ type: 'session_deleted', sessionId: id });
   }
   return store.sessions.length !== before;
 }
@@ -389,7 +395,7 @@ export function deleteSession(id: string): boolean {
  * 往树里加一条消息。
  * parentId 为 null 表示挂在根上（新会话的第一句）。
  */
-export function addNode(sessionId: string, { parentId = null, role, content = '', reasoning, tools, model, files, annotations, serverCalls, deep, artifactHtml }: {
+export function addNode(sessionId: string, { parentId = null, role, content = '', reasoning, tools, model, files, annotations, serverCalls, deep, artifactHtml, usage }: {
   parentId?: string | null;
   role?: 'user' | 'assistant';
   content?: string;
@@ -401,6 +407,7 @@ export function addNode(sessionId: string, { parentId = null, role, content = ''
   serverCalls?: object[];
   deep?: boolean;
   artifactHtml?: string;
+  usage?: import('./types.js').Usage | null;
 } = {}) {
   const s = getSession(sessionId);
   if (!s) return null;
@@ -419,6 +426,7 @@ export function addNode(sessionId: string, { parentId = null, role, content = ''
   if (serverCalls && serverCalls.length) node.serverCalls = serverCalls;
   if (artifactHtml) node.artifactHtml = artifactHtml;
   if (deep) node.deep = true;
+  if (usage) node.usage = usage;
   s.nodes.push(node);
   s.updatedAt = node.createdAt;
   // 标题取第一轮提问
@@ -429,6 +437,7 @@ export function addNode(sessionId: string, { parentId = null, role, content = ''
     persistNode(db, s.id, node);
     persistSessionHead(db, s);
   });
+  emitSessionChange({ type: 'node_upsert', sessionId: s.id, title: s.title, node });
   return node;
 }
 
@@ -440,6 +449,23 @@ export const evictionProtected: Set<string> = new Set();
 const dropHooks: Array<(sessionId: string) => void> = [];
 export function onSessionDrop(fn: (sessionId: string) => void) {
   dropHooks.push(fn);
+}
+
+export type SessionChangeEvent =
+  | { type: 'node_upsert'; sessionId: string; title: string; node: ChatNode }
+  | { type: 'nodes_removed'; sessionId: string; nodeIds: string[] }
+  | { type: 'session_deleted'; sessionId: string }
+  | { type: 'title_updated'; sessionId: string; title: string }
+  | { type: 'sessions_imported' };
+
+const changeHooks: Array<(evt: SessionChangeEvent) => void> = [];
+export function onSessionChange(fn: (evt: SessionChangeEvent) => void): void {
+  changeHooks.push(fn);
+}
+function emitSessionChange(evt: SessionChangeEvent): void {
+  for (const fn of changeHooks) {
+    try { fn(evt); } catch { /* 写穿透订阅方尽力而为 */ }
+  }
 }
 
 /** 容量淘汰统一入口：受害者按 updatedAt 升序（最久未动先出），受保护的跳过。
@@ -497,6 +523,7 @@ export function truncatePathFrom(sessionId: string, nodeId: string): ChatNode[] 
     dropNodes(db, [...doomed]);
     persistSessionHead(db, s);
   });
+  emitSessionChange({ type: 'nodes_removed', sessionId, nodeIds: [...doomed] });
   return removed;
 }
 
@@ -566,12 +593,28 @@ function todayLine() {
   }）。回答涉及时效性的问题（如"今天""最新""近期"）时，以此日期为准。`;
 }
 
-export function toApiMessages(session: SessionTree, systemPrompt: string | null, upToId?: string | null) {
+export function toApiMessages(
+  session: SessionTree,
+  systemPrompt: string | null,
+  upToId?: string | null,
+  opts?: { memoryBlock?: string; watermarkNodeId?: string | null; recallBlock?: string },
+) {
   const out = [];
   // 模型不知道"今天"是几号，必须客户端注入——否则问时效性问题它按训练数据里的旧日期答
   out.push({ role: 'system', content: todayLine() });
   if (systemPrompt) out.push({ role: 'system', content: systemPrompt });
-  for (const m of pathOf(session, upToId)) {
+  // 结构化工作记忆紧贴系统提示词之后（前缀位置稳定，最大化 DeepSeek KV 缓存命中）
+  if (opts?.memoryBlock) out.push({ role: 'system', content: opts.memoryBlock });
+  if (opts?.recallBlock) out.push({ role: 'system', content: opts.recallBlock });
+
+  const fullPath = pathOf(session, upToId);
+  let slice = fullPath;
+  if (opts?.watermarkNodeId) {
+    const wmIdx = fullPath.findIndex((n) => n.id === opts.watermarkNodeId);
+    if (wmIdx >= 0) slice = fullPath.slice(wmIdx + 1);
+  }
+
+  for (const m of slice) {
     if (m.role !== 'user' && m.role !== 'assistant') continue;
     if (!m.content && !(m.files && m.files.length)) continue;
 

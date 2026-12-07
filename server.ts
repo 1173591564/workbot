@@ -6,6 +6,7 @@ import path from 'node:path';
 import { getConfig, paths } from './lib/config.js';
 import { getSession, flush } from './lib/sessions.js';
 import { surfaces, recoverOrphanDeepRuns } from './lib/workbench.js';
+import { initSearchIndex } from './lib/search-index.js';
 import { handleRequest } from './lib/http-routes.js';
 import type { Req } from './lib/http-util.js';
 
@@ -49,6 +50,8 @@ const recoveringDeep = recoverOrphanDeepRuns();
 if (recoveringDeep) {
   console.log(`[deep-recover] 检测到 ${recoveringDeep} 个重启前中断的深度任务，正在后台从 Hermes 补回`);
 }
+// 搜索索引初始化：挂接写穿透钩子并增量补建历史 FTS5 索引（毫秒级，零阻塞）
+initSearchIndex();
 
 const server = http.createServer((req, res) => {
   handleRequest(req as Req, res, { authToken: AUTH_TOKEN });

@@ -43,6 +43,11 @@ import {
   runDeepTurn,
   describeCall,
 } from './workbench.js';
+import { computeSessionContextBudget, normalizeUsage } from './token-budget.js';
+import { recordUsage } from './usage.js';
+import { activeCheckpointForPath, formatWorkingMemoryForPrompt, hasMemoryContent, toBudgetCheckpointHint } from './memory.js';
+import { compactSessionMemory } from './memory-compactor.js';
+import { recallCrossSessionMemory } from './rag-recall.js';
 import {
   json,
   readJsonBody,
@@ -364,6 +369,69 @@ export async function handleChat(req: Req, res: Res, { pathname, method }: Route
     if (!regenFrom) send({ type: 'user', id: userNode?.id || null, parentId: userNode?.parentId || null });
     else send({ type: 'user', id: userNode.id, parentId: userNode.parentId || null });
 
+    // 自动记忆压缩前置钩子：上下文触达阈值且有足够未压缩历史时，先在后台提炼结构化工作记忆；
+    // 故障严格隔离——压缩超时或失败绝不阻断本轮正常对话。
+    if (!regenFrom && userNode && cfg.autoCompact && cfg.autoCompactThreshold > 0) {
+      const liveForCheck = getSession(session.id) || session;
+      const preCp = activeCheckpointForPath(liveForCheck, userNode.parentId || null);
+      const preBudget = computeSessionContextBudget(liveForCheck, toBudgetCheckpointHint(preCp));
+      // 扣除刚落库的本条 userNode，至少需要 6 条未压缩历史才自动压缩（保留最近 4 条 + 压缩 ≥ 2 条）
+      if (preBudget.usedTokens >= cfg.autoCompactThreshold && preBudget.uncompactedMessages >= 7) {
+        trySend({ type: 'memory_compact_start', trigger: 'auto', beforeTokens: preBudget.usedTokens });
+        try {
+          const activeTitles = surfaces.bySession(session.id)
+            .filter((sf) => sf.status === 'active')
+            .map((sf) => sf.title)
+            .filter(Boolean);
+          const cr = await compactSessionMemory({
+            session: liveForCheck,
+            trigger: 'auto',
+            excludeTailNodeId: userNode.id,
+            activeSurfaceTitles: activeTitles,
+            onHermesRotate: (sid, nextGen) => surfaces.migrateHermesGen(sid, nextGen),
+            signal: deep ? undefined : abort.signal,
+          });
+          session = getSession(session.id) || session;
+          trySend({
+            type: 'memory_compact_end',
+            ok: true,
+            trigger: 'auto',
+            beforeTokens: cr.beforeTokens,
+            afterTokens: cr.afterTokens,
+            savedTokens: cr.savedTokens,
+            compactedCount: cr.compactedCount,
+            watermarkNodeId: cr.checkpoint.watermarkNodeId,
+            memory: cr.checkpoint.memory,
+          });
+        } catch (err) {
+          console.warn(`[memory] 自动压缩跳过（${session.id}）：${errorMessage(err)}`);
+          trySend({
+            type: 'memory_compact_end',
+            ok: false,
+            trigger: 'auto',
+            error: errorMessage(err),
+          });
+        }
+      }
+    }
+
+    // 跨会话主动 RAG 召回（默认关闭，仅在用户显式点亮「跨会话召回」开关时触发）
+    let recallBlock = '';
+    if (body.recall === true && userDisplayText) {
+      try {
+        const recalled = await recallCrossSessionMemory({
+          query: userDisplayText,
+          excludeSessionId: session.id,
+        });
+        if (recalled.items.length && recalled.promptBlock) {
+          recallBlock = recalled.promptBlock;
+          trySend({ type: 'recall', items: recalled.items });
+        }
+      } catch (err) {
+        console.warn(`[recall] 跨会话召回跳过（${session.id}）：${errorMessage(err)}`);
+      }
+    }
+
     if (deep) {
       // 深度轮：占锁 → hermes → 落库 → 放锁，全部交给 runDeepTurn（与工作台动作共用）。
       // GENUI_V2 默认开启双 Agent 分工：Hermes 只收轻量 ui-brief 契约，画界面交给下游 GUI Synthesizer。
@@ -374,11 +442,12 @@ export async function handleChat(req: Req, res: Res, { pathname, method }: Route
         : (allowScripts ? SURFACE_HINT_OPEN + SURFACE_HINT_OPEN_SCRIPTS : SURFACE_HINT_OPEN);
       const hasHint = GENUI_V2_ENABLED ? SURFACE_HINT_HAS_V2 : SURFACE_HINT_HAS;
       const hint = !WORKBENCH_ENABLED ? ARTIFACT_HINT : active ? hasHint + openHint : openHint;
+      const deepPromptText = recallBlock ? `${recallBlock}\n\n${userDisplayText}` : userDisplayText;
       try {
         await runDeepTurn({
           session,
           userNode,
-          prompt: userDisplayText + hint,
+          prompt: deepPromptText + hint,
           rawUserPrompt: userDisplayText,
           images: deepImages.length ? deepImages : undefined,
           textFiles: deepTextFiles.length ? deepTextFiles : undefined,
@@ -395,7 +464,15 @@ export async function handleChat(req: Req, res: Res, { pathname, method }: Route
       return res.end();
     }
 
-    const messages = toApiMessages(session, cfg.systemPrompt, userNode.parentId || null);
+    const activeCp = activeCheckpointForPath(session, userNode.parentId || null);
+    const memoryBlock = activeCp && hasMemoryContent(activeCp.memory)
+      ? formatWorkingMemoryForPrompt(activeCp.memory)
+      : '';
+    const messages = toApiMessages(session, cfg.systemPrompt, userNode.parentId || null, {
+      memoryBlock: memoryBlock || undefined,
+      watermarkNodeId: activeCp?.watermarkNodeId || null,
+      recallBlock: recallBlock || undefined,
+    });
     // 本轮提问带上图片 base64（只在这一次请求里），历史轮次靠 file_id
     messages.push({
       role: 'user',
@@ -418,6 +495,7 @@ export async function handleChat(req: Req, res: Res, { pathname, method }: Route
     let annotations = null;
     let serverCalls = null;
     let streamError: { message?: string; aborted?: boolean } | null = null;
+    let normalizedUsage: import('./types.js').Usage | null = null;
 
     let generatedTitle = '';
     const isFirstAnswer = !(getSession(session.id)?.nodes || []).some((n) => n.role === 'assistant');
@@ -522,7 +600,8 @@ export async function handleChat(req: Req, res: Res, { pathname, method }: Route
           throw firstErr;
         }
       }
-      trySend({ type: 'done', usage: result.usage, finishReason: result.finishReason });
+      normalizedUsage = normalizeUsage(result.usage);
+      trySend({ type: 'done', usage: normalizedUsage || undefined, finishReason: result.finishReason });
     } catch (err) {
       streamError = err;
       // 编号已经在响应头里了（handleRequest 统一生成）：这里取出来随错误事件送回前端，
@@ -555,6 +634,7 @@ export async function handleChat(req: Req, res: Res, { pathname, method }: Route
         model,
         annotations: annotations || undefined,
         serverCalls: serverCalls || undefined,
+        usage: normalizedUsage || undefined,
         tools: toolLog.length
           ? toolLog.map((t) => ({
               tool: t.tool,
@@ -568,10 +648,26 @@ export async function handleChat(req: Req, res: Res, { pathname, method }: Route
           : undefined,
       });
       setLeaf(session.id, assistantNode?.id || userNode.id);
+      if (normalizedUsage) {
+        recordUsage({
+          sessionId: session.id,
+          nodeId: assistantNode?.id || null,
+          source: 'fast',
+          model,
+          usage: normalizedUsage,
+        });
+      }
       if (generatedTitle && isFirstAnswer) {
         updateSession(session.id, { title: generatedTitle });
       }
-      trySend({ type: 'end', assistantId: assistantNode?.id || null });
+      const freshForBudget = getSession(session.id);
+      const budgetHint = freshForBudget ? toBudgetCheckpointHint(activeCheckpointForPath(freshForBudget)) : null;
+      trySend({
+        type: 'end',
+        assistantId: assistantNode?.id || null,
+        ...(normalizedUsage ? { usage: normalizedUsage } : {}),
+        ...(freshForBudget ? { contextBudget: computeSessionContextBudget(freshForBudget, budgetHint) } : {}),
+      });
       trySend({ type: 'title', title: getSession(session.id)?.title || '新对话' });
     } else {
       // 中止/失败：提问已经落库了，分支停在这条提问上，重试时可以复用它。

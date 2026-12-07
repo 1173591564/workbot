@@ -36,11 +36,105 @@ export interface SseToolResultEvt {
 
 export interface SseNoticeEvt { type: 'notice'; text: string }
 
-/** token 用量。reasoning_tokens 仅推理模型有。 */
+/** token 用量。含 DeepSeek 官方缓存命中与推理细分字段。 */
 export interface Usage {
   prompt_tokens: number;
   completion_tokens: number;
+  total_tokens?: number;
   reasoning_tokens?: number;
+  prompt_cache_hit_tokens?: number;
+  prompt_cache_miss_tokens?: number;
+  prompt_tokens_details?: { cached_tokens?: number };
+  completion_tokens_details?: { reasoning_tokens?: number };
+}
+
+export type UsageSource = 'fast' | 'deep' | 'gui' | 'compact' | 'action';
+
+export interface UsageLogRecord {
+  id: string;
+  sessionId: string | null;
+  nodeId: string | null;
+  source: UsageSource;
+  model: string;
+  promptTokens: number;
+  completionTokens: number;
+  reasoningTokens: number;
+  cacheHitTokens: number;
+  cacheMissTokens: number;
+  totalTokens: number;
+  createdAt: number;
+}
+
+export interface ContextBudget {
+  usedTokens: number;
+  contextWindow: number;
+  ratio: number;
+  level: 'ok' | 'warn' | 'high';
+  thresholdTokens: number;
+  autoCompactEnabled: boolean;
+  measured: boolean;
+  uncompactedMessages: number;
+  watermarkNodeId: string | null;
+  compactedCount: number;
+  savedTokens: number;
+}
+
+export interface WorkingMemory {
+  goal: string;
+  constraints: string[];
+  verifiedFacts: string[];
+  exclusions: string[];
+  openQuestions: string[];
+  rollingSummary: string;
+  pinnedNotes: string[];
+}
+
+export interface MemoryCheckpoint {
+  id: string;
+  sessionId: string;
+  watermarkNodeId: string | null;
+  memory: WorkingMemory;
+  trigger: 'auto' | 'manual' | 'rewind' | 'handoff' | 'edit';
+  beforeTokens: number;
+  afterTokens: number;
+  compactedCount: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface RecallItem {
+  chunkId: string;
+  sessionId: string;
+  sessionTitle: string;
+  nodeId: string | null;
+  kind: 'message' | 'memory' | 'surface';
+  snippet: string;
+  score: number;
+  matchType: 'fts' | 'vector' | 'hybrid' | 'memory';
+}
+
+export interface SseMemoryCompactStartEvt {
+  type: 'memory_compact_start';
+  trigger: 'auto' | 'manual';
+  beforeTokens: number;
+}
+
+export interface SseMemoryCompactEndEvt {
+  type: 'memory_compact_end';
+  ok: boolean;
+  trigger: 'auto' | 'manual';
+  beforeTokens?: number;
+  afterTokens?: number;
+  savedTokens?: number;
+  compactedCount?: number;
+  watermarkNodeId?: string | null;
+  memory?: WorkingMemory;
+  error?: string;
+}
+
+export interface SseRecallEvt {
+  type: 'recall';
+  items: RecallItem[];
 }
 
 export interface SseDoneEvt { type: 'done'; usage?: Usage; finishReason?: string }
@@ -57,6 +151,8 @@ export interface SseEndEvt {
   artifactHtml?: string;
   surfaceId?: string;
   surface?: Surface;
+  usage?: Usage | null;
+  contextBudget?: ContextBudget;
 }
 
 export interface SseTitleEvt { type: 'title'; title: string }
@@ -143,7 +239,8 @@ export type ServerEvent =
   | SseSessionEvt | SseUserEvt | SseContentEvt | SseReasoningEvt | SseAnnotationsEvt
   | SseToolStartEvt | SseToolResultEvt | SseNoticeEvt | SseDoneEvt | SseErrorEvt
   | SseEndEvt | SseTitleEvt | SseActionEvt | SseActionEndEvt | SseStepDoneEvt | SseBrowserPreviewEvt
-  | SseSurfaceStartEvt | SseSurfaceOpEvt | SseSurfaceTraceEvt | SseSurfaceEndEvt;
+  | SseSurfaceStartEvt | SseSurfaceOpEvt | SseSurfaceTraceEvt | SseSurfaceEndEvt
+  | SseMemoryCompactStartEvt | SseMemoryCompactEndEvt | SseRecallEvt;
 
 /* ---------- 领域对象（内存形态，orm/rows.ts 负责与表行互转） ---------- */
 
@@ -164,6 +261,7 @@ export interface ChatNode {
   files?: object[] | null;
   annotations?: UrlCitation[] | null;
   serverCalls?: object[] | null;
+  usage?: Usage | null;
 }
 
 export interface ChatSession {

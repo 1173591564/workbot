@@ -126,6 +126,14 @@ export function openSqliteEngine(dataDir: string, sqlite: any): Db {
       return rows.map((r: Record<string, unknown>) => decodeRow(table, r));
     },
 
+    queryRaw(sql: string, ...params: unknown[]) {
+      return db.prepare(sql).all(...params);
+    },
+
+    runRaw(sql: string, ...params: unknown[]) {
+      db.prepare(sql).run(...params);
+    },
+
     close() {
       db.close();
     },

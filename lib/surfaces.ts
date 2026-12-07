@@ -299,6 +299,19 @@ export class SurfaceStore {
     return ids;
   }
 
+  /** 记忆压缩引起深度线程换代时，同步迁移活跃工作台的代际号，避免工作台被误归档 */
+  migrateHermesGen(sessionId: string, nextGen: number): number {
+    let migrated = 0;
+    for (const s of this.bySession(sessionId)) {
+      if (s.status !== 'active') continue;
+      s.hermesGen = nextGen;
+      s.updatedAt = nowIso();
+      putSurface(getDb(), s);
+      migrated += 1;
+    }
+    return migrated;
+  }
+
   /** 单独归档一个工作台（会话没了等场景） */
   async archive(id: string, reason: string): Promise<boolean> {
     const s = this.#must(id);

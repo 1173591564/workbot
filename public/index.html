@@ -73,7 +73,13 @@
     <div class="session-list" id="sessionList"></div>
 
     <div class="sidebar-foot">
-      <button class="foot-btn" id="btnSettings">
+      <button class="foot-btn" id="btnUsage" type="button">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M4 19h16M7 16V9M12 16V5M17 16v-4"/>
+        </svg>
+        <span>Token 用量</span>
+      </button>
+      <button class="foot-btn" id="btnSettings" type="button">
         <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round">
           <circle cx="12" cy="12" r="3"/>
           <path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.03 1.56V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 8.9 19.3a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.7 15a1.7 1.7 0 0 0-1.56-1.03H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.7 8.9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.7h.09A1.7 1.7 0 0 0 10.1 3.14V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1.03 1.56 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.3 9v.09a1.7 1.7 0 0 0 1.56 1.03H21a2 2 0 1 1 0 4h-.09A1.7 1.7 0 0 0 19.4 15Z"/>
@@ -115,6 +121,14 @@
       <div class="topbar-title" id="chatTitle"></div>
 
       <div class="topbar-right">
+        <button class="btn-ghost icon-btn memory-top-btn" id="btnMemory" type="button" title="工作记忆与上下文压缩" aria-label="工作记忆">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3 3 7.5 12 12l9-4.5L12 3Z"/>
+            <path d="M3 12l9 4.5 9-4.5"/>
+            <path d="M3 16.5 12 21l9-4.5"/>
+          </svg>
+          <span class="mem-dot" hidden></span>
+        </button>
         <button class="btn-ghost icon-btn newchat-top" id="btnNewTop" title="新对话" aria-label="新对话">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
             <path d="M12 5v14M5 12h14"/>
@@ -205,6 +219,13 @@
             </svg>
             <span>联网搜索</span>
           </button>
+          <button class="tool-pill" id="btnRecall" type="button" aria-pressed="false" title="跨会话召回（默认关闭）：点亮后自动检索其他历史对话与工作记忆作为参考">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/>
+              <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2Z"/>
+            </svg>
+            <span>跨会话召回</span>
+          </button>
           <div class="composer-actions">
             <button class="send-btn" id="btnSend" disabled aria-label="发送">
               <svg class="ico-send" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -223,6 +244,10 @@
         <span id="hintText" role="status" aria-live="polite">内容由 AI 生成，请注意核实</span>
         <span class="spacer"></span>
         <span id="usageText"></span>
+        <button class="ctx-meter" id="btnContextMeter" type="button" hidden title="查看上下文水位与 Token 用量统计">
+          <span class="ctx-meter-track"><span class="ctx-meter-fill"></span></span>
+          <span class="ctx-meter-label"></span>
+        </button>
       </div>
     </div>
     <button class="jump-latest" id="btnJumpLatest" hidden aria-label="回到最新">
@@ -302,10 +327,36 @@
       </label>
 
       <label class="field">
+        <span class="field-label">长对话自动记忆压缩</span>
+        <select id="autoCompactSelect" class="field-select">
+          <option value="256000">平衡 · 256K tokens（推荐）</option>
+          <option value="128000">紧凑 · 128K tokens</option>
+          <option value="512000">宽松 · 512K tokens</option>
+          <option value="0">关闭自动压缩（仅手动触发）</option>
+        </select>
+        <span class="field-hint">对话上下文超过阈值时，自动将较早轮次提炼为结构化工作记忆（原始消息完整保留不删除）。</span>
+      </label>
+
+      <label class="field">
         <span class="field-label">系统提示词</span>
         <textarea id="sysPromptInput" rows="5" spellcheck="false"></textarea>
         <span class="field-hint">决定助手的语气和边界，改动立即生效于新消息。</span>
       </label>
+
+      <div class="field embed-box">
+        <div class="embed-box-head">
+          <span class="field-label">混合语义检索（Embedding · 可选）</span>
+          <span class="embed-status-pill" id="embedStatusPill">零配置 FTS5</span>
+        </div>
+        <span class="field-hint">默认零配置已启用中文 FTS5 全文检索；填入任意 OpenAI 兼容 Embedding（如硅基流动 <code>BAAI/bge-m3</code>、通义或本机 Ollama）即可开启向量语义 + RRF 混合检索。</span>
+        <input type="text" id="embedBaseUrlInput" placeholder="https://api.siliconflow.cn/v1（留空=零配置 FTS5）" spellcheck="false">
+        <input type="password" id="embedApiKeyInput" placeholder="Embedding API Key（本机 Ollama 可留空）" autocomplete="off" spellcheck="false">
+        <input type="text" id="embedModelInput" placeholder="BAAI/bge-m3" spellcheck="false">
+        <div class="backup-row">
+          <button class="btn-ghost small" id="btnTestEmbed" type="button">测试 Embedding</button>
+          <button class="btn-ghost small" id="btnReindexSearch" type="button">重建搜索索引</button>
+        </div>
+      </div>
 
       <div class="field">
         <span class="field-label">数据备份</span>
@@ -330,6 +381,27 @@
       <span class="spacer"></span>
       <button class="btn-primary" id="btnSaveSettings">保存</button>
     </div>
+  </div>
+</div>
+
+<!-- ================= Token 用量统计弹窗 ================= -->
+<div class="modal-mask" id="usageModal" hidden>
+  <div class="modal modal-wide" role="dialog" aria-modal="true" aria-labelledby="usageTitle">
+    <div class="modal-head">
+      <h2 id="usageTitle">Token 用量与上下文</h2>
+      <div class="usage-ranges" id="usageRanges" role="tablist" aria-label="统计周期">
+        <button class="usage-range-btn" type="button" data-range="today">今日</button>
+        <button class="usage-range-btn is-active" type="button" data-range="7d">近 7 天</button>
+        <button class="usage-range-btn" type="button" data-range="30d">近 30 天</button>
+        <button class="usage-range-btn" type="button" data-range="all">全部</button>
+      </div>
+      <button class="btn-ghost icon-btn" id="btnCloseUsage" aria-label="关闭">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+          <path d="M6 6l12 12M18 6 6 18"/>
+        </svg>
+      </button>
+    </div>
+    <div class="modal-body" id="usageModalBody"></div>
   </div>
 </div>
 

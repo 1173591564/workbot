@@ -13,7 +13,8 @@
     "test:raw": "node --test tests/",
     "selfcheck": "node scripts/selfcheck.mjs",
     "deploy": "node scripts/deploy.mjs",
-    "eval:genui": "node scripts/eval-genui.mjs"
+    "eval:genui": "node scripts/eval-genui.mjs",
+    "eval:memory": "node scripts/eval-memory-rag.mjs"
   },
   "devDependencies": {
     "typescript": "6.0.3",
