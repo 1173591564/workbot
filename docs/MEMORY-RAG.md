@@ -1,0 +1,36 @@
+# Workbot 长期记忆、SQLite 混合检索与 Token 治理
+
+> **定位**：在不引入任何第三方运行时依赖的前提下，于 Node 22 `node:sqlite`（及 Node 20 同构文件引擎）上构建完整的 **Token 用量账本 → 结构化工作记忆 → 非破坏性自动/手动压缩 → SQLite FTS5 + Embedding + RRF 混合检索 → 跨会话主动 RAG 召回** 闭环。
+
+---
+
+## 1. 核心架构与四个里程碑
+
+| 里程碑 | 核心交付 | 状态 |
+| --- | --- | --- |
+| **M1 Token 账本与 1M 上下文水位计** | ORM Migration v3（`lib/orm/schema.ts`、`lib/orm/migrations.ts` 新增 `usageLogs` / `memoryCheckpoints` / `searchChunks` + `blob` 向量列 + `nodes.usage` + `search_fts` FTS5 虚表）、`lib/token-budget.ts`（1M 默认窗口 + 上游实测锚定）、`lib/usage.ts`（5 类通道全覆盖 + 缓存命中率 + 参考费用）、`lib/http-usage.ts`、`public/usage-ui.ts`、`tests/usage-budget.test.mjs` | ✅ 已完成 |
+| **M2 结构化工作记忆与自动/手动压缩** | `lib/memory.ts`（`WorkingMemory` 7 维结构 + `pinnedNotes` 压缩零篡改保护 + 分支感知 `watermarkNodeId`）、`lib/memory-compactor.ts`（默认 `256K` 阈值自动压缩 + `128K/256K/512K/关闭` 可调 + 深度模式换代保留活跃工作台）、右侧面板「工作记忆」编辑页（`public/memory-ui.ts`、`public/panel.ts`）与 `/compact` 快捷指令、`tests/memory-compaction.test.mjs` | ✅ 已完成 |
+| **M3 SQLite FTS5 + Embedding + RRF 混合检索** | `lib/tokenizer.ts`（零依赖 CJK Bigram+Unigram+ASCII 分词，规避 SQLite `trigram` 2 字中文失配）、`lib/embeddings.ts`（可插拔 OpenAI 兼容 `/embeddings` + Float32 归一化 BLOB）、`lib/search-index.ts`（写穿透 FTS5 + 后台限流向量化）、`lib/search.ts`（RRF $k=60$ 融合 + 活跃分支过滤 + File 引擎同构 BM25）、`lib/http-search.ts`、侧栏 `<mark>` 高亮与点击直达定位、`tests/hybrid-search.test.mjs` | ✅ 已完成 |
+| **M4 跨会话主动 RAG 召回与基准评测** | `lib/rag-recall.ts`（输入框默认关闭「跨会话召回」开关，按需点亮后检索他话正文与工作记忆，发射可折叠 `recall` 引用条）、`scripts/eval-memory-rag.mjs`（`npm run eval:memory`）、`tests/rag-recall.test.mjs` | ✅ 已完成 |
+
+---
+
+## 2. 关键工程决策
+
+1. **为什么不用 FTS5 `trigram`**：实测 SQLite 3.53/3.54 的 `trigram` 对 1–2 字中文（如「大理」「租房」「预算」）返回 0 条结果。采用应用层零依赖 CJK Bigram+Unigram+ASCII 分词送入 `unicode61 remove_diacritics 2`，并在 `ORM_ENGINE=file` 下复用同一分词器执行内存 Okapi BM25，保证 Node 20 / 22 行为完全一致。
+2. **零配置开箱即用 + 可插拔 Embedding**：实测 `api.deepseek.com` 官方无 `/embeddings` 端点（404）。默认零配置即可启用增强中文 FTS5 + 字符模糊余弦；在设置页或 `.env` 填入任意 OpenAI 兼容端点（硅基流动 `BAAI/bge-m3`、通义、Jina、本机 Ollama）即可无缝切换为神经向量 + RRF 混合语义检索。
+3. **非破坏性压缩与前缀缓存友好**：压缩从不删除原消息节点，仅写入 `memoryCheckpoints.watermarkNodeId`；系统提示词后固定位置注入确定性 `[工作记忆]` 块，保留最近 4 轮原文（含 `server_tool_calls` 与 `file_id`），在节省 Token 的同时维持高 DeepSeek 前缀缓存命中率。
+4. **账单与会话解耦**：`usageLogs` 不设会话外键级联删除，删除或淘汰历史会话后统计口径依然准确；深度模式压缩触发 Hermes 线程换代时同步迁移活跃工作台 `hermesGen`，工作台不断联、不误归档。
+
+---
+
+## 3. 基准评测结果（`npm run eval:memory`）
+
+在 12 条中文/中英混合/工作记忆/零字面重叠语义查询（8 个多轮会话）与 12 轮多约束长对话基准上实测：
+
+| 评测项 | 旧版基线 | 零配置 SQLite FTS5 | 混合 FTS5 + Embedding RRF |
+| --- | --- | --- | --- |
+| **全部 12 条查询 Recall@5 / MRR@5** | 8.3% (1/12) · 0.083 | **83.3% (10/12) · 0.833** | **100.0% (12/12) · 1.000** |
+| **7 条词法 + 工作记忆子集 Recall@5 / MRR@5** | 14.3% (1/7) · 0.143 | **100.0% (7/7) · 1.000** | **100.0% (7/7) · 1.000** |
+| **12 轮长对话硬约束保留率** | 0% (0/5)（近 8 条×400 字截断） | **100% (5/5)**（结构化工作记忆 + 置顶） | **100% (5/5)** |
+| **长对话上下文 Token 体积** | 4,204 tokens（全量未压缩） | **895 tokens（节省 78.7%）** | **895 tokens（节省 78.7%）** |

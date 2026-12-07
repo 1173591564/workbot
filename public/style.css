@@ -3198,3 +3198,62 @@ html[data-theme="dark"] .s-btn.v-primary { color: #1a1710; }
   border-color: var(--ok);
   color: var(--ok);
 }
+
+/* ==================== 跨会话 RAG 召回引用条（M4） ==================== */
+.recall-slot:empty { display: none; }
+.recall-box {
+  margin: 4px 0 10px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--line-soft);
+  background: var(--surface-2);
+  overflow: hidden;
+}
+.recall-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 11px;
+  font-size: 12px;
+  color: var(--text-dim);
+  text-align: left;
+}
+.recall-head:hover { color: var(--text); }
+.recall-head strong { font-weight: 500; color: var(--text); }
+.recall-head .recall-more { margin-left: auto; font-size: 11px; color: var(--text-faint); }
+.recall-list {
+  display: none;
+  flex-direction: column;
+  gap: 6px;
+  padding: 0 10px 10px;
+}
+.recall-box.open .recall-list { display: flex; }
+.recall-item {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 7px 9px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line-soft);
+  background: var(--surface);
+  text-align: left;
+  transition: border-color .14s;
+}
+.recall-item:hover { border-color: var(--accent); }
+.recall-item-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text);
+}
+.recall-item-snip {
+  font-size: 11.5px;
+  color: var(--text-dim);
+  line-height: 1.45;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}

@@ -365,6 +365,7 @@ export function renderMessages() {
       const snapshot = surfaceFor(m.id);
       if (snapshot) mountSurface(a.node, snapshot);
       else if (m.id && state.pendingBriefs.has(m.id)) mountPendingBrief(a.node, state.pendingBriefs.get(m.id)!);
+      if (m.id && state.recallByNode.has(m.id)) a.setRecall(state.recallByNode.get(m.id)!);
     }
     if (wmId && m.id === wmId) {
       const cp = state.memoryCheckpoint!;
@@ -676,6 +677,7 @@ export function addAssistantMessage(text = '', reasoning = '', tools: ToolCard[]
     </svg></div>
     <div class="msg-body">
       <div class="msg-role"><span>DeepSeek</span>${model === 'deepseek-v4-pro' ? '<span class="model-tag">V4 Pro</span>' : '<span class="model-tag">Flash</span>'}</div>
+      <div class="recall-slot"></div>
       <div class="process-box open" hidden>
         <button class="process-head" type="button">
           <span class="spinner"></span>
@@ -723,6 +725,7 @@ export function addAssistantMessage(text = '', reasoning = '', tools: ToolCard[]
   const reasoningBody = reasoningEl.querySelector('.reasoning-body');
   const reasoningMore = reasoningEl.querySelector('.r-more');
   const sourcesSlot = msg.querySelector('.sources-slot');
+  const recallSlot = msg.querySelector<HTMLElement>('.recall-slot');
   const actions = msg.querySelector('.msg-actions');
   const usageLabel = formatMsgUsageText(usage);
   if (usageLabel && actions) {
@@ -795,6 +798,10 @@ export function addAssistantMessage(text = '', reasoning = '', tools: ToolCard[]
         dirty = true;
         if (!renderTimer) flush();
       }
+    },
+    setRecall(items: import('../lib/types.js').RecallItem[]) {
+      if (!recallSlot || !items?.length) return;
+      renderRecallBar(recallSlot, items);
     },
     tools: toolStack,
     actions,
@@ -1009,4 +1016,39 @@ export function fillToolResult(handle: { card: HTMLElement; head: HTMLElement; b
       <span class="r-snip">${evt.page.chars ? `已读取 ${evt.page.chars} 字符` : '已读取网页'}${evt.page.truncated ? '（已截断）' : ''}</span>
     </a>`;
   }
+}
+
+/** 渲染跨会话主动 RAG 召回的可折叠引用条，点击可跳回原历史会话与定位消息 */
+function renderRecallBar(slot: HTMLElement, items: import('../lib/types.js').RecallItem[]) {
+  slot.innerHTML = '';
+  if (!items.length) return;
+  const box = el('div', 'recall-box');
+  const head = el('button', 'recall-head');
+  head.type = 'button';
+  head.innerHTML = `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2Z"/></svg>`;
+  head.append(el('strong', '', `已参考 ${items.length} 条历史记忆`));
+  const more = el('span', 'recall-more', '展开查看');
+  head.append(more);
+  head.addEventListener('click', () => {
+    const opened = box.classList.toggle('open');
+    more.textContent = opened ? '收起' : '展开查看';
+  });
+
+  const list = el('div', 'recall-list');
+  for (const it of items) {
+    const btn = el('button', 'recall-item');
+    btn.type = 'button';
+    const itemHead = el('div', 'recall-item-head');
+    itemHead.append(el('span', '', it.sessionTitle || '历史对话'));
+    const tagText = it.kind === 'memory' ? '工作记忆' : (MATCH_BADGES[it.matchType] || '历史');
+    itemHead.append(el('span', `s-match-tag is-${it.matchType}`, tagText));
+    btn.append(itemHead);
+    btn.append(el('span', 'recall-item-snip', it.snippet || ''));
+    btn.addEventListener('click', () => {
+      void openSession(it.sessionId, { focusNodeId: it.nodeId || null });
+    });
+    list.append(btn);
+  }
+  box.append(head, list);
+  slot.append(box);
 }

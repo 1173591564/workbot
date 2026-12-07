@@ -47,6 +47,7 @@ import { computeSessionContextBudget, normalizeUsage } from './token-budget.js';
 import { recordUsage } from './usage.js';
 import { activeCheckpointForPath, formatWorkingMemoryForPrompt, hasMemoryContent, toBudgetCheckpointHint } from './memory.js';
 import { compactSessionMemory } from './memory-compactor.js';
+import { recallCrossSessionMemory } from './rag-recall.js';
 import {
   json,
   readJsonBody,
@@ -414,6 +415,23 @@ export async function handleChat(req: Req, res: Res, { pathname, method }: Route
       }
     }
 
+    // 跨会话主动 RAG 召回（默认关闭，仅在用户显式点亮「跨会话召回」开关时触发）
+    let recallBlock = '';
+    if (body.recall === true && userDisplayText) {
+      try {
+        const recalled = await recallCrossSessionMemory({
+          query: userDisplayText,
+          excludeSessionId: session.id,
+        });
+        if (recalled.items.length && recalled.promptBlock) {
+          recallBlock = recalled.promptBlock;
+          trySend({ type: 'recall', items: recalled.items });
+        }
+      } catch (err) {
+        console.warn(`[recall] 跨会话召回跳过（${session.id}）：${errorMessage(err)}`);
+      }
+    }
+
     if (deep) {
       // 深度轮：占锁 → hermes → 落库 → 放锁，全部交给 runDeepTurn（与工作台动作共用）。
       // GENUI_V2 默认开启双 Agent 分工：Hermes 只收轻量 ui-brief 契约，画界面交给下游 GUI Synthesizer。
@@ -424,11 +442,12 @@ export async function handleChat(req: Req, res: Res, { pathname, method }: Route
         : (allowScripts ? SURFACE_HINT_OPEN + SURFACE_HINT_OPEN_SCRIPTS : SURFACE_HINT_OPEN);
       const hasHint = GENUI_V2_ENABLED ? SURFACE_HINT_HAS_V2 : SURFACE_HINT_HAS;
       const hint = !WORKBENCH_ENABLED ? ARTIFACT_HINT : active ? hasHint + openHint : openHint;
+      const deepPromptText = recallBlock ? `${recallBlock}\n\n${userDisplayText}` : userDisplayText;
       try {
         await runDeepTurn({
           session,
           userNode,
-          prompt: userDisplayText + hint,
+          prompt: deepPromptText + hint,
           rawUserPrompt: userDisplayText,
           images: deepImages.length ? deepImages : undefined,
           textFiles: deepTextFiles.length ? deepTextFiles : undefined,
@@ -452,6 +471,7 @@ export async function handleChat(req: Req, res: Res, { pathname, method }: Route
     const messages = toApiMessages(session, cfg.systemPrompt, userNode.parentId || null, {
       memoryBlock: memoryBlock || undefined,
       watermarkNodeId: activeCp?.watermarkNodeId || null,
+      recallBlock: recallBlock || undefined,
     });
     // 本轮提问带上图片 base64（只在这一次请求里），历史轮次靠 file_id
     messages.push({

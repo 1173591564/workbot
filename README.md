@@ -75,7 +75,13 @@ flowchart LR
 - **默认安全边界**：默认按 `Script.reads ∪ edits` 最小路径切片下发数据，脚本自触发动作需经用户确认条点选「允许执行」后转发（设计详见 [docs/WORKBENCH-SANDBOX.md](docs/WORKBENCH-SANDBOX.md)）；设置 `WORKBENCH=0` 可整体降级为一次性 `html-form`。
 - **移动端与无障碍打磨**：小屏与横屏自适应断点、工作台抽屉输入法键盘避让，以及动作锁释放后的控件/选项焦点自动还原。
 
-### 4. 多端同步、持久化与可观测性
+### 4. 长期记忆、SQLite 混合检索与 Token 治理（[docs/MEMORY-RAG.md](docs/MEMORY-RAG.md)）
+- **Token 用量账本与 1M 上下文水位计**（`lib/usage.ts`、`lib/token-budget.ts`）：全通道采集快速、深度、工作台编译、动作与压缩消耗，精确统计 DeepSeek 前缀缓存命中率与参考费用；底栏常驻上下文水位条，点击展开「Token 用量与上下文」统计面板。
+- **结构化工作记忆与非破坏性压缩**（`lib/memory.ts`、`lib/memory-compactor.ts`）：将较早历史提炼为 7 维结构化状态（目标 / 约束 / 事实 / 排除项 / 待决 / 脉络 / 用户置顶永久指令），原消息完整保留；右侧面板「工作记忆」支持随时增删改与一键压缩（含 `/compact` 指令），默认 256K 自动压缩（设置页可切 `128K / 256K / 512K / 关闭`）。
+- **SQLite FTS5 + Embedding + RRF 混合检索**（`lib/tokenizer.ts`、`lib/search.ts`、`lib/embeddings.ts`）：零依赖 CJK Bigram+Unigram+ASCII 分词驱动 SQLite FTS5（File 引擎同构内存 BM25），开箱支持 1–2 字中文短词与中英混排，可选接入任意 OpenAI 兼容 Embedding 升级为神经向量 + RRF 融合；侧栏支持 `<mark>` 高亮与点击直达原消息。
+- **跨会话主动 RAG 召回**（`lib/rag-recall.ts`）：输入框提供默认关闭的「跨会话召回」开关，按需点亮后检索他话正文与工作记忆并注入只读参考，附可折叠透明引用条。
+
+### 5. 多端同步、持久化与可观测性
 - **统一鉴权**：全部 `/api/*` 接口校验 `Authorization: Bearer <token>`（优先读取 `AUTH_TOKEN`，否则首次启动生成至 `data/auth-token`）。
 - **零外部依赖 ORM**（`lib/orm/index.ts`）：Node.js 22+ 使用内置 `node:sqlite` 持久化至 `data/workbot.db`，Node.js 20 自动降级为同构多表文件引擎 `data/workbot.db.json`；启动时自动迁移历史 JSON 数据，且会话/工作台变更走事务保障一致性。
 - **多端协同与备份**：空闲时段通过 `public/session-watch.ts` 检测其余设备的增量更新并温和提示；支持会话标题与当前分支全文检索（`?q=`）及设置页全量 JSON 导入/导出。
@@ -157,6 +163,8 @@ npm run selfcheck
 | `WORKBENCH_SCRIPT_ACTIONS` | `confirm` | 脚本岛动作授权策略（`auto` 可应急退回自动转发） |
 | `WORKBENCH_SCRIPT_READS` | `strict` | 脚本岛数据可见范围（`legacy` 可应急退回全量 `data`） |
 | `ORM_ENGINE` | 自动探测 | 设为 `file` 强制使用 JSON 多表引擎（用于兜底回归验证） |
+| `AUTO_COMPACT` / `AUTO_COMPACT_THRESHOLD` | `开启` / `256000` | 长对话自动记忆压缩开关与阈值（支持设置页切换 `128K / 256K / 512K / 关闭`） |
+| `EMBEDDING_BASE_URL` / `EMBEDDING_API_KEY` / `EMBEDDING_MODEL` | 空（零配置 FTS5） | 可选 OpenAI 兼容 Embedding 服务（如硅基流动 `BAAI/bge-m3`、通义、本机 Ollama） |
 
 ---
 
@@ -176,6 +184,10 @@ npm run selfcheck
 | `PATCH` | `/api/sessions/:id` | 修改标题 / 模型或切换分支（`leafId` 或 `'prev'` / `'next'`） |
 | `DELETE` | `/api/sessions/:id` | 删除会话（运行中的深度会话或工作台会被安全拦截） |
 | `POST` | `/api/sessions/:id/rewind` | 深度会话换线回退（本地截断并重置新一代 `hermesId`） |
+| `GET` / `PUT` | `/api/sessions/:id/memory` | 读取或手动编辑会话结构化工作记忆 |
+| `POST` | `/api/sessions/:id/compact` | 手动触发非破坏性记忆压缩（可选 `focus` 聚焦重点） |
+| `GET` | `/api/usage/stats` | 查询今日 / 7 天 / 30 天 / 全部 Token 消耗、缓存命中率与分通道趋势 |
+| `GET` / `POST` | `/api/search` · `/api/search/status` · `/api/search/reindex` · `/api/test-embedding` | 混合语义检索、索引状态查询、强制重建与 Embedding 连通测试 |
 | `GET` | `/api/export` | 全量导出会话树与工作台数据 |
 | `POST` | `/api/import` | 事务导入全量备份（上限 30 MB，含树完整性校验与孤儿工作台过滤） |
 | `POST` | `/api/chat` | SSE 流式对话（支持 `parentId` / `regenFrom` / `files[]` / `deep`） |
@@ -216,6 +228,7 @@ npm run selfcheck
 | `npm test` | 通过 `scripts/run-tests.mjs` 并发运行全套测试，**强制校验 `skipped=0`** |
 | `npm run selfcheck` | 只读检查当前部署环境与端口状态 |
 | `npm run deploy` | 通过 `scripts/deploy.mjs` 一键门禁、注入版本元信息、备份并部署到生产容器（支持 `--dry-run` / `--with-apk`，失败自动回滚） |
+| `npm run eval:genui` / `npm run eval:memory` | 运行 Generative UI v2 与混合检索/工作记忆自动化基准评测 |
 
 ### 回归测试与 Mock 联调
 
@@ -318,3 +331,5 @@ Android 端采用**统一托管前端**架构：安装后首次进入先经 `and
 | [docs/ARCH-NOTES.md](docs/ARCH-NOTES.md) | L2-3（引用偏移漂移）与 L2-4（多轮图片失忆）的实测验证结论与落地设计 |
 | [docs/WORKBENCH-SANDBOX.md](docs/WORKBENCH-SANDBOX.md) | 工作台脚本岛安全边界评估与方案设计 |
 | [docs/SESSION-CONCURRENCY.md](docs/SESSION-CONCURRENCY.md) | 快速通道会话级并发互斥锁的取舍与多实例扩展说明 |
+| [docs/GENUI-V2.md](docs/GENUI-V2.md) | Generative UI v2 双 Agent 编译架构、流式构建轨迹与 Mini UI-Tau 基准 |
+| [docs/MEMORY-RAG.md](docs/MEMORY-RAG.md) | SQLite FTS5 + Embedding + RRF 混合检索、结构化工作记忆与 Token 治理 |

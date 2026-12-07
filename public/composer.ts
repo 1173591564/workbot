@@ -607,6 +607,7 @@ export async function send(regenNodeId: string | null = null, artifactResponse: 
   let artifactHtml;
   let surfaceSnapshot: SurfaceSnapshot | null = null;
   let streamedSurfaceId: string | null = null;
+  let recallItems: import('../lib/types.js').RecallItem[] = [];
 
   let resStatus = 0;
   try {
@@ -620,6 +621,7 @@ export async function send(regenNodeId: string | null = null, artifactResponse: 
         model: state.model,
         useSearch: state.useSearch,
         thinking: state.thinking,
+        ...(state.recallMode ? { recall: true } : {}),
         ...(useDeep ? { deep: true, scripts: state.scriptsMode, ...(state.sessionId && !optimisticLock ? { hermesGen: state.hermesGen } : {}) } : {}),
         ...(wantsBrowserPreview ? { browserPreview: true } : {}),
         ...(editing ? { parentId } : {}),
@@ -743,6 +745,12 @@ export async function send(regenNodeId: string | null = null, artifactResponse: 
           break;
         case 'step_done':
           break;
+        case 'recall':
+          if (Array.isArray(evt.items) && evt.items.length) {
+            recallItems = evt.items;
+            handle.setRecall(recallItems);
+          }
+          break;
         case 'memory_compact_start':
           els.hintText.textContent = '上下文达到阈值，正在自动压缩较早记忆…';
           break;
@@ -783,7 +791,10 @@ export async function send(regenNodeId: string | null = null, artifactResponse: 
           loadSessions(state.sessionQuery, { baseline: true });
           break;
         case 'end':
-          if (evt.assistantId) endAssistantId = evt.assistantId;
+          if (evt.assistantId) {
+            endAssistantId = evt.assistantId;
+            if (recallItems.length) state.recallByNode.set(evt.assistantId, recallItems);
+          }
           if (typeof evt.content === 'string') content = evt.content;
           if (evt.artifactHtml) artifactHtml = evt.artifactHtml;
           if (evt.surface) surfaceSnapshot = evt.surface;

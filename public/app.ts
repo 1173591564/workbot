@@ -246,6 +246,13 @@ function bindEvents() {
     );
   });
 
+  /* 跨会话召回开关（默认关闭，按需点亮，不写回全局持久化配置） */
+  els.btnRecall?.addEventListener('click', () => {
+    state.recallMode = !state.recallMode;
+    els.btnRecall?.setAttribute('aria-pressed', String(state.recallMode));
+    toast(state.recallMode ? '已开启跨会话召回：提问时将自动检索其他历史对话与工作记忆' : '已关闭跨会话召回');
+  });
+
   /* 深度思考开关：按轮生效，同时同步全局默认值 */
   els.btnThink.addEventListener('click', () => {
     state.thinking = !state.thinking;

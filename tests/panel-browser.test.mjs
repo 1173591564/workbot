@@ -86,10 +86,11 @@ test('panel tabs: workbench and references switch without rebuilding the surface
   // 焦点跟着进面板——读屏用户得知道「内容换到下面这块去了」
   assert.equal(await page.evaluate(() => document.activeElement?.matches('.panel-tab.is-active')), true, '展开工作台之后焦点要落在面板当前标签上');
   const tabs = await page.$$eval('.panel-tab', (els) => els.map((e) => ({ tab: e.dataset.tab, active: e.classList.contains('is-active') })));
-  assert.equal(tabs.length, 2);
+  assert.equal(tabs.length, 3);
   assert.match(tabs[0].tab, /^wb:sf-/, '工作台标签是实例不是页型单例');
   assert.equal(tabs[0].active, true);
   assert.deepEqual(tabs[1], { tab: 'references', active: false });
+  assert.deepEqual(tabs[2], { tab: 'memory', active: false });
 
   // 在工作台里留草稿,验证跨切换存活
   await page.fill('.s-field[data-path="/note"] textarea', '我的草稿笔记');
@@ -185,7 +186,10 @@ test('citation superscript opens the panel with the matching card highlighted', 
   assert.equal(hit.num, '2', '角标与卡片必须同号');
   assert.equal(hit.title, '来源二');
   const tabStates = await page.$$eval('.panel-tab', (els) => els.map((e) => ({ tab: e.dataset.tab, active: e.classList.contains('is-active') })));
-  assert.deepEqual(tabStates, [{ tab: 'references', active: true }], '无工作台的会话只有引用标签');
+  assert.deepEqual(tabStates, [
+    { tab: 'references', active: true },
+    { tab: 'memory', active: false },
+  ], '无工作台的会话包含常驻的引用与工作记忆标签');
   // 焦点进了面板(标签条或引用页,视落点而定),不是留在正文里
   assert.equal(await page.evaluate(() => {
     const a = document.activeElement;
@@ -247,11 +251,11 @@ test('multiple workbenches in one session each get their own tab', { skip, timeo
   assert.equal(wbTabs.length, 1, '只开过的工作台才有标签——条不是全量陈列');
   assert.match(wbTabs[0].label, /资料对比/);
 
-  // + 菜单要列出两个工作台 + 引用页,选第二个
+  // + 菜单要列出两个工作台 + 引用页 + 工作记忆页,选第二个
   await page.click('.panel-plus');
   await page.waitForSelector('.panel-plus-menu:not([hidden])');
   const items = await page.$$eval('.panel-plus-item', (els) => els.map((e) => e.textContent.trim()));
-  assert.equal(items.length, 3, `两个工作台 + 引用页: ${items.join('|')}`);
+  assert.equal(items.length, 4, `两个工作台 + 引用页 + 工作记忆页: ${items.join('|')}`);
   assert.ok(items.some((x) => x.includes('周报生成器')), '第二个工作台在菜单里');
   await page.$$eval('.panel-plus-item', (els) => els.find((e) => e.textContent.includes('周报生成器')).click());
   await page.waitForFunction(() => {

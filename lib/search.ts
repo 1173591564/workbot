@@ -71,11 +71,12 @@ function isChunkVisible(
   return true;
 }
 
-/** SQLite FTS5 BM25 通道 */
+/** SQLite FTS5 BM25 通道（在 SQL 层就过滤 excludeSessionId，避免当前会话刚落库的提问挡住跨会话宽松回落） */
 function runSqliteFts(
   strictFts: string,
   relaxedFts: string,
   limit = 80,
+  excludeSessionId?: string | null,
 ): Array<{ chunkId: string; score: number }> {
   const db = getDb();
   if (db.kind !== 'sqlite' || !db.queryRaw) return [];
@@ -85,11 +86,18 @@ function runSqliteFts(
   const runOne = (expr: string, weight: number) => {
     if (!expr) return;
     try {
-      const rows = db.queryRaw(
-        'SELECT chunk_id, bm25(search_fts, 0, 0, 2.5, 1.0) AS score FROM search_fts WHERE search_fts MATCH ? ORDER BY score LIMIT ?',
-        expr,
-        limit,
-      ) as Array<{ chunk_id: string; score: number }>;
+      const rows = (excludeSessionId
+        ? db.queryRaw(
+            'SELECT chunk_id, bm25(search_fts, 0, 0, 2.5, 1.0) AS score FROM search_fts WHERE search_fts MATCH ? AND session_id != ? ORDER BY score LIMIT ?',
+            expr,
+            excludeSessionId,
+            limit,
+          )
+        : db.queryRaw(
+            'SELECT chunk_id, bm25(search_fts, 0, 0, 2.5, 1.0) AS score FROM search_fts WHERE search_fts MATCH ? ORDER BY score LIMIT ?',
+            expr,
+            limit,
+          )) as Array<{ chunk_id: string; score: number }>;
       for (const r of rows) {
         if (!r.chunk_id || seen.has(r.chunk_id)) continue;
         seen.add(r.chunk_id);
@@ -100,7 +108,9 @@ function runSqliteFts(
   };
 
   runOne(strictFts, 1.0);
-  if (hits.length < Math.min(limit, 20) && relaxedFts && relaxedFts !== strictFts) {
+  // 严格 AND 已经命中时不再用宽松 OR 稀释精度（如搜「回答 0」不应把「回答 1」也混进来）；
+  // 仅当严格 AND 为 0 命中时（自然语言长问句/跨会话召回）才退回宽松 OR。
+  if (hits.length === 0 && relaxedFts && relaxedFts !== strictFts) {
     runOne(relaxedFts, 0.55);
   }
   return hits;
@@ -134,25 +144,33 @@ function runMemoryBm25(
     df.set(term, count);
   }
 
-  const scored: Array<{ chunkId: string; score: number }> = [];
-  for (const d of docs) {
-    let score = 0;
-    for (const term of terms) {
-      let freq = d.tf.get(term) || 0;
-      if (!freq && term.length >= 2) {
-        for (const [k, v] of d.tf) {
-          if (k.startsWith(term)) freq += v;
+  const scoreWith = (requireAll: boolean) => {
+    const out: Array<{ chunkId: string; score: number }> = [];
+    for (const d of docs) {
+      let score = 0;
+      let matched = 0;
+      for (const term of terms) {
+        let freq = d.tf.get(term) || 0;
+        if (!freq && term.length >= 2) {
+          for (const [k, v] of d.tf) {
+            if (k.startsWith(term)) freq += v;
+          }
         }
+        if (!freq) continue;
+        matched += 1;
+        const nq = df.get(term) || 0;
+        const idf = Math.log(1 + (N - nq + 0.5) / (nq + 0.5));
+        score += idf * ((freq * (k1 + 1)) / (freq + k1 * (1 - b + b * (d.len / avgLen))));
       }
-      if (!freq) continue;
-      const nq = df.get(term) || 0;
-      const idf = Math.log(1 + (N - nq + 0.5) / (nq + 0.5));
-      score += idf * ((freq * (k1 + 1)) / (freq + k1 * (1 - b + b * (d.len / avgLen))));
+      if (score > 0 && (!requireAll || matched === terms.length)) {
+        out.push({ chunkId: d.id, score });
+      }
     }
-    if (score > 0) scored.push({ chunkId: d.id, score });
-  }
-  scored.sort((x, y) => y.score - x.score);
-  return scored.slice(0, limit);
+    out.sort((x, y) => y.score - x.score);
+    return out.slice(0, limit);
+  };
+  const strict = terms.length > 1 ? scoreWith(true) : scoreWith(false);
+  return strict.length ? strict : scoreWith(false);
 }
 
 export interface SearchChunkHit {
@@ -197,7 +215,7 @@ export async function hybridSearchChunks(
 
   // 1. 词法路（SQLite FTS5 或 File 内存 BM25）
   const rawLexical = db.kind === 'sqlite'
-    ? runSqliteFts(parsed.strictFts, parsed.relaxedFts, 80)
+    ? runSqliteFts(parsed.strictFts, parsed.relaxedFts, 80, opts?.excludeSessionId)
     : runMemoryBm25(allChunks, parsed.bm25Terms, 80);
   const ftsRank = new Map<string, number>();
   let ftsIdx = 0;
@@ -260,8 +278,10 @@ export async function hybridSearchChunks(
     if (!c) continue;
     const rFts = ftsRank.get(id);
     const rVec = vecRank.get(id);
-    // 零配置模式下纯低分模糊噪音不放行（除非标题/原文直接子串命中或相似度 >= 0.34）
+    // 零配置模式下：若精确 FTS 已有命中，则不让未命中词法的模糊噪音混进来稀释精确过滤；
+    // 仅当 FTS 为空或标题/原文直接子串命中或高分模糊 (>= 0.34) 时放行
     if (!usedVector && !rFts) {
+      if (ftsRank.size > 0) continue;
       const directSub = c.title.toLowerCase().includes(lowerQ) || c.content.toLowerCase().includes(lowerQ);
       if (!directSub && (vecSimMap.get(id) || 0) < 0.34) continue;
     }

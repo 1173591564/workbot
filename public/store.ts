@@ -87,6 +87,7 @@ export const state = {
   abortCtrl: null as AbortController | null,
   useSearch: true,
   thinking: false,
+  recallMode: false,   // 跨会话主动 RAG 召回：默认关闭，按需点亮
   branches: {} as Record<string, { index: number; count: number; ids: string[] }>,   // nodeId → { index, count, ids }
   editing: null as null | { nodeId: string; parentId: string | null },   // 正在编辑的旧提问
   attachments: [] as Attachment[],   // 待发送的附件（已上传到官方 Files API）
@@ -101,6 +102,7 @@ export const state = {
   contextBudget: null as import('../lib/types.js').ContextBudget | null,
   sessionUsage: null as any,
   memoryCheckpoint: null as import('../lib/types.js').MemoryCheckpoint | null,
+  recallByNode: new Map<string, import('../lib/types.js').RecallItem[]>(),
   surfaceViews: new Map(),  // surfaceId → 当前挂载的视图
   surfacePolls: new Map(),  // surfaceId → 动作轮询 timer
   surfaceRuns: new Set(),   // 正在流式执行动作的 surfaceId
@@ -157,6 +159,7 @@ export const els = {
   btnSend: $('#btnSend'),
   modelSelect: $<HTMLSelectElement>('#modelSelect'),
   btnSearch: $('#btnSearch'),
+  btnRecall: $<HTMLButtonElement>('#btnRecall'),
   chatTitle: $('#chatTitle'),
   composer: $('#composer'),
   usageText: $('#usageText'),
