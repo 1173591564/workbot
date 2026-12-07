@@ -1,6 +1,6 @@
 # Workbot 产品与工程路线图
 
-> **当前基线**：`main` 分支 `e5683c1`（2026-12-07） · 全量 TypeScript（`noImplicitAny = 0`、`useUnknownInCatchVariables = 0`）· 零第三方运行时依赖 · GitHub Actions 三矩阵 CI 全绿（`Node 20 · file`、`Node 22 · file`、`Node 22 · sqlite`，强制 `skipped=0`）。  
+> **当前基线**：`main` 分支 `4629abf`（2026-12-08） · 全量 TypeScript（`noImplicitAny = 0`、`useUnknownInCatchVariables = 0`）· 零第三方运行时依赖 · GitHub Actions 三矩阵 CI 全绿（`Node 20 · file`、`Node 22 · file`、`Node 22 · sqlite`，强制 `skipped=0`）。  
 > **文档导航**：[docs/README.md](docs/README.md) · **历史阶段快照**：[docs/archive/ROADMAP-2026-12-02.md](docs/archive/ROADMAP-2026-12-02.md)。  
 > 本文档中的提交号与仓库路径由 `scripts/check-roadmap.mjs`（`npm run check`）自动校验。
 
@@ -13,7 +13,7 @@
 | **基础架构与工程基建** | 全量 TypeScript 迁移、单进程 ORM（SQLite / JSON 双栈）、CI 三矩阵门禁（`skipped=0`）、三方版本标识（`lib/build-info.ts`）、`X-Request-Id` 诊断、`npm run selfcheck`、`npm run deploy` 原子部署与回滚 | [README.md](README.md)、[.github/workflows/ci.yml](.github/workflows/ci.yml) | ✅ 已上线 |
 | **核心正确性与安全基线** | 快速通道会话级互斥（`lib/session-lock.ts`）、`annotations` 前置码点零漂移、图片 `purpose=user_data` 原生多轮视觉、工作台脚本岛确认条（方案 A）与 `reads ∪ edits` 最小路径下发（方案 B） | [docs/architecture/ARCH-NOTES.md](docs/architecture/ARCH-NOTES.md)、[docs/architecture/SESSION-CONCURRENCY.md](docs/architecture/SESSION-CONCURRENCY.md)、[docs/architecture/WORKBENCH-SANDBOX.md](docs/architecture/WORKBENCH-SANDBOX.md) | ✅ 已上线 |
 | **Generative UI v2** | Zero-Script Reactive DAG、流式 NDJSON 增量编译器与 Live Build Trace、双 Agent GENUI-Harness（`lib/gui-agent.ts` + L0/L1/L2 分层路由）、Mini UI-Tau 评测（`scripts/eval-genui.mjs`） | [docs/features/GENUI-V2.md](docs/features/GENUI-V2.md) | ✅ 已上线 |
-| **长期记忆与混合检索 v1 / v2** | Token 账本与 1M 水位计、7 维结构化工作记忆与非破坏性压缩；Retrieval v2（ORM v4 惰性回表、1600 两阶段分词、128 块 Markdown Contextual 分块、常驻 Int8 向量池、侧栏+RAG 共用可选 Cross-Encoder Reranker + 同源 Key 复用、带 `[YYYY-MM-DD]` 日期与邻块拼接的跨会话 RAG、双轨压力与 LongMemEval 公榜评测） | [docs/features/MEMORY-RAG.md](docs/features/MEMORY-RAG.md)、[docs/plans/RETRIEVAL-V2.md](docs/plans/RETRIEVAL-V2.md) | ✅ 已上线 |
+| **长期记忆与混合检索 v1 / v2 / v3.2** | Token 账本与 1M 水位计、7 维结构化工作记忆与非破坏性压缩；Retrieval v2–v3.2（ORM v5、1600 两阶段分词、128 块 Contextual 分块、常驻 Int8 向量池 + 无锁 `allowedSessionIds` 隔离、侧栏+RAG 共用可选 Reranker、独立长期用户画像 `lib/user-profile.ts`、流前 Agentic 多步检索 `lib/agentic-recall.ts`、高保真全节点原文注入与自适应放缩路由；`DuRetrieval 100k` `R@5 93.9%` / `LongMemEval_S 500q` 非思考 `85.6%`、高思考 `88.2%` / 盲测 `89.0%`） | [docs/features/MEMORY-RAG.md](docs/features/MEMORY-RAG.md)、[docs/plans/RETRIEVAL-V2.md](docs/plans/RETRIEVAL-V2.md) | ✅ 已上线 |
 | **安卓端与移动端体验精修** | 360px/390px 窄屏单行滑动工具胶囊（动态双侧渐隐）、工作记忆软键盘避让与 36px 触控热区、纸墨自研轻确认弹窗、`/` 斜杠快捷指令浮层、`OnBackPressedDispatcher` 逐层返回 + 防误触退出、原生 `HapticFeedback` 触觉反馈（`e5683c1`） | [android-app/README.md](android-app/README.md)、`tests/android-shell.test.mjs` | ✅ 已上线 |
 
 ---

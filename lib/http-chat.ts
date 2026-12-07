@@ -465,7 +465,7 @@ export async function handleChat(req: Req, res: Res, { pathname, method }: Route
               blocks.push(recalled.promptBlock);
             } else if (
               cfg.agenticRecall !== false &&
-              shouldEscalateFromStage0(recalled.stats) &&
+              shouldEscalateFromStage0(recalled.stats, userDisplayText) &&
               shouldUseAgenticRecall(userDisplayText, { excludeSessionId: session.id, forceAgentic: true })
             ) {
               // 信号驱动自适应放缩：单轮 Stage 0 被 0.20 绝对分挡空但粗排呈现强语义/多会话分散信号时自动下钻 Agentic 核查

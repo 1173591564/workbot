@@ -16,7 +16,7 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { isAggregationQuery, isComplexHistoryQuery, parseTemporalWindow, shouldEscalateFromStage0 } from '../lib/rag-recall.js';
+import { hasTemporalAnchor, isAggregationQuery, isComplexHistoryQuery, parseTemporalWindow, shouldEscalateFromStage0 } from '../lib/rag-recall.js';
 import { openFileEngine } from '../lib/orm/file-engine.js';
 import { openSqliteEngine } from '../lib/orm/sqlite-engine.js';
 import { currentSchemaVersion, runMigrations } from '../lib/orm/migrations.js';
@@ -174,11 +174,13 @@ async function startMultiModeFakeDeepSeek(t, opts = {}) {
     }
 
     const last = String(body.messages?.at(-1)?.content || '');
-    const reply = last.includes('相机') || last.includes('摄影')
+    const overrideReply = state.nextStreamReply;
+    if (overrideReply) state.nextStreamReply = null;
+    const reply = overrideReply || (last.includes('相机') || last.includes('摄影')
       ? '结合你的 Sony A7R IV 与 35mm GM，推荐配一只 Godox V1 闪光灯和 Peak Design 肩带。'
       : last.includes('一共买了几盆植物')
         ? '经核对你的历史记录，你一共买了 3 盆植物：多肉、龟背竹和虎皮兰。'
-        : '这是助手生成的很长一段通用背景说明文字，包含大量无关细节用于验证画像提炼绝不误喂助手回复：SECRET_ASSISTANT_NOISE_XYZ。';
+        : '这是助手生成的很长一段通用背景说明文字，包含大量无关细节用于验证画像提炼绝不误喂助手回复：SECRET_ASSISTANT_NOISE_XYZ。');
 
     res.writeHead(200, { 'Content-Type': 'text/event-stream' });
     res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: reply } }] })}\n\n`);
@@ -346,30 +348,65 @@ test('V3 HTTP E2E：独立用户画像层（CRUD/仅读用户发言/置顶保护
   const pairPrompt = JSON.stringify(ds.state.mainStreamRequests[pairBefore]?.messages || []);
   assert.match(pairPrompt, /\[助手回复\]/, '命中用户提问节点时应自动拼接配对的 [助手回复] 节点');
 
-  // 6. getSession O(1) 索引删后一致性
+  // 6. v3.2 高保真长消息召回：通过正常对话落库一条 >2200 字的助手长列表回复，验证尾部关键项不会被旧 1200 字上限截断
+  const longItems = Array.from({ length: 70 }, (_, i) => `${i + 1}. 鸡尾酒基酒配置项 #${i + 1}：说明文字用于填充长度以验证高保真原文注入。`).join('\n');
+  const longAssistantText = `关于鸡尾酒吧台基酒清单的完整推荐如下：\n${longItems}\n71. 压轴烈酒是 Absinthe（苦艾酒 · TAIL_MARKER_46）。`;
+  assert.ok(longAssistantText.length > 2200);
+  ds.state.nextStreamReply = longAssistantText;
+  const longSid = (await sseEvents(await bot.chat({
+    message: '帮我列一份鸡尾酒吧台基酒清单',
+    model: 'deepseek-flash',
+  }))).find((e) => e.type === 'session').sessionId;
+  assert.ok(longSid);
+  const longBefore = ds.state.mainStreamRequests.length;
+  const longEvts = await sseEvents(await bot.chat({
+    message: '鸡尾酒吧台清单里压轴烈酒 Absinthe 是哪一款？',
+    model: 'deepseek-flash',
+    recall: true,
+  }));
+  assert.ok(longEvts.find((e) => e.type === 'recall')?.items?.some((it) => it.sessionId === longSid));
+  const longPrompt = JSON.stringify(ds.state.mainStreamRequests[longBefore]?.messages || []);
+  assert.match(longPrompt, /TAIL_MARKER_46/, 'v3.2 高保真原文还原不得在 1200 字处截断 >2200 字的助手长列表');
+
+  // 7. getSession O(1) 索引删后一致性
   const delRes = await fetch(`${bot.base}/api/sessions/${turnPairS}`, { method: 'DELETE', headers: bot.headers });
   assert.equal(delRes.status, 200);
   const getAfterDel = await fetch(`${bot.base}/api/sessions/${turnPairS}`, { headers: bot.headers });
   assert.equal(getAfterDel.status, 404, '删除会话后 O(1) 索引必须同步清除');
 });
 
-test('V3.1 单元：时间线排序识别与信号驱动放缩 shouldEscalateFromStage0 边界门控', () => {
+test('V3.1/V3.2 单元：时间线/对比意图、相对时间锚点与信号驱动放缩 shouldEscalateFromStage0 边界门控', () => {
   assert.equal(isComplexHistoryQuery('What is the order of the three trips I took from earliest to latest?'), true);
   assert.equal(isComplexHistoryQuery('帮我把这三个项目的先后顺序按时间排一下'), true);
+  assert.equal(isComplexHistoryQuery('What percentage of packed shoes did I wear on my last trip?'), true);
+  assert.equal(isComplexHistoryQuery('How long had I been taking guitar lessons when I bought the amp?'), true);
+  assert.equal(isComplexHistoryQuery('Who became a parent first, Rachel or Alex?'), true);
   assert.equal(isComplexHistoryQuery('我每天通勤多久？'), false);
 
+  assert.equal(hasTemporalAnchor('What charity event did I participate in a month ago?'), true);
+  assert.equal(hasTemporalAnchor('I received a piece of jewelry last Saturday from whom?'), true);
+  assert.equal(hasTemporalAnchor('我两周前参加的比赛叫什么？'), true);
+  assert.equal(hasTemporalAnchor('推荐一部科幻电影'), false);
+
+  const nowMs = Date.UTC(2026, 4, 20, 12, 0, 0);
+  const wAgo = parseTemporalWindow('I mentioned participating in a sports event two weeks ago.', nowMs);
+  assert.ok(wAgo.dateFrom && wAgo.dateTo && wAgo.dateFrom < '2026-05-06' && wAgo.dateTo >= '2026-05-06', `two weeks ago 应覆盖 2026-05-06（实际 ${JSON.stringify(wAgo)}）`);
+
   assert.equal(shouldEscalateFromStage0({
-    rawHitCount: 10, rawTopVecSim: 0.59, strongVecSessions: 1, maxRerankScore: 0.14, usedVector: true, usedRerank: true,
-  }), true, '边界精排分 [0.10, 0.20) 应触发自适应放缩');
+    rawHitCount: 10, rawTopVecSim: 0.59, strongVecSessions: 1, maxRerankScore: 0.05, usedVector: true, usedRerank: true,
+  }), true, '边界精排分 [0.03, 0.20) 应触发自适应放缩');
   assert.equal(shouldEscalateFromStage0({
-    rawHitCount: 12, rawTopVecSim: 0.66, strongVecSessions: 1, maxRerankScore: 0.01, usedVector: true, usedRerank: true,
+    rawHitCount: 12, rawTopVecSim: 0.58, strongVecSessions: 1, maxRerankScore: 0.005, usedVector: true, usedRerank: true,
   }), true, '强语义单块被 0.20 误杀应触发自适应放缩');
   assert.equal(shouldEscalateFromStage0({
-    rawHitCount: 12, rawTopVecSim: 0.59, strongVecSessions: 4, maxRerankScore: 0.004, usedVector: true, usedRerank: true,
+    rawHitCount: 12, rawTopVecSim: 0.56, strongVecSessions: 2, maxRerankScore: 0.002, usedVector: true, usedRerank: true,
   }), true, '多会话强语义分散线索应触发自适应放缩');
   assert.equal(shouldEscalateFromStage0({
-    rawHitCount: 12, rawTopVecSim: 0.49, strongVecSessions: 0, maxRerankScore: 0.001, usedVector: true, usedRerank: true,
-  }), false, '低相关真拒答题不得误触发 Agentic');
+    rawHitCount: 12, rawTopVecSim: 0.45, strongVecSessions: 0, maxRerankScore: 0.0002, usedVector: true, usedRerank: true,
+  }, 'What charity event did I participate in a month ago?'), true, '携带明确时间锚点的抽象问句应触发 Agentic 日期窗核查');
+  assert.equal(shouldEscalateFromStage0({
+    rawHitCount: 12, rawTopVecSim: 0.48, strongVecSessions: 0, maxRerankScore: 0.0005, usedVector: true, usedRerank: true,
+  }, 'What is the name of my pet dragon?'), false, '低相关无时间锚点真拒答题不得误触发 Agentic');
   assert.equal(shouldEscalateFromStage0({
     rawHitCount: 12, rawTopVecSim: 0.80, strongVecSessions: 5, maxRerankScore: 0.15, usedVector: false, usedRerank: false,
   }), false, '未启用向量与精排时不应触发信号放缩');

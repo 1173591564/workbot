@@ -146,12 +146,16 @@ function runSqliteFts(
   role?: 'user' | 'assistant' | null,
   dateFromTs?: number | null,
   dateToTs?: number | null,
+  allowedSessionIds?: ReadonlySet<string> | null,
 ): Array<{ chunkId: string; sessionId: string; score: number; strict: boolean }> {
   const db = getDb();
   if (db.kind !== 'sqlite' || !db.queryRaw) return [];
   const hits: Array<{ chunkId: string; sessionId: string; score: number; strict: boolean }> = [];
   const seen = new Set<string>();
   const perSession = new Map<string, number>();
+  const allowedList = allowedSessionIds && allowedSessionIds.size > 0 && allowedSessionIds.size <= 200
+    ? [...allowedSessionIds]
+    : null;
 
   const runOne = (expr: string, weight: number, isStrict: boolean) => {
     if (!expr) return;
@@ -159,18 +163,21 @@ function runSqliteFts(
       // 不在 FTS5 ORDER BY 内部 JOIN searchChunks：让 FTS5 先用内部倒排快取 Top N，
       // 再用一次 WHERE id IN (...) 批量核验 isActive / kind / role / sourceCreatedAt，避免大库宽 OR 触发全表随机回表
       const rawLimit = Math.min(480, Math.max(240, limit * 3));
-      const rows = (excludeSessionId
-        ? db.queryRaw(
-            'SELECT chunk_id, session_id, bm25(search_fts, 0, 0, 2.5, 1.0) AS score FROM search_fts WHERE search_fts MATCH ? AND session_id != ? ORDER BY score LIMIT ?',
-            expr,
-            excludeSessionId,
-            rawLimit,
-          )
-        : db.queryRaw(
-            'SELECT chunk_id, session_id, bm25(search_fts, 0, 0, 2.5, 1.0) AS score FROM search_fts WHERE search_fts MATCH ? ORDER BY score LIMIT ?',
-            expr,
-            rawLimit,
-          )) as Array<{ chunk_id: string; session_id: string; score: number }>;
+      const ftsConds = ['search_fts MATCH ?'];
+      const ftsParams: unknown[] = [expr];
+      if (excludeSessionId) {
+        ftsConds.push('session_id != ?');
+        ftsParams.push(excludeSessionId);
+      }
+      if (allowedList) {
+        ftsConds.push(`session_id IN (${allowedList.map(() => '?').join(', ')})`);
+        ftsParams.push(...allowedList);
+      }
+      ftsParams.push(rawLimit);
+      const rows = db.queryRaw(
+        `SELECT chunk_id, session_id, bm25(search_fts, 0, 0, 2.5, 1.0) AS score FROM search_fts WHERE ${ftsConds.join(' AND ')} ORDER BY score LIMIT ?`,
+        ...ftsParams,
+      ) as Array<{ chunk_id: string; session_id: string; score: number }>;
       if (!rows.length) return;
 
       const rawIds = rows.map((r) => r.chunk_id).filter(Boolean);
@@ -211,6 +218,7 @@ function runSqliteFts(
         const meta = validMetaById.get(r.chunk_id);
         if (!meta) continue;
         const sid = meta.sessionId;
+        if (allowedSessionIds && allowedSessionIds.size > 0 && !allowedSessionIds.has(sid)) continue;
         // 工作记忆每会话至多 1 块且密度最高，豁免普通消息块配额防止被同会话闲聊挤出粗排
         const isMemory = meta.kind === 'memory';
         const used = perSession.get(sid) || 0;
@@ -309,6 +317,7 @@ function runBoundedFuzzyFallback(
   excludeSessionId?: string | null,
   allowedKinds?: Set<string> | null,
   fileVisibleChunks?: StoredSearchChunk[],
+  allowedSessionIds?: ReadonlySet<string> | null,
 ): Array<{ chunkId: string; sim: number }> {
   const db = getDb();
   let sample: Array<{ id: string; title: string; content: string }> = [];
@@ -319,6 +328,11 @@ function runBoundedFuzzyFallback(
     if (excludeSessionId) {
       conds.push('sessionId != ?');
       params.push(excludeSessionId);
+    }
+    if (allowedSessionIds && allowedSessionIds.size > 0 && allowedSessionIds.size <= 200) {
+      const sList = [...allowedSessionIds];
+      conds.push(`sessionId IN (${sList.map(() => '?').join(', ')})`);
+      params.push(...sList);
     }
     if (allowedKinds && allowedKinds.size) {
       const list = [...allowedKinds];
@@ -439,6 +453,7 @@ export async function hybridSearchChunks(
   opts?: {
     limit?: number;
     excludeSessionId?: string | null;
+    allowedSessionIds?: ReadonlySet<string> | null;
     kinds?: Array<'message' | 'memory' | 'surface'>;
     role?: 'user' | 'assistant' | null;
     dateFrom?: string | null;
@@ -460,6 +475,7 @@ export async function hybridSearchChunks(
 
   const parsed = parseSearchQuery(q);
   const db = getDb();
+  const allowedSessions = opts?.allowedSessionIds && opts.allowedSessionIds.size ? opts.allowedSessionIds : null;
   const allowedKinds = opts?.kinds?.length ? new Set<string>(opts.kinds) : null;
   const roleFilter = opts?.role || null;
   const dateFromTs = parseDateBoundTs(opts?.dateFrom, false);
@@ -475,6 +491,7 @@ export async function hybridSearchChunks(
     }
     fileVisible = (db.all('searchChunks') as StoredSearchChunk[]).filter((c) => {
       if (opts?.excludeSessionId && c.sessionId === opts.excludeSessionId) return false;
+      if (allowedSessions && !allowedSessions.has(c.sessionId)) return false;
       if (allowedKinds && !allowedKinds.has(c.kind)) return false;
       if (roleFilter && c.role !== roleFilter) return false;
       if (dateFromTs || dateToTs) {
@@ -494,9 +511,9 @@ export async function hybridSearchChunks(
     fileChunkMap = new Map(fileVisible.map((c) => [c.id, c]));
   }
 
-  // 1. 词法路（SQLite FTS5 或 File 内存 BM25，单会话 ≤ 2 块配额 + 140 槽粗排覆盖 70+ 会话）
+  // 1. 词法路（SQLite FTS5 或 File 内存 BM25，单会话 ≤ 3 块配额 + 150 槽粗排覆盖 50+ 会话）
   const rawLexical = db.kind === 'sqlite'
-    ? runSqliteFts(parsed.strictFts, parsed.relaxedFts, COARSE_TOP_K, opts?.excludeSessionId, allowedKinds, roleFilter, dateFromTs, dateToTs)
+    ? runSqliteFts(parsed.strictFts, parsed.relaxedFts, COARSE_TOP_K, opts?.excludeSessionId, allowedKinds, roleFilter, dateFromTs, dateToTs, allowedSessions)
     : runMemoryBm25(fileVisible || [], parsed.bm25Terms, COARSE_TOP_K);
 
   const ftsRank = new Map<string, number>();
@@ -522,6 +539,7 @@ export async function hybridSearchChunks(
       topK: COARSE_TOP_K,
       minSim,
       excludeSessionId: opts?.excludeSessionId,
+      allowedSessionIds: allowedSessions,
       allowedKinds,
       role: roleFilter,
       dateFromTs,
@@ -537,7 +555,7 @@ export async function hybridSearchChunks(
     }
   } else if (ftsRank.size === 0) {
     // 零配置模式且精确词法 0 命中时才跑有界 400 块模糊补位，彻底消除全表扫描卡顿
-    const fuzzy = runBoundedFuzzyFallback(q, opts?.excludeSessionId, allowedKinds, fileVisible);
+    const fuzzy = runBoundedFuzzyFallback(q, opts?.excludeSessionId, allowedKinds, fileVisible, allowedSessions);
     fuzzy.forEach((item, idx) => {
       vecRank.set(item.chunkId, idx + 1);
       vecSimMap.set(item.chunkId, item.sim);

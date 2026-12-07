@@ -29,7 +29,7 @@
 | 文档 | 说明 | 状态 |
 | --- | --- | --- |
 | [GENUI-V2.md](features/GENUI-V2.md) | Generative UI v2 双 Agent 编译架构、Zero-Script Reactive DAG、流式构建轨迹与 Mini UI-Tau 基准 | ✅ 现行 |
-| [MEMORY-RAG.md](features/MEMORY-RAG.md) | 长期记忆、Token 治理与 SQLite FTS5 + Embedding + RRF 混合检索（v1 架构与评测基线） | ✅ 现行 |
+| [MEMORY-RAG.md](features/MEMORY-RAG.md) | 长期记忆、Token 治理与 Retrieval v1–v3.2（SQLite FTS5 + Int8 向量 + 独立画像 + Agentic Recall 及双公榜 2×2 实测基线） | ✅ 现行 |
 
 ### 3. 待落地工程计划（`docs/plans/`）
 | 文档 | 说明 | 状态 |

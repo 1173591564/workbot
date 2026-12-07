@@ -272,6 +272,7 @@ class ResidentVectorSlab {
       topK: number;
       minSim: number;
       excludeSessionId?: string | null;
+      allowedSessionIds?: ReadonlySet<string> | null;
       allowedKinds?: Set<string> | null;
       role?: 'user' | 'assistant' | null;
       dateFromTs?: number | null;
@@ -295,6 +296,7 @@ class ResidentVectorSlab {
     const roles = this.roles;
     const chunkIds = this.chunkIds;
     const exclude = opts.excludeSessionId || '';
+    const allowedSessions = opts.allowedSessionIds && opts.allowedSessionIds.size ? opts.allowedSessionIds : null;
     const allowedKinds = opts.allowedKinds || null;
     const roleFilter = opts.role || '';
     const dateFromTs = opts.dateFromTs && opts.dateFromTs > 0 ? opts.dateFromTs : 0;
@@ -305,6 +307,7 @@ class ResidentVectorSlab {
     for (let i = 0; i < this.count; i += 1) {
       if (active[i] === 0) continue;
       if (exclude && sessionIds[i] === exclude) continue;
+      if (allowedSessions && !allowedSessions.has(sessionIds[i])) continue;
       if (allowedKinds && !allowedKinds.has(kinds[i])) continue;
       if (roleFilter && roles[i] !== roleFilter) continue;
       if (dateFromTs || dateToTs) {

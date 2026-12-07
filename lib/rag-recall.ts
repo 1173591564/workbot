@@ -16,23 +16,28 @@ import { formatDateYmd } from './tokenizer.js';
 import type { StoredSearchChunk } from './search-index.js';
 import type { RecallItem } from './types.js';
 
-const DEFAULT_LIMIT = 3;
-const AGGREGATION_LIMIT = 7;
-const DEFAULT_MAX_CHARS = 2800;
-const AGGREGATION_MAX_CHARS = 3800;
+const DEFAULT_LIMIT = 5;
+const AGGREGATION_LIMIT = 9;
+const DEFAULT_MAX_CHARS = 12_000;
+const AGGREGATION_MAX_CHARS = 16_000;
 const MIN_RRF_SCORE = 0.012;
 /**
  * 经真模型实测校准（BAAI/bge-reranker-v2-m3）：
  *   中文假前提 8/8 均 ≤ 0.0055，LongMemEval 近义假前提 5/5 均 ≤ 0.0847；
- *   0.20 在保留 ≥ 2.3× 假前提安全边际的同时不误杀多跳/语义改写正例。
+ *   0.20 作为「首条锚点门」在保留 ≥ 2.3× 假前提安全边际的同时确认问题落于真实历史；
+ *   一旦首条锚点过线，后续互补会话（#2..#limit）按次级证据底线放行，避免两会话对比/更新题的另一半被误杀。
  */
 const MIN_RERANK_SCORE = 0.20;
+const SECONDARY_RERANK_SCORE = 0.02;
 
 const AGGREGATION_RE =
   /(?:一共|总共|合计|总计|累计|多少次|几次|多少天|几天|多少个|几个|几种|多少种|多少钱|花[了过]多少|盘点|汇总|列举|统计|有哪些|都有哪些|所有.*(?:记录|历史|之前|过去|买过|去过|做过))|\b(?:how many|how much|total|combined|in total|altogether|count of|list all|all the .* i )\b/i;
 
 const MULTI_HOP_RE =
-  /(?:前一天|后一天|那天之前|那天之后|相比之前|对比之前|两次.*对比|分别.*哪个先|先.*还是先|哪次更|先后顺序|时间顺序|时间线|按时间|最早|最晚|从早到晚|从晚到早|排[个一下]*序|依次|哪[个次件]更[早晚先后])|\b(?:day before|day after|before i had|after i |which .* first|compare .* previous|between .* and |order\s+of|chronological|timeline|earliest|latest|first\s+to\s+last|last\s+to\s+first|in\s+order)\b/i;
+  /(?:前一天|后一天|那天之前|那天之后|相比之前|对比之前|两次.*对比|分别.*哪个先|先.*还是先|哪次更|先后顺序|时间顺序|时间线|按时间|最早|最晚|从早到晚|从晚到早|排[个一下]*序|依次|哪[个次件]更[早晚先后]|百分比|占比|平均|增加了多少|涨了多少|差多少|之前是|原本|最初|干了多久|一共.*多久)|\b(?:day before|day after|before i had|after i |which .* first|compare .* previous|between .* and |order\s+of|chronological|timeline|earliest|latest|first\s+to\s+last|last\s+to\s+first|in\s+order|how\s+long\s+(?:have|had|did|was)\s+i|how\s+old\s+was\s+i\s+when|percentage|percent|average|increase|decrease|difference\s+between|higher|lower|compared\s+to|originally|initially|previous|before\s+getting|first,\s*second)\b|\bwho\b.{0,40}\bfirst\b/i;
+
+const TEMPORAL_ANCHOR_RE =
+  /(?:\b(?:\d+|a|an|one|two|three|four|five|six|seven|eight|nine|ten)\s+(?:days?|weeks?|months?)\s+ago\b|\blast\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|week|month|weekend)\b|\b(?:yesterday|day\s+before\s+yesterday)\b|\bon\s+(?:valentine(?:'s)?\s*day|christmas|thanksgiving|new\s+year(?:'s)?|halloween|easter|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b|(?:昨天|前天|上周[一二三四五六日天]?|上个月|上月|\d+\s*(?:天|周|星期|个月)前|(?:一|两|二|三|四|五|六|七|八|九|十)(?:天|周|星期|个月)前))/i;
 
 export interface RecallDiagnostics {
   rawHitCount: number;
@@ -43,16 +48,22 @@ export interface RecallDiagnostics {
   usedRerank: boolean;
 }
 
+/** 检测问句是否携带明确的过去相对/日历时间锚点 */
+export function hasTemporalAnchor(query: string): boolean {
+  return TEMPORAL_ANCHOR_RE.test(String(query || ''));
+}
+
 /**
  * 信号驱动的自适应放缩判断（零额外查询）：
- * 当单轮 Stage 0 被 QA Reranker 0.20 绝对门槛挡空（items=0），但粗排分布呈现出明显的强语义候选或跨会话分散信号时，
- * 自动升级到 Agentic 多步核查，彻底消除手写正则漏判导致的检索断崖，同时保持低相关假前提零多余开销。
+ * 当单轮 Stage 0 被 QA Reranker 0.20 绝对门槛挡空（items=0），但粗排分布呈现出语义候选、多会话分散线索，
+ * 或携带明确过去时间锚点（抽象上位词问句易被单块 Rerank 压低）时，自动升级到 Agentic 多步核查。
  */
-export function shouldEscalateFromStage0(diag?: RecallDiagnostics | null): boolean {
+export function shouldEscalateFromStage0(diag?: RecallDiagnostics | null, query?: string): boolean {
   if (!diag || !diag.usedVector || !diag.usedRerank || diag.rawHitCount === 0) return false;
-  if (diag.maxRerankScore >= 0.10) return true;
-  if (diag.rawTopVecSim >= 0.62 && diag.maxRerankScore >= 0.005) return true;
-  if (diag.strongVecSessions >= 3 && diag.maxRerankScore >= 0.002) return true;
+  if (diag.maxRerankScore >= 0.03) return true;
+  if (diag.rawTopVecSim >= 0.54 && diag.maxRerankScore >= 0.002) return true;
+  if (diag.strongVecSessions >= 2 && diag.maxRerankScore >= 0.001) return true;
+  if (query && hasTemporalAnchor(query) && (diag.rawTopVecSim >= 0.42 || diag.maxRerankScore >= 0.0005)) return true;
   return false;
 }
 
@@ -68,12 +79,24 @@ export function isComplexHistoryQuery(query: string): boolean {
   return AGGREGATION_RE.test(q) || MULTI_HOP_RE.test(q);
 }
 
-/** 零 LLM 中英相对时间窗解析（对起始日期默认给 +7 天宽松缓冲防边界漏召回） */
+const WORD_NUM: Record<string, number> = {
+  a: 1, an: 1, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10,
+  一: 1, 两: 2, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10,
+};
+
+function parseSmallCount(raw: string): number {
+  const s = String(raw || '').trim().toLowerCase();
+  if (/^\d+$/.test(s)) return Number(s);
+  return WORD_NUM[s] || 0;
+}
+
+/** 零 LLM 中英相对时间窗解析（对边界留足缓冲防漏召回，兼容「过去 N 天」与「N 周/月前 / 上周六」等点状锚点） */
 export function parseTemporalWindow(query: string, nowMs = Date.now()): { dateFrom: string; dateTo: string } {
   const q = String(query || '').toLowerCase();
   const dayMs = 86_400_000;
-  let lookbackDays = 0;
+  if (!Number.isFinite(nowMs) || nowMs <= 0) return { dateFrom: '', dateTo: '' };
 
+  let lookbackDays = 0;
   if (/(?:最近|过去|近)(?:两|2)周|\b(?:past|last)\s+(?:two|2)\s+weeks?\b/.test(q)) lookbackDays = 21;
   else if (/(?:上周|最近一周|过去一周|近一周)|\b(?:past|last)\s+week\b/.test(q)) lookbackDays = 14;
   else if (/(?:最近|过去|近)(?:三|3)周|\b(?:past|last)\s+(?:three|3)\s+weeks?\b/.test(q)) lookbackDays = 28;
@@ -91,21 +114,68 @@ export function parseTemporalWindow(query: string, nowMs = Date.now()): { dateFr
   else if (zhMonths) lookbackDays = Math.min(400, Number(zhMonths[1]) * 31 + 7);
   else if (enMonths) lookbackDays = Math.min(400, Number(enMonths[1]) * 31 + 7);
 
-  if (!lookbackDays || !Number.isFinite(nowMs) || nowMs <= 0) return { dateFrom: '', dateTo: '' };
-  return {
-    dateFrom: formatDateYmd(nowMs - lookbackDays * dayMs),
-    dateTo: formatDateYmd(nowMs + 2 * dayMs),
-  };
+  if (lookbackDays > 0) {
+    return {
+      dateFrom: formatDateYmd(nowMs - lookbackDays * dayMs),
+      dateTo: formatDateYmd(nowMs + 2 * dayMs),
+    };
+  }
+
+  // 点状相对时间锚点（如 "two weeks ago" / "a month ago" / "10 days ago" / "last Saturday" / "两周前" / "昨天"）
+  let centerDaysAgo = 0;
+  let padDays = 10;
+  const enAgo = q.match(/\b(\d+|a|an|one|two|three|four|five|six|seven|eight|nine|ten)\s+(days?|weeks?|months?)\s+ago\b/);
+  const zhAgo = q.match(/(\d+|一|两|二|三|四|五|六|七|八|九|十)\s*(天|周|星期|个月)前/);
+  if (enAgo) {
+    const n = parseSmallCount(enAgo[1]);
+    if (n > 0) {
+      if (enAgo[2].startsWith('day')) { centerDaysAgo = n; padDays = 10; }
+      else if (enAgo[2].startsWith('week')) { centerDaysAgo = n * 7; padDays = 10; }
+      else { centerDaysAgo = n * 30; padDays = 18; }
+    }
+  } else if (zhAgo) {
+    const n = parseSmallCount(zhAgo[1]);
+    if (n > 0) {
+      if (zhAgo[2] === '天') { centerDaysAgo = n; padDays = 10; }
+      else if (zhAgo[2] === '周' || zhAgo[2] === '星期') { centerDaysAgo = n * 7; padDays = 10; }
+      else { centerDaysAgo = n * 30; padDays = 18; }
+    }
+  } else if (/\byesterday\b|昨天/.test(q)) {
+    centerDaysAgo = 1;
+    padDays = 7;
+  } else if (/\bday\s+before\s+yesterday\b|前天/.test(q)) {
+    centerDaysAgo = 2;
+    padDays = 7;
+  } else if (/\blast\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|weekend)\b|上周[一二三四五六日天]/.test(q)) {
+    centerDaysAgo = 5;
+    padDays = 10;
+  }
+
+  if (centerDaysAgo > 0) {
+    const fromMs = nowMs - Math.min(420, centerDaysAgo + padDays) * dayMs;
+    const toMs = Math.min(nowMs + 2 * dayMs, nowMs - Math.max(0, centerDaysAgo - padDays) * dayMs + 2 * dayMs);
+    return {
+      dateFrom: formatDateYmd(fromMs),
+      dateTo: formatDateYmd(toMs),
+    };
+  }
+
+  return { dateFrom: '', dateTo: '' };
 }
 
-/** 判断单条候选是否跨过「防假前提误注入」的绝对置信门槛 */
+/** 判断单条候选是否跨过「防假前提误注入」的绝对置信门槛（支持首条严格锚点 + 次级互补底线） */
 function passesRecallGate(
   h: SearchChunkHit,
-  ctx: { usedVector: boolean; usedRerank: boolean; contentTermCount: number; aggregation?: boolean },
+  ctx: { usedVector: boolean; usedRerank: boolean; contentTermCount: number; aggregation?: boolean; anchored?: boolean },
 ): boolean {
   if (ctx.usedRerank) {
     const rr = h.rerankScore ?? 0;
     if (rr >= MIN_RERANK_SCORE) return true;
+    // 首条已过 0.20 确认问题落于真实历史后，放行同问句关联的次级互补会话（如前后状态对比/百分比分母/旧版记录）
+    if (ctx.anchored) {
+      if (rr >= SECONDARY_RERANK_SCORE) return true;
+      if (ctx.usedVector && h.vecSim >= 0.52 && rr >= 0.004) return true;
+    }
     // 37k 实测证明：聚合盘点类问句的局部碎片线索在 QA Reranker 下的绝对分中位数仅 ~0.007（相对排序准确，绝对分偏低），
     // 故对聚合类问句补一条强语义向量底线放行，避免 0.20 一刀切误杀 89% 的跨会话计数证据
     if (ctx.aggregation && ctx.usedVector && h.vecSim >= 0.48 && rr >= 0.0005) return true;
@@ -130,21 +200,80 @@ function passesRecallGate(
   return h.lexCoverage >= 0.25;
 }
 
-/** 懒加载同消息相邻分块（[idx-1, idx+1]）并附带跨节点「问答对」上下文（user ↔ paired assistant） */
+/** 在超长节点内围绕命中片段居中截取窗口（保留前 40% + 后 60%），避免无脑截掉后半段列表/答案 */
+function sliceCenteredAround(fullText: string, hitContent: string, budget: number): string {
+  if (fullText.length <= budget) return fullText;
+  const probe = hitContent.slice(0, Math.min(80, hitContent.length)).trim();
+  let anchor = probe.length >= 12 ? fullText.indexOf(probe) : -1;
+  if (anchor < 0 && probe.length >= 24) {
+    anchor = fullText.indexOf(probe.slice(0, 24));
+  }
+  if (anchor < 0) {
+    return `${fullText.slice(0, Math.max(40, budget - 1))}…`;
+  }
+  const beforeLen = Math.floor(budget * 0.4);
+  let start = Math.max(0, anchor - beforeLen);
+  let end = Math.min(fullText.length, start + budget);
+  if (end - start < budget && start > 0) {
+    start = Math.max(0, end - budget);
+  }
+  const prefix = start > 0 ? '…' : '';
+  const suffix = end < fullText.length ? '…' : '';
+  return `${prefix}${fullText.slice(start, end).trim()}${suffix}`;
+}
+
+/** 高保真原文还原：优先从会话树直取完整命中节点 + 配对问答对（user ↔ paired assistant），无会话树时回退 [idx-1, idx+1] 邻块拼接 */
 function stitchAdjacentChunks(hit: SearchChunkHit, maxTotalChars: number): string {
   const base = String(hit.content || '').trim();
-  if (hit.kind !== 'message' || !hit.nodeId || maxTotalChars <= base.length + 60) {
+  if (hit.kind !== 'message' || !hit.nodeId || maxTotalChars <= base.length + 40) {
     return base;
   }
 
+  // 1. 优先从会话树加载完整原文节点（现代百万窗口下避免 500 字切块腰斩长列表/详答）
+  const sess = getSession(hit.sessionId);
+  if (sess) {
+    const nodes = pathOf(sess);
+    const nodeIdx = nodes.findIndex((n) => n.id === hit.nodeId);
+    if (nodeIdx >= 0) {
+      const fullText = String(nodes[nodeIdx].content || '').trim() || base;
+      const role = hit.role || nodes[nodeIdx].role;
+      if (role === 'user') {
+        const replyNode = nodes[nodeIdx + 1];
+        const replyText = replyNode && replyNode.role === 'assistant' ? String(replyNode.content || '').trim() : '';
+        const reserveReply = replyText ? Math.min(replyText.length + 14, 3500, Math.floor(maxTotalChars * 0.65)) : 0;
+        const primaryBudget = Math.max(800, maxTotalChars - reserveReply);
+        let stitched = sliceCenteredAround(fullText, base, primaryBudget);
+        const replyRoom = Math.min(3500, maxTotalChars - stitched.length - 12);
+        if (replyText && replyRoom >= 80) {
+          const clippedReply = replyText.length > replyRoom ? `${replyText.slice(0, replyRoom - 1)}…` : replyText;
+          stitched = `${stitched}\n[助手回复] ${clippedReply}`;
+        }
+        return stitched;
+      }
+      if (role === 'assistant') {
+        const askNode = nodes[nodeIdx - 1];
+        const askText = askNode && askNode.role === 'user' ? String(askNode.content || '').trim() : '';
+        const reserveAsk = askText ? Math.min(askText.length + 18, 900, Math.floor(maxTotalChars * 0.25)) : 0;
+        const primaryBudget = Math.max(800, maxTotalChars - reserveAsk);
+        let stitched = sliceCenteredAround(fullText, base, primaryBudget);
+        const askRoom = Math.min(900, maxTotalChars - stitched.length - 18);
+        if (askText && askRoom >= 40) {
+          const clippedAsk = askText.length > askRoom ? `${askText.slice(0, askRoom - 1)}…` : askText;
+          stitched = `[用户提问] ${clippedAsk}\n[助手回复] ${stitched}`;
+        }
+        return stitched;
+      }
+      return sliceCenteredAround(fullText, base, maxTotalChars);
+    }
+  }
+
+  // 2. 兜底路径（如仅构造 searchChunks 行的单元测试）：拼补 [chunkIndex-1, chunkIndex+1] 邻块
   const db = getDb();
   const prevIdx = hit.chunkIndex - 1;
   const nextIdx = hit.chunkIndex + 1;
   let neighbors: Array<{ chunkIndex: number; content: string }> = [];
 
   if (db.kind === 'sqlite' && db.queryRaw) {
-    // 刻意不在 WHERE 中写 kind = 'message'：避免无 ANALYZE 统计的 SQLite 误选低基数索引 searchChunks_kind 触发全表扫描，
-    // 强制走 searchChunks_nodeId 索引并在内存中过滤最多 2 条邻块
     const rows = db.queryRaw(
       `SELECT chunkIndex, kind, content FROM searchChunks
        WHERE nodeId = ? AND chunkIndex IN (?, ?)`,
@@ -164,12 +293,18 @@ function stitchAdjacentChunks(hit: SearchChunkHit, maxTotalChars: number): strin
   }
 
   let stitched = base;
-  const nextChunk = neighbors.find((n) => n.chunkIndex === nextIdx)?.content.trim();
-  if (nextChunk) {
-    // 优先向后延展（触发条件常在块尾，结论/步骤在下一块开头）
+  const prevChunk = neighbors.find((n) => n.chunkIndex === prevIdx)?.content.trim();
+  if (prevChunk) {
     const room = Math.min(320, maxTotalChars - stitched.length - 2);
     if (room > 40) {
-      // 去掉重叠加接的头部重复片段（最长查 80 字）
+      const ext = prevChunk.length > room ? `…${prevChunk.slice(-(room - 1))}` : prevChunk;
+      stitched = `${ext}\n${stitched}`;
+    }
+  }
+  const nextChunk = neighbors.find((n) => n.chunkIndex === nextIdx)?.content.trim();
+  if (nextChunk) {
+    const room = Math.min(600, maxTotalChars - stitched.length - 2);
+    if (room > 40) {
       let cleanedNext = nextChunk;
       const probeLen = Math.min(40, stitched.length, cleanedNext.length);
       if (probeLen >= 12) {
@@ -183,33 +318,6 @@ function stitchAdjacentChunks(hit: SearchChunkHit, maxTotalChars: number): strin
       if (cleanedNext) {
         const ext = cleanedNext.length > room ? `${cleanedNext.slice(0, room - 1)}…` : cleanedNext;
         stitched = `${stitched}\n${ext}`;
-      }
-    }
-  }
-
-  // 跨节点问答对拼补：真实人机对话以 user → assistant 成对展开，
-  // 命中提问节点时补紧邻助手回复（防“只看见当年提问却丢失答案”），命中助手回复时补触发它的提问前提
-  const sess = getSession(hit.sessionId);
-  if (sess) {
-    const nodes = pathOf(sess);
-    const nodeIdx = nodes.findIndex((n) => n.id === hit.nodeId);
-    if (nodeIdx >= 0) {
-      if (hit.role === 'user') {
-        const replyNode = nodes[nodeIdx + 1];
-        const replyText = replyNode && replyNode.role === 'assistant' ? String(replyNode.content || '').trim() : '';
-        const room = maxTotalChars - stitched.length - 10;
-        if (replyText && room >= 80) {
-          const clippedReply = replyText.length > room ? `${replyText.slice(0, room - 1)}…` : replyText;
-          stitched = `${stitched}\n[助手回复] ${clippedReply}`;
-        }
-      } else if (hit.role === 'assistant') {
-        const askNode = nodes[nodeIdx - 1];
-        const askText = askNode && askNode.role === 'user' ? String(askNode.content || '').trim() : '';
-        const askBudget = Math.min(240, Math.floor(maxTotalChars * 0.28), maxTotalChars - stitched.length - 16);
-        if (askText && askBudget >= 40) {
-          const clippedAsk = askText.length > askBudget ? `${askText.slice(0, askBudget - 1)}…` : askText;
-          stitched = `[用户提问] ${clippedAsk}\n[助手回复] ${stitched}`;
-        }
       }
     }
   }
@@ -239,6 +347,7 @@ function buildRecallDiagnostics(res: Awaited<ReturnType<typeof hybridSearchChunk
 export async function recallCrossSessionMemory(opts: {
   query: string;
   excludeSessionId?: string | null;
+  allowedSessionIds?: ReadonlySet<string> | null;
   limit?: number;
   maxChars?: number;
   useRerank?: boolean;
@@ -251,9 +360,9 @@ export async function recallCrossSessionMemory(opts: {
 
   const aggregation = isAggregationQuery(q);
   const defaultLim = aggregation ? AGGREGATION_LIMIT : DEFAULT_LIMIT;
-  const limit = Math.max(1, Math.min(10, opts.limit || defaultLim));
+  const limit = Math.max(1, Math.min(12, opts.limit || defaultLim));
   const defaultMaxChars = aggregation ? AGGREGATION_MAX_CHARS : DEFAULT_MAX_CHARS;
-  const maxChars = Math.max(400, Math.min(5400, opts.maxChars || defaultMaxChars));
+  const maxChars = Math.max(400, Math.min(20_000, opts.maxChars || defaultMaxChars));
 
   const autoWindow = !opts.dateFrom && !opts.dateTo ? parseTemporalWindow(q, opts.nowMs) : { dateFrom: '', dateTo: '' };
   const dateFrom = opts.dateFrom || autoWindow.dateFrom || null;
@@ -263,6 +372,7 @@ export async function recallCrossSessionMemory(opts: {
     hybridSearchChunks(q, {
       limit: Math.max(limit * 5, 24),
       excludeSessionId: opts.excludeSessionId || null,
+      allowedSessionIds: opts.allowedSessionIds || null,
       useRerank: opts.useRerank,
       dateFrom: df,
       dateTo: dt,
@@ -278,6 +388,7 @@ export async function recallCrossSessionMemory(opts: {
         usedRerank: res.usedRerank,
         contentTermCount: res.contentTermCount,
         aggregation,
+        anchored: out.length > 0,
       })) continue;
 
       if (seenSessions.has(h.sessionId)) {
@@ -385,12 +496,12 @@ export async function recallCrossSessionMemory(opts: {
         const ib = b.nodeId ? (orderMap.get(b.nodeId) ?? 0) : 0;
         return ia - ib;
       });
-      const halfBudget = Math.min(Math.floor((room - 8) / 2), 900);
+      const halfBudget = Math.min(Math.floor((room - 8) / 2), 2400);
       const p1 = stitchAdjacentChunks(pair[0], halfBudget).trim();
-      const p2 = stitchAdjacentChunks(pair[1], Math.min(room - p1.length - 6, 950)).trim();
+      const p2 = stitchAdjacentChunks(pair[1], Math.min(room - p1.length - 6, 2400)).trim();
       body = [p1, p2].filter(Boolean).join('\n---\n');
     } else {
-      body = String(stitchAdjacentChunks(hit, Math.min(room, 1200)) || item.snippet || '').trim();
+      body = String(stitchAdjacentChunks(hit, Math.min(room, 4500)) || item.snippet || '').trim();
     }
 
     const clipped = body.length > room ? `${body.slice(0, room - 1)}…` : body;

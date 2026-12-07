@@ -18,9 +18,9 @@ import { formatDateYmd } from './tokenizer.js';
 import { recordUsage } from './usage.js';
 import type { RecallItem, RecallTraceStep } from './types.js';
 
-const MAX_ROUNDS = 3;
-const MAX_TOOL_CALLS = 8;
-const TOTAL_TIMEOUT_MS = 16_000;
+const MAX_ROUNDS = 4;
+const MAX_TOOL_CALLS = 10;
+const TOTAL_TIMEOUT_MS = 24_000;
 
 function agenticRecallModel(): string {
   return (process.env.AGENTIC_RECALL_MODEL || 'deepseek-flash').trim() || 'deepseek-flash';
@@ -142,10 +142,45 @@ function buildRecallItemFromHit(h: SearchChunkHit): RecallItem {
   };
 }
 
+/** 从会话树提取高保真节点 + 配对轮次原文（避免 400 字切块腰斩关键计数或回复细节） */
+function extractRichTurnText(sessionId: string, nodeId: string | null | undefined, fallbackContent: string, maxChars = 2200): string {
+  const fb = String(fallbackContent || '').trim();
+  if (!nodeId) return fb.slice(0, maxChars);
+  const sess = getSession(sessionId);
+  if (!sess) return fb.slice(0, maxChars);
+  const nodes = pathOf(sess);
+  const idx = nodes.findIndex((n) => n.id === nodeId);
+  if (idx < 0) return fb.slice(0, maxChars);
+  const cur = nodes[idx];
+  const curText = String(cur.content || '').trim() || fb;
+  const parts: string[] = [];
+  if (cur.role === 'user') {
+    parts.push(`[用户] ${curText.slice(0, Math.min(curText.length, Math.floor(maxChars * 0.65)))}`);
+    const next = nodes[idx + 1];
+    if (next && next.role === 'assistant') {
+      const rem = maxChars - parts[0].length - 12;
+      const rt = String(next.content || '').trim();
+      if (rt && rem >= 80) parts.push(`[助手] ${rt.slice(0, rem)}`);
+    }
+  } else if (cur.role === 'assistant') {
+    const prev = nodes[idx - 1];
+    if (prev && prev.role === 'user') {
+      const pt = String(prev.content || '').trim();
+      if (pt) parts.push(`[用户] ${pt.slice(0, Math.min(pt.length, 500))}`);
+    }
+    const rem = maxChars - parts.join('\n').length - 12;
+    if (rem >= 80) parts.push(`[助手] ${curText.slice(0, rem)}`);
+  } else {
+    parts.push(curText.slice(0, maxChars));
+  }
+  return parts.join('\n').slice(0, maxChars);
+}
+
 /** 运行流前多步历史检索子循环（失败或超时自动返回 null 供调用方无缝降级单轮召回） */
 export async function runAgenticRecall(opts: {
   query: string;
   excludeSessionId?: string | null;
+  allowedSessionIds?: ReadonlySet<string> | null;
   nowMs?: number;
   maxRounds?: number;
   maxToolCalls?: number;
@@ -158,11 +193,12 @@ export async function runAgenticRecall(opts: {
   const q = String(opts.query || '').trim();
   if (q.length < 2) return null;
 
-  const maxRounds = Math.max(1, Math.min(4, opts.maxRounds ?? MAX_ROUNDS));
-  const maxCalls = Math.max(1, Math.min(10, opts.maxToolCalls ?? MAX_TOOL_CALLS));
-  const timeoutMs = Math.max(2000, Math.min(25_000, opts.timeoutMs ?? TOTAL_TIMEOUT_MS));
+  const maxRounds = Math.max(1, Math.min(5, opts.maxRounds ?? MAX_ROUNDS));
+  const maxCalls = Math.max(1, Math.min(12, opts.maxToolCalls ?? MAX_TOOL_CALLS));
+  const timeoutMs = Math.max(2000, Math.min(35_000, opts.timeoutMs ?? TOTAL_TIMEOUT_MS));
   const todayYmd = formatDateYmd(opts.nowMs || Date.now());
   const excludeSid = opts.excludeSessionId || null;
+  const allowedSessions = opts.allowedSessionIds && opts.allowedSessionIds.size ? opts.allowedSessionIds : null;
 
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), timeoutMs);
@@ -262,6 +298,7 @@ export async function runAgenticRecall(opts: {
           let res = await hybridSearchChunks(subQ, {
             limit: lim * 2,
             excludeSessionId: excludeSid,
+            allowedSessionIds: allowedSessions,
             dateFrom: df,
             dateTo: dt,
             role: roleFilter,
@@ -272,6 +309,7 @@ export async function runAgenticRecall(opts: {
             const broad = await hybridSearchChunks(subQ, {
               limit: lim * 2,
               excludeSessionId: excludeSid,
+              allowedSessionIds: allowedSessions,
               dateFrom: df,
               dateTo: dt,
               role: null,
@@ -289,12 +327,76 @@ export async function runAgenticRecall(opts: {
             if (seenLocalSess.has(h.sessionId)) continue;
             seenLocalSess.add(h.sessionId);
             const dateStr = h.sourceDate || formatDateYmd(h.sourceCreatedAt || h.updatedAt) || '未知日期';
-            const cleanBody = String(h.content || '').replace(/\s+/g, ' ').trim().slice(0, 260);
+            const cleanBody = String(h.content || '').replace(/\s+/g, ' ').trim().slice(0, 520);
             sessLines.push(`${sessLines.length + 1}. [sessionId=${h.sessionId} | ${dateStr} | 《${h.sessionTitle}》] ${cleanBody}`);
+            const richContent = extractRichTurnText(h.sessionId, h.nodeId, h.content, 2200);
             if (!collectedBySession.has(h.sessionId) || h.score > collectedBySession.get(h.sessionId)!.item.score) {
-              collectedBySession.set(h.sessionId, { item: buildRecallItemFromHit(h), content: h.content });
+              collectedBySession.set(h.sessionId, { item: buildRecallItemFromHit(h), content: richContent });
             }
             if (sessLines.length >= lim) break;
+          }
+
+          // 日期窗兜底列举：若指定了 dateFrom/dateTo 但语义/词法命中不足 3 条（如抽象上位词问「两周前的体育活动」），
+          // 直接按时间窗列出候选会话供子代理检视，彻底消除日期锚定抽象问句的漏检
+          if ((df || dt) && sessLines.length < 3) {
+            const minYmd = df || '0000-01-01';
+            const maxYmd = dt || '9999-12-31';
+            const candidateIds = allowedSessions
+              ? [...allowedSessions]
+              : listSessionHeads().map((h) => h.id);
+            const windowMatches: Array<{ sid: string; title: string; dateStr: string; firstNodeId: string; preview: string; rich: string }> = [];
+            for (const sid of candidateIds) {
+              if (!sid || sid === excludeSid || seenLocalSess.has(sid)) continue;
+              const sess = getSession(sid);
+              if (!sess) continue;
+              const nodes = pathOf(sess);
+              if (!nodes.length) continue;
+              const hitNode = nodes.find((n) => {
+                const ymd = formatDateYmd(n.createdAt || sess.updatedAt);
+                return ymd && ymd >= minYmd && ymd <= maxYmd;
+              });
+              if (!hitNode) continue;
+              const userNodes = nodes.filter((n) => n.role === 'user' && String(n.content || '').trim());
+              const anchorNode = userNodes[0] || hitNode;
+              const dateStr = formatDateYmd(anchorNode.createdAt || hitNode.createdAt || sess.updatedAt);
+              const preview = userNodes.slice(0, 2).map((n) => String(n.content || '').replace(/\s+/g, ' ').trim().slice(0, 240)).join(' / ').slice(0, 440)
+                || String(hitNode.content || '').replace(/\s+/g, ' ').trim().slice(0, 400);
+              const rich = nodes
+                .filter((n) => n.role === 'user' || nodes.length <= 6)
+                .map((n, idx) => `[#${idx + 1} ${n.role === 'user' ? '用户' : '助手'} ${formatDateYmd(n.createdAt || sess.updatedAt)}] ${String(n.content || '').replace(/\s+/g, ' ').trim().slice(0, 600)}`)
+                .join('\n')
+                .slice(0, 2200);
+              windowMatches.push({
+                sid,
+                title: sess.title || '新对话',
+                dateStr,
+                firstNodeId: anchorNode.id,
+                preview,
+                rich,
+              });
+            }
+            windowMatches.sort((a, b) => a.dateStr.localeCompare(b.dateStr));
+            for (const m of windowMatches) {
+              if (sessLines.length >= lim) break;
+              seenLocalSess.add(m.sid);
+              sessLines.push(`${sessLines.length + 1}. [sessionId=${m.sid} | ${m.dateStr} | 《${m.title}》] ${m.preview}`);
+              if (!collectedBySession.has(m.sid)) {
+                collectedBySession.set(m.sid, {
+                  item: {
+                    chunkId: `${m.sid}:${m.firstNodeId}:0`,
+                    sessionId: m.sid,
+                    sessionTitle: m.title,
+                    nodeId: m.firstNodeId,
+                    kind: 'message',
+                    snippet: m.preview.slice(0, 88),
+                    score: 0.5,
+                    matchType: 'hybrid',
+                    sourceDate: m.dateStr || undefined,
+                  },
+                  content: m.rich || m.preview,
+                });
+              }
+            }
           }
 
           const step: RecallTraceStep = {
@@ -319,22 +421,26 @@ export async function runAgenticRecall(opts: {
           let outText = '（会话不存在或不可访问）';
           let hitCount = 0;
 
-          if (targetSid && targetSid !== excludeSid) {
+          if (targetSid && targetSid !== excludeSid && (!allowedSessions || allowedSessions.has(targetSid))) {
             const sess = getSession(targetSid);
             if (sess) {
               const nodes = pathOf(sess);
               const lines: string[] = [];
               let chars = 0;
-              // 优先输出 user 轮次，或命中 focus 关键词的助手轮次
+              // 优先输出全部 user 轮次、命中 focus 的助手轮次、短助手回复或短会话全文
               for (let ni = 0; ni < nodes.length; ni += 1) {
                 const n = nodes[ni];
                 const raw = String(n.content || '').replace(/\s+/g, ' ').trim();
                 if (!raw) continue;
-                const keep = n.role === 'user' || (focus && raw.toLowerCase().includes(focus)) || nodes.length <= 6;
+                const keep =
+                  n.role === 'user' ||
+                  (focus && raw.toLowerCase().includes(focus)) ||
+                  nodes.length <= 10 ||
+                  (n.role === 'assistant' && raw.length <= 800);
                 if (!keep) continue;
                 const d = formatDateYmd(n.createdAt || sess.updatedAt);
-                const piece = `[#${ni + 1} ${n.role === 'user' ? '用户' : '助手'}${d ? ` ${d}` : ''}] ${raw.slice(0, 420)}`;
-                if (chars + piece.length > 2200 && lines.length > 0) break;
+                const piece = `[#${ni + 1} ${n.role === 'user' ? '用户' : '助手'}${d ? ` ${d}` : ''}] ${raw.slice(0, 1400)}`;
+                if (chars + piece.length > 6500 && lines.length > 0) break;
                 lines.push(piece);
                 chars += piece.length;
               }
@@ -343,7 +449,7 @@ export async function runAgenticRecall(opts: {
               if (collectedBySession.has(sess.id)) {
                 const prev = collectedBySession.get(sess.id)!;
                 prev.item.score = Math.max(prev.item.score, 1.5);
-                prev.content = lines.join('\n').slice(0, 600);
+                prev.content = lines.join('\n').slice(0, 3600);
               } else if (nodes.length) {
                 const firstUser = nodes.find((n) => n.role === 'user') || nodes[0];
                 const d = formatDateYmd(firstUser.createdAt || sess.updatedAt);
@@ -359,7 +465,7 @@ export async function runAgenticRecall(opts: {
                     matchType: 'hybrid',
                     sourceDate: d || undefined,
                   },
-                  content: lines.join('\n').slice(0, 600),
+                  content: lines.join('\n').slice(0, 3600),
                 });
               }
             }
@@ -387,24 +493,24 @@ export async function runAgenticRecall(opts: {
 
     const items = [...collectedBySession.values()]
       .sort((a, b) => (b.item.score - a.item.score))
-      .slice(0, 10)
+      .slice(0, 12)
       .map((x) => x.item);
 
-    // 组装干净的跨会话深度证据提示块（摘要 + 精选原文片段，严控总长 ≤ 3600 字）
+    // 组装高保真跨会话深度证据提示块（核查摘要 + 宽预算原始轮次核对，适配百万窗口）
     const lines: string[] = [
       '【跨会话深度检索证据】系统已通过多步历史检索收集以下高相关历史片段（每条均标明真实记录日期；若不同日期存在变更请以较新日期为准；同一事件被多次提及请勿重复计数；若证据仍不足以确认，请如实说明）：',
     ];
     if (summary) {
-      lines.push(`\n## 检索核查摘要\n${summary.slice(0, 900)}`);
+      lines.push(`\n## 检索核查摘要\n${summary.slice(0, 2200)}`);
     }
     lines.push('\n## 原始历史片段核对');
-    let budget = 2600;
+    let budget = 14_000;
     for (let i = 0; i < items.length; i += 1) {
       const it = items[i];
       const entry = collectedBySession.get(it.sessionId);
       const dateTag = it.sourceDate ? `[${it.sourceDate}] ` : '';
       const head = `\n[证据${i + 1} · ${dateTag}《${it.sessionTitle}》]\n`;
-      const body = String(entry?.content || it.snippet || '').trim().slice(0, 460);
+      const body = String(entry?.content || it.snippet || '').trim().slice(0, 2400);
       if (head.length + body.length > budget && i > 0) break;
       lines.push(head + body);
       budget -= head.length + body.length;

@@ -11,7 +11,7 @@
 import { getConfig, sameOriginUrl } from './config.js';
 import { errorMessage, isAbortError } from './errors.js';
 
-const DEFAULT_TIMEOUT_MS = 8_000;
+const DEFAULT_TIMEOUT_MS = 12_000;
 
 export interface RerankConfig {
   baseUrl: string;
@@ -90,21 +90,21 @@ async function callRerankRaw(
     const bodyText = JSON.stringify(body);
     const deadline = Date.now() + timeoutMs;
 
-    // 对免费档/网关偶发 429/502/503/504 在剩余超时预算内做 1 次短退避重试
+    // 对免费档/网关偶发 429/502/503/504 在剩余超时预算内做最多 2 次退避重试
     let res: Response | null = null;
-    for (let attempt = 0; attempt < 2; attempt += 1) {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
       res = await fetch(endpoint, {
         method: 'POST',
         signal: ctl.signal,
         headers,
         body: bodyText,
       });
-      if (res.ok || attempt === 1) break;
+      if (res.ok || attempt === 2) break;
       if (res.status !== 429 && res.status !== 502 && res.status !== 503 && res.status !== 504) break;
       const retryAfterSec = Number(res.headers.get('retry-after') || 0);
       const delayMs = Number.isFinite(retryAfterSec) && retryAfterSec > 0
-        ? Math.min(2000, Math.round(retryAfterSec * 1000))
-        : 450;
+        ? Math.min(2500, Math.round(retryAfterSec * 1000))
+        : (attempt === 0 ? 450 : 1200);
       if (Date.now() + delayMs + 1500 >= deadline) break;
       await new Promise((r) => setTimeout(r, delayMs));
       if (ctl.signal.aborted) break;

@@ -264,7 +264,7 @@ export function deleteProfileFact(id: string): boolean {
 }
 
 /** 将命中的画像卡片格式化为稳定的独立提示块 */
-export function formatProfileFactsForPrompt(items: ProfileRecallItem[], maxChars = 900): string {
+export function formatProfileFactsForPrompt(items: ProfileRecallItem[], maxChars = 1800): string {
   if (!items.length) return '';
   const header = '【用户长期画像与偏好】以下是用户跨会话沉淀的长期设备、偏好、习惯与硬性约束（若与当前对话的最新要求冲突，一律以当前对话为准）：';
   const lines = [header];
@@ -288,10 +288,17 @@ export function formatProfileFactsForPrompt(items: ProfileRecallItem[], maxChars
  */
 export async function matchProfileFacts(
   query: string,
-  opts?: { limit?: number; minSim?: number; includePinned?: boolean },
+  opts?: { limit?: number; minSim?: number; includePinned?: boolean; allowedSessionIds?: ReadonlySet<string> | null },
 ): Promise<{ items: ProfileRecallItem[]; promptBlock: string }> {
   const db = getDb();
-  const rows = ((db.all('userProfileFacts') as StoredProfileRow[]) || []).filter((r) => r && r.fact);
+  const allowedSessions = opts?.allowedSessionIds && opts.allowedSessionIds.size ? opts.allowedSessionIds : null;
+  const rows = ((db.all('userProfileFacts') as StoredProfileRow[]) || []).filter((r) => {
+    if (!r || !r.fact) return false;
+    if (allowedSessions && !(r.pinned === true || r.pinned === 1)) {
+      return !!r.sourceSessionId && allowedSessions.has(r.sourceSessionId);
+    }
+    return true;
+  });
   if (!rows.length) return { items: [], promptBlock: '' };
 
   const limit = Math.max(1, Math.min(10, opts?.limit ?? 5));
@@ -330,7 +337,13 @@ export async function matchProfileFacts(
       if (candidates.some((r) => r.vecModel !== modelKey || !r.vec)) {
         await syncProfileFactVectors(candidates.filter((r) => r.vecModel !== modelKey || !r.vec).map((r) => r.id));
       }
-      const freshRows = ((db.all('userProfileFacts') as StoredProfileRow[]) || []).filter((r) => !pickedIds.has(r.id) && r.fact);
+      const freshRows = ((db.all('userProfileFacts') as StoredProfileRow[]) || []).filter((r) => {
+        if (!r || !r.fact || pickedIds.has(r.id)) return false;
+        if (allowedSessions && !(r.pinned === true || r.pinned === 1)) {
+          return !!r.sourceSessionId && allowedSessions.has(r.sourceSessionId);
+        }
+        return true;
+      });
       const qVec = await getQueryVector(q);
       if (qVec) {
         const qQ = quantizeInt8(qVec);

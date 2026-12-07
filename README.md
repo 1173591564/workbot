@@ -78,8 +78,11 @@ flowchart LR
 ### 4. 长期记忆、SQLite 混合检索与 Token 治理（[docs/features/MEMORY-RAG.md](docs/features/MEMORY-RAG.md)）
 - **Token 用量账本与 1M 上下文水位计**（`lib/usage.ts`、`lib/token-budget.ts`）：全通道采集快速、深度、工作台编译、动作与压缩消耗，精确统计 DeepSeek 前缀缓存命中率与参考费用；底栏常驻上下文水位条，点击展开「Token 用量与上下文」统计面板。
 - **结构化工作记忆与非破坏性压缩**（`lib/memory.ts`、`lib/memory-compactor.ts`）：将较早历史提炼为 7 维结构化状态（目标 / 约束 / 事实 / 排除项 / 待决 / 脉络 / 用户置顶永久指令），原消息完整保留；右侧面板「工作记忆」支持随时增删改与一键压缩（含 `/compact` 指令），默认 256K 自动压缩（设置页可切 `128K / 256K / 512K / 关闭`）。
-- **SQLite FTS5 + Int8 向量池 + 可选 Reranker 混合检索**（`lib/tokenizer.ts`、`lib/search.ts`、`lib/vector-slab.ts`、`lib/reranker.ts`）：两阶段 CJK Bigram+Unigram+ASCII 分词与 Markdown 章节感知分块（单消息支持 128 块 ≈ 6 万字）驱动 SQLite FTS5（File 引擎同构内存 BM25）；可选接入 OpenAI 兼容 Embedding（对称 Int8 常驻连续内存池，万块查询 p50 ~5ms）与可选 Cross-Encoder Reranker（侧栏搜索 + 跨会话 RAG 共用精排，同域名留空自动复用 Embedding Key）。
-- **跨会话主动 RAG 召回与双轨评测**（`lib/rag-recall.ts`、`scripts/eval-memory-rag.mjs`、`scripts/eval-public-bench.mjs`）：输入框默认关闭「跨会话召回」开关，按需点亮后检索他话正文与工作记忆，强制标注精确 `[YYYY-MM-DD]` 日期并自动拼接相邻分块，附可折叠透明引用条（支持 `npm run eval:memory` 压力回归与 `npm run eval:public` LongMemEval / MIRACL-zh 公榜评测）。
+- **SQLite FTS5 + Int8 向量池 + 可选 Reranker 混合检索**（`lib/tokenizer.ts`、`lib/search.ts`、`lib/vector-slab.ts`、`lib/reranker.ts`）：两阶段 CJK Bigram+Unigram+ASCII 分词与 Markdown 章节感知分块（单消息支持 128 块 ≈ 6 万字）驱动 SQLite FTS5（File 引擎同构内存 BM25）；可选接入 OpenAI 兼容 Embedding（对称 Int8 常驻连续内存池 + 无锁 `allowedSessionIds` 作用域过滤，10 万篇 `DuRetrieval` FTS5 p50 `54ms` / Hybrid `R@5 93.9%` / `R@10 96.1%`）与可选 Cross-Encoder Reranker（侧栏搜索 + 跨会话 RAG 共用精排，同域名留空自动复用 Embedding Key）。
+- **Retrieval v3.2 跨会话记忆三层架构与双公榜实证**（`lib/rag-recall.ts`、`lib/user-profile.ts`、`lib/agentic-recall.ts`、`scripts/eval-memory-rag.mjs`、`scripts/eval-public-bench.mjs`）：
+  - **独立长期用户画像**（`userProfileFacts`）：仅读用户发言异步提炼并增量覆写，支持置顶零篡改保护，独立 Int8 检索不混入聊天大池；
+  - **高保真 Stage 0 召回 + 信号驱动 Stage 2 Agentic Recall**：从会话树直取完整命中消息与跨节点问答对（`user ↔ assistant`），采用「首条 `0.20` 严格锚点 + 次级互补放行」、相对时间窗解析与日期窗兜底列举；复杂盘点/多跳/信号存疑时自动启动流前多步检索子代理并推送透明 `recall_trace`；
+  - **全量公榜实测**：ICLR 2025 `LongMemEval_S` 全 500 题（100% 真实生产路由，`deepseek-flash`）非思考端到端达 **`85.6%`**（盲测 465 题 `86.5%`）、高强度思考（`high`）达 **`88.2%`**（盲测 465 题 **`89.0%`**，诚实拒答 `96.7%`）。
 
 ### 5. 多端同步、持久化与可观测性
 - **统一鉴权**：全部 `/api/*` 接口校验 `Authorization: Bearer <token>`（优先读取 `AUTH_TOKEN`，否则首次启动生成至 `data/auth-token`）。
