@@ -72,10 +72,10 @@ flowchart LR
 - **多轮可交互面板**：模型可在回复末尾输出 `surface` 代码块，渲染为由可信组件（布局、展示、表格、输入控件、按钮、受限脚本岛）构成的任务工作台；用户可在面板内完成「编辑草稿 → 触发动作 → 接收局部补丁」闭环，无需反复切回聊天输入框。
 - **草稿持久化与三方合并**：未提交表单值存于浏览器 `localStorage`（`public/surface-drafts.ts`），刷新或断线重连不丢失；服务端与本地并发修改同一字段时触发显式冲突提示，由用户决策保留版本。
 - **动作排队与幂等恢复**：工作台动作与深度对话共享执行锁（忙时返回 `202` 自动排队，过期/归档返回 `409` 与最新快照），按 `eventId` 去重；服务异常重启时，未决动作统一标记为「待核实」，绝不盲目重放。
-- **默认安全边界**：默认按 `Script.reads ∪ edits` 最小路径切片下发数据，脚本自触发动作需经用户确认条点选「允许执行」后转发（设计详见 [docs/WORKBENCH-SANDBOX.md](docs/WORKBENCH-SANDBOX.md)）；设置 `WORKBENCH=0` 可整体降级为一次性 `html-form`。
-- **移动端与无障碍打磨**：小屏与横屏自适应断点、工作台抽屉输入法键盘避让，以及动作锁释放后的控件/选项焦点自动还原。
+- **默认安全边界**：默认按 `Script.reads ∪ edits` 最小路径切片下发数据，脚本自触发动作需经用户确认条点选「允许执行」后转发（设计详见 [docs/architecture/WORKBENCH-SANDBOX.md](docs/architecture/WORKBENCH-SANDBOX.md)）；设置 `WORKBENCH=0` 可整体降级为一次性 `html-form`。
+- **移动端与无障碍打磨**：小屏与横屏自适应断点、单行横向滑动工具胶囊（动态双侧渐隐）、工作台/记忆抽屉软键盘避让、纸墨自研轻确认弹窗与 `/` 斜杠快捷指令浮层，以及动作锁释放后的控件/选项焦点自动还原。
 
-### 4. 长期记忆、SQLite 混合检索与 Token 治理（[docs/MEMORY-RAG.md](docs/MEMORY-RAG.md)）
+### 4. 长期记忆、SQLite 混合检索与 Token 治理（[docs/features/MEMORY-RAG.md](docs/features/MEMORY-RAG.md)）
 - **Token 用量账本与 1M 上下文水位计**（`lib/usage.ts`、`lib/token-budget.ts`）：全通道采集快速、深度、工作台编译、动作与压缩消耗，精确统计 DeepSeek 前缀缓存命中率与参考费用；底栏常驻上下文水位条，点击展开「Token 用量与上下文」统计面板。
 - **结构化工作记忆与非破坏性压缩**（`lib/memory.ts`、`lib/memory-compactor.ts`）：将较早历史提炼为 7 维结构化状态（目标 / 约束 / 事实 / 排除项 / 待决 / 脉络 / 用户置顶永久指令），原消息完整保留；右侧面板「工作记忆」支持随时增删改与一键压缩（含 `/compact` 指令），默认 256K 自动压缩（设置页可切 `128K / 256K / 512K / 关闭`）。
 - **SQLite FTS5 + Embedding + RRF 混合检索**（`lib/tokenizer.ts`、`lib/search.ts`、`lib/embeddings.ts`）：零依赖 CJK Bigram+Unigram+ASCII 分词驱动 SQLite FTS5（File 引擎同构内存 BM25），开箱支持 1–2 字中文短词与中英混排，可选接入任意 OpenAI 兼容 Embedding 升级为神经向量 + RRF 融合；侧栏支持 `<mark>` 高亮与点击直达原消息。
@@ -286,7 +286,7 @@ public/
 android-app/                  Android WebView 原生壳工程
   app/src/main/assets/www/migrate.html      旧版离线记录一次性迁移与跳转入口
   app/src/main/java/com/arena/deepseekchat/ MainActivity / NativeBridge / FileUtils
-docs/                         ARCH-NOTES.md / SESSION-CONCURRENCY.md / WORKBENCH-SANDBOX.md
+docs/                         README.md（导航）· architecture/ · features/ · plans/ · archive/
 scripts/                      selfcheck、质量门禁、安卓自动化验证与 Windows 启动脚本
 tests/                        单元测试、HTTP 契约测试、Mock 服务与 Playwright E2E 回归
 ```
@@ -301,8 +301,8 @@ tests/                        单元测试、HTTP 契约测试、Mock 服务与 
 
 Android 端采用**统一托管前端**架构：安装后首次进入先经 `android-app/app/src/main/assets/www/migrate.html` 检查并迁移历史本地记录，随后无缝跳转至服务端托管的统一界面，保障手机端与桌面端的会话、深度任务与工作台实时同步。
 
-- **原生桥接能力（`AndroidBridge`）**：原生相机拍照直传（`takePhoto`）、大文件分块读取（`readChunk`）、外链安全拉起系统浏览器、深浅主题状态栏联动，以及向页面暴露壳版本号以便排查对账。
-- **移动交互与稳定性**：原生鹈鹕开屏动画、中部防误触侧滑抽屉手势、安全区与键盘避让、`onReceivedError` 弱网退避重试。
+- **原生桥接能力（`AndroidBridge`）**：原生相机拍照直传（`takePhoto`）、大文件分块读取（`readChunk`）、外链安全拉起系统浏览器、深浅主题状态栏联动、原生触觉反馈（`haptic`），以及向页面暴露壳版本号以便排查对账。
+- **移动交互与稳定性**：原生鹈鹕开屏动画、中部防误触侧滑抽屉手势、`OnBackPressedDispatcher` 逐层关闭浮层与「再按一次返回退出」防误触、安全区与键盘避让、`onReceivedError` 弱网退避重试。
 - **构建与分发**：
   ```bash
   cd android-app && gradle assembleDebug
@@ -325,11 +325,15 @@ Android 端采用**统一托管前端**架构：安装后首次进入先经 `and
 
 ## 相关文档
 
-| 文档 | 内容说明 |
-|---|---|
-| [ROADMAP.md](ROADMAP.md) | 架构演进路线图、已落地功能账本与工程基建目标 |
-| [docs/ARCH-NOTES.md](docs/ARCH-NOTES.md) | L2-3（引用偏移漂移）与 L2-4（多轮图片失忆）的实测验证结论与落地设计 |
-| [docs/WORKBENCH-SANDBOX.md](docs/WORKBENCH-SANDBOX.md) | 工作台脚本岛安全边界评估与方案设计 |
-| [docs/SESSION-CONCURRENCY.md](docs/SESSION-CONCURRENCY.md) | 快速通道会话级并发互斥锁的取舍与多实例扩展说明 |
-| [docs/GENUI-V2.md](docs/GENUI-V2.md) | Generative UI v2 双 Agent 编译架构、流式构建轨迹与 Mini UI-Tau 基准 |
-| [docs/MEMORY-RAG.md](docs/MEMORY-RAG.md) | SQLite FTS5 + Embedding + RRF 混合检索、结构化工作记忆与 Token 治理 |
+完整分类索引见 [docs/README.md](docs/README.md)：
+
+| 分类 | 文档 | 内容说明 |
+|---|---|---|
+| **总览与规划** | [ROADMAP.md](ROADMAP.md) | 活产品路线图：已上线里程碑总表与下一阶段演进方向 |
+| **架构与安全** | [docs/architecture/ARCH-NOTES.md](docs/architecture/ARCH-NOTES.md) | L2-3（引用偏移漂移）与 L2-4（多轮图片原生视觉）的实测结论与实现 |
+| **架构与安全** | [docs/architecture/WORKBENCH-SANDBOX.md](docs/architecture/WORKBENCH-SANDBOX.md) | 工作台脚本岛安全边界评估与收口（A/B/C 已落地，D 长期） |
+| **架构与安全** | [docs/architecture/SESSION-CONCURRENCY.md](docs/architecture/SESSION-CONCURRENCY.md) | 快速通道会话级并发互斥锁的取舍与多实例扩展说明 |
+| **核心特性** | [docs/features/GENUI-V2.md](docs/features/GENUI-V2.md) | Generative UI v2 双 Agent 编译架构、流式构建轨迹与 Mini UI-Tau 基准 |
+| **核心特性** | [docs/features/MEMORY-RAG.md](docs/features/MEMORY-RAG.md) | SQLite FTS5 + Embedding + RRF 混合检索、结构化工作记忆与 Token 治理 |
+| **待落地计划** | [docs/plans/RETRIEVAL-V2.md](docs/plans/RETRIEVAL-V2.md) | Retrieval v2（大规模多会话、Int8 向量池、Cross-Encoder Reranker 与压力评测集） |
+| **客户端 / CI** | [android-app/README.md](android-app/README.md) · [.github/workflows/README.md](.github/workflows/README.md) | Android WebView 壳桥接契约与构建指南 · GitHub Actions CI 说明 |

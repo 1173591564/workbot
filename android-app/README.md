@@ -14,8 +14,8 @@
 
 | 部分 | 位置 | 作用 |
 | --- | --- | --- |
-| 壳 | `app/src/main/java/.../MainActivity.java` | WebView、insets（状态栏/键盘）、返回键、外链、启动页、主框架加载失败重试 |
-| 原生桥 | `NativeBridge.java` | 暴露 `window.AndroidBridge`：剪贴板、主题、打开外链、版本号（另有旧的选文件/拍照/分块读，见下） |
+| 壳 | `app/src/main/java/.../MainActivity.java` | WebView、insets（状态栏/键盘）、现代 `OnBackPressedDispatcher` 返回手势与防误触退出、外链、启动页、主框架加载失败重试 |
+| 原生桥 | `NativeBridge.java` | 暴露 `window.AndroidBridge`：剪贴板、主题、触觉反馈（`haptic`）、打开外链、版本号、原生相机拍照与大文件分块读 |
 | 迁移门 | `assets/www/migrate.html` | App 启动的第一个页面（`file://`）。本机有旧数据就引导迁移，没有就直接跳到服务器前端，用户无感 |
 | 前端 | **不在本仓库里打包**，是服务器上的 `https://shixizhi.asia` | 聊天、深度任务、工作台（Generative UI）、引用面板…… 与桌面浏览器同一份代码 |
 
@@ -30,7 +30,7 @@
 
 - JDK 17 或 21
 - Android SDK：`platforms;android-34`、`build-tools;34.0.0`
-- Gradle 8.7（仓库里没有 wrapper，用系统 Gradle 即可）
+- Gradle 8.13（仓库里没有 wrapper，用系统 Gradle 或 Android Studio 自带 Gradle 即可）
 
 ### 步骤
 
@@ -90,7 +90,7 @@ android-app/
 
 | 接口 | 调用点 | 语义 / 不实现会怎样 |
 | --- | --- | --- |
-| `window.__handleBack()` | `MainActivity.onBackPressed()` | 返回 `true` = 已消费（别退 app）；`false`/不存在 = `finish()`。页面必须覆盖：设置弹层 > 工作台/引用面板 > 手机端抽屉 > 编辑态 |
+| `window.__handleBack()` | `MainActivity` `OnBackPressedDispatcher`（含 600ms 看门狗） | 返回 `true` = 已消费（不退 app）；`false`/不存在 = 触发「再按一次返回退出」（2 秒内二次返回才 `finish()`）。页面严格逐层关闭：轻确认弹窗 > 用量弹窗 > 设置弹层 > 面板 `+` 菜单 > 工作台/引用/记忆面板 > 斜杠快捷指令 > 附件菜单 > 手机端抽屉 > 编辑态 |
 | `window.__flushStorage()` | `onPause()` | 退后台（随后可能被系统杀掉）前落盘。现在是工作台草稿的内存副本回写 localStorage |
 | CSS 变量 `--safe-top/right/bottom/left` + `safearea` 事件 | `applyInsets()` / `injectSafeArea()` | 静态系统栏由原生 padding 吃掉，`--safe-bottom` 只表示**键盘顶起的高度**。页面用它把输入框、弹层底栏抬到键盘上方（含 `100dvh` 不吃键盘的情况） |
 | `window.AndroidBridge` | `addJavascriptInterface` | 见下表 |
@@ -102,6 +102,7 @@ android-app/
 | `setTheme('light'\|'dark')` | 状态栏/导航栏图标明暗 + 系统栏底色 | `public/native.ts` `notifyTheme()`：首帧内联脚本 + `applyTheme()` |
 | `openUrl(url)` | 系统浏览器 | `openExternal()`：壳内所有 `http(s)` 链接（含工作台/引用卡）都走它，否则 `target=_blank` 会在同一个 WebView 里把 app 顶掉 |
 | `copyText(text)` | ClipboardManager | `copyText()`：WebView 里 `navigator.clipboard` 可能被拒，壳内优先走桥 |
+| `haptic(kind)` | `performHapticFeedback`（`tap`/`toggle`/`confirm`/`warn`） | `haptic()`：发送、切换模式胶囊、复制、记忆压缩等轻量触感反馈，遵循系统触感设置 |
 | `getVersionName()` | 版本号 | 设置页底部显示「Android 客户端 x.y.z」，报问题时先问这个 |
 | `takePhoto(id)` / `readChunk(path,offset,len)` / `deleteTemp(path)` | 系统相机（FileProvider 输出到私有目录）→ 小文件 base64、大文件分块读 | `public/native.ts` `capturePhoto()`：`+` 菜单里「拍照」→ payload 拼成 `File` → 走服务器上传。分块按 4MB 读，读完删临时文件 |
 | `window.__nativeResolve(id, {ok, payloads\|payload\|error})` | **页面侧必须实现**，壳用它回结果 | `public/native.ts` `installNativeResolver()`（`init()` 里第一个装）。漏装的话壳拍的照会消失得无声无息——这条通路曾经既没实现也没人发现 |
@@ -164,8 +165,8 @@ android-app/
 
 ## 八、已知限制（诚实版）
 
-1. **本仓库里没有 CI/真机自动化**：Java 侧改动只经过静态检查，`gradle assembleDebug` 请在本地跑一遍再装。
-2. **壳没有版本协商**：页面不知道壳版本，壳也不检查页面版本。新增桥方法时请保留旧分支（页面侧一律 `try/catch` + 可选链）。
+1. **Android 端构建尚未进 GitHub CI**：目前 Java 侧改动靠本地 `gradle assembleDebug` 与本地 `Pixel_5` 模拟器实测验证（前端与壳契约由 CI 里的 `tests/android-shell.test.mjs` 守卫）。
+2. **弱版本协商**：页面已通过 `getVersionName()` 与 `/api/health` 并列展示壳/服务端版本便于排查，但未做强制升级拦截；新增桥方法时请保持旧壳兼容（页面侧一律 `try/catch` + 可选链）。
 3. **`usesCleartextTraffic="true"` 还在**（历史遗留，旧迁移地址是 `http://`）。现在全链路 https，
    只在需要连内网调试地址（`10.47.0.1` / `10.0.2.2`）时才需要它。
 4. **前端缓存版本号依赖文件 mtime**：如果把 `public/` 同步到服务器时保留旧 mtime（`rsync -a` 除外的方式），

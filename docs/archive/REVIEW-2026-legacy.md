@@ -1,3 +1,8 @@
+> **⚠️ 历史归档文档（已与现行系统不一致，仅供溯源）**
+>
+> 本文档记录于 TypeScript 迁移、单进程 ORM（SQLite/JSON 多表）、服务端统一托管前端与 `purpose=user_data` 原生多轮视觉落地**之前**。文中提及的 `sessions.json`、`public/app.js` 源文件、`24MB base64` 图片限制、纯客户端安卓代码及 `.cjs` 临时脚本均已被现行架构取代。
+> 当前架构请查阅 [README.md](../../README.md) 与 [docs/README.md](../README.md)。
+
 # 全栈代码审查报告
 
 审查范围：`server.js`、`lib/`（Node 服务端）、`public/`（网页前端）、`android-app/`（WebView 前端 + Java 层）。

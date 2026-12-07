@@ -11,7 +11,7 @@
  *   2. 反引号里那些「看起来是仓库内路径」的东西，必须真的存在
  *      （看得懂扩展名才算，`/api/export` 这种 URL/接口路径不算）。
  *
- * 用法：node scripts/check-roadmap.mjs [文件…]（默认扫 ROADMAP.md 与 docs/*.md）
+ * 用法：node scripts/check-roadmap.mjs [文件…]（默认扫 ROADMAP.md、README.md 与 docs/ 下除 archive/ 外的全部活跃 .md）
  */
 import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
@@ -20,13 +20,23 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
-/** 默认扫描范围：路线图 + docs 下的所有 md */
+/** 默认扫描范围：根部路线图/README + docs/ 下所有活跃 md（递归扫描子目录，自动排除 docs/archive/） */
 function defaultTargets() {
   const out = ['ROADMAP.md', 'README.md'];
-  const docs = join(ROOT, 'docs');
-  if (existsSync(docs)) {
-    for (const name of readdirSync(docs)) if (name.endsWith('.md')) out.push(join('docs', name));
-  }
+  const walk = (relDir) => {
+    const absDir = join(ROOT, relDir);
+    if (!existsSync(absDir)) return;
+    for (const entry of readdirSync(absDir, { withFileTypes: true })) {
+      const rel = join(relDir, entry.name);
+      if (entry.isDirectory()) {
+        if (entry.name === 'archive') continue;
+        walk(rel);
+      } else if (entry.name.endsWith('.md')) {
+        out.push(rel);
+      }
+    }
+  };
+  walk('docs');
   return out.filter((p) => existsSync(join(ROOT, p)));
 }
 

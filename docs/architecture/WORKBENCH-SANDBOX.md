@@ -1,8 +1,9 @@
 # 工作台脚本岛：安全边界设计与收口方案
 
-状态：**A 已落地（2026-12），B 待做** · 适用代码：`public/surface-renderer.ts`（`createScriptIsland` / `SCRIPT_SHELL`）、
+状态：**A、B、C 均已落地（2026-12），D 为可选长期项** · 适用代码：`public/surface-renderer.ts`（`createScriptIsland` / `SCRIPT_SHELL`）、
 `public/surfaces-client.ts`、`lib/http-surfaces.ts`、`public/surface-contract.ts`
-相关测试：`tests/surface-script.test.mjs`（已有）、`tests/island-sandbox.test.mjs`（本次新增，特征测试）
+相关测试：`tests/surface-script.test.mjs`、`tests/surface-reads.test.mjs`、`tests/island-sandbox.test.mjs`
+延伸阅读：80%+ 日常筛选/联动已由 [GENUI-V2.md](../features/GENUI-V2.md) 的零脚本 Reactive DAG 承担，进一步降低脚本岛攻击面。
 
 ---
 
@@ -19,7 +20,7 @@
 | CSP `navigate-to 'none'` | ⚠️ **无任何浏览器实现**（规范已废弃），只是写在头里当注释 | Chromium 实测：不影响结果 |
 | `new Function` 参数影子列表（把 parent/top/open/fetch 换成假货） | ❌ **可被绕过**：`[].constructor.constructor('return this')()` 直接拿到真实全局 | 同上（`realGlobal === true`） |
 | 动作必须是用户按的 | ✅ **已补**（方案 A）：脚本发起的动作降级为确认条，用户按「允许执行」才转发 | §4-A（已落地） |
-| 岛只拿自己该看的数据 | ❌ 仍不存在：`sendState` 发的是整份 `data` + 全量 draftPaths | §3-G2 / §4-B（待做） |
+| 岛只拿自己该看的数据 | ✅ **已补**（方案 B）：`sendState` 只下发 `reads ∪ edits` 路径切片，未声明默认等于 `edits` | §3-G2 / §4-B（已落地） |
 
 结论：把「影子列表」当防线是误解——它只是抬高门槛。真正在保护用户的是 sandbox 与 CSP，
 所以**任何对未来 flags/CSP 的放宽都等于直接拆防线**，必须用测试钉住（已加 `tests/island-sandbox.test.mjs`）。
