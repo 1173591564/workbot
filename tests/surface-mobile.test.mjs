@@ -74,7 +74,8 @@ test('内联卡片：窄屏下是「露出开头 + 渐隐」，不是被硬切�
     return { max: cs.maxHeight, mask: cs.maskImage || cs.webkitMaskImage, pe: cs.pointerEvents, h: body.getBoundingClientRect().height };
   });
   assert.equal(box.pe, 'none', '内联预览不该接交互，点了是展开面板');
-  assert.ok(box.h > 0 && box.h <= 240, `预览区高度应在 240 以内，实际 ${box.h}`);
+  assert.equal(box.max, '240px', '内联预览 max-height 应固定为 240px');
+  assert.ok(box.h > 0 && box.h <= 240.5, `预览区高度应在 240 以内（含子像素浮点误差），实际 ${box.h}`);
   assert.match(box.mask, /gradient/, '要有渐隐，不能是硬切');
   assert.deepEqual(errors, []);
 });

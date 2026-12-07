@@ -148,9 +148,14 @@ test('script island: slider re-ranks locally with zero network, drafts stay on d
   const before = await frame.locator('#ranking li').allTextContents();
   assert.match(before[0], /A 公司/);
 
-  // 网络静默监测：页面加载完之后的所有 /api/ 请求都记下来
+  // 网络静默监测：页面加载完之后的所有 /api/ 请求都记下来（排除 6s 后台多设备哨兵 GET /api/sessions）
   const apiCalls = [];
-  page.on('request', (req) => { if (req.url().includes('/api/')) apiCalls.push(req.url()); });
+  page.on('request', (req) => {
+    const u = new URL(req.url());
+    if (!u.pathname.startsWith('/api/')) return;
+    if (req.method() === 'GET' && u.pathname === '/api/sessions') return;
+    apiCalls.push(`${req.method()} ${u.pathname}`);
+  });
 
   // 拖通勤权重到 10：B 公司通勤短，排名应该立刻反转——纯本地，一个请求都不许发
   await frame.locator('input[data-weight="commute"]').evaluate((el) => {
