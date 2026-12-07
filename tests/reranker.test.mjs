@@ -18,6 +18,7 @@ import { test } from 'node:test';
 import { chunkTextWithMeta, parseSearchQuery, tokenizeForIndex } from '../lib/tokenizer.js';
 import { decodeStoredVector, dotInt8Slab, dotProduct, encodeVector, normalizeVector, quantizeInt8 } from '../lib/embeddings.js';
 import { openFileEngine } from '../lib/orm/file-engine.js';
+import { openSqliteEngine } from '../lib/orm/sqlite-engine.js';
 import { runMigrations, currentSchemaVersion } from '../lib/orm/migrations.js';
 import { SCHEMA_VERSION } from '../lib/orm/schema.js';
 import { sseEvents, startChatbot, TOKEN } from './helpers.mjs';
@@ -55,9 +56,9 @@ async function startFakeDeepSeek(t, replyFn) {
   return { baseUrl: `http://127.0.0.1:${server.address().port}`, requests };
 }
 
-/** 同源组合假服务：同时提供 /v1/embeddings 与 /v1/rerank，校验同源 Key 复用与故障降级 */
+/** 同源组合假服务：同时提供 /v1/embeddings 与 /v1/rerank，校验同源 Key 复用、429 重试与故障降级 */
 async function startCombinedEmbedRerankServer(t, expectedApiKey) {
-  const state = { failRerank: false, embedCalls: [], rerankCalls: [] };
+  const state = { failRerank: false, failRerankOnce429: false, embedCalls: [], rerankCalls: [] };
   const vectorize = (text) => {
     const s = String(text || '');
     const v = [0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05];
@@ -103,6 +104,12 @@ async function startCombinedEmbedRerankServer(t, expectedApiKey) {
     }
     if (req.url === '/v1/rerank') {
       state.rerankCalls.push({ auth, model: body.model, query: body.query, docCount: (body.documents || []).length });
+      if (state.failRerankOnce429) {
+        state.failRerankOnce429 = false;
+        res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': '0' });
+        res.end(JSON.stringify({ error: 'rate limited once' }));
+        return;
+      }
       if (state.failRerank) {
         res.writeHead(503, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'simulated reranker outage' }));
@@ -147,10 +154,16 @@ test('R1/R2 单元：560 字中文块尾全保留、2.6 万字章节分块、停
   assert.ok(tailPart, '2 万字尾部针孔不得失明');
   assert.equal(tailPart.section, '10. 端侧热节流结论', '应准确记录所属 Markdown 章节名');
 
-  // B3: 口语停用词剔除同时保留否定词
+  // B3: 口语停用词剔除同时保留否定词（中文 + 英文 + 短词宽松通配守卫）
   const q = parseSearchQuery('我记得之前好像跟你聊过一次关于旅游的事情，当时特别强调一家三口绝对不吃折耳根来着');
   assert.ok(q.bm25Terms.includes('不吃') && q.bm25Terms.includes('折耳') && q.bm25Terms.includes('耳根'), '必须保留否定词与句尾核心实体 bigram');
   assert.ok(!q.bm25Terms.includes('之前') && !q.bm25Terms.includes('好像'), '应剔除口语虚词');
+
+  const qEn = parseSearchQuery("How many coffee-to-water ratios did Mary's friend not use in SQL?");
+  assert.ok(!qEn.bm25Terms.includes('many') && !qEn.bm25Terms.includes('did') && !qEn.bm25Terms.includes('to') && !qEn.bm25Terms.includes('s'), '应剔除高频英文停用词、复合虚词子词与撇号碎片');
+  assert.ok(qEn.bm25Terms.includes('not') && qEn.bm25Terms.includes('use') && qEn.bm25Terms.includes('sql'), '必须保留英文否定词与技术关键字');
+  assert.ok(qEn.strictFts.includes('"sql"*') && !qEn.relaxedFts.includes('"sql"*'), '严格路保留短词前缀通配，宽松 OR 仅对 ≥4 字母实词开启通配防爆炸');
+  assert.ok(qEn.relaxedFts.includes('"coffee"*'), '宽松 OR 对 ≥4 字母实词保留前缀通配');
 
   // R2: Int8 对称量化（75% 压缩 + 高保真余弦 + 兼容老 v3 Float32 编码）
   const rawA = Array.from({ length: 256 }, (_, i) => Math.sin(i * 0.37) + Math.cos(i * 0.13));
@@ -171,7 +184,7 @@ test('R1/R2 单元：560 字中文块尾全保留、2.6 万字章节分块、停
   const legacyCos = dotInt8Slab(qA.i8, qA.scale, decodedLegacy.i8, 0, 256, decodedLegacy.scale);
   assert.ok(Math.abs(legacyCos - exactCos) < 0.01, '老 v3 Float32 向量应无损兼容 Int8 池');
 
-  // ORM v4 幂等迁移验证（File 引擎）
+  // ORM v4 幂等迁移验证（File 引擎）与 SQLite 邻块查询索引回归守卫
   const tmpDir = await mkdtemp(join(tmpdir(), 'orm-v4-'));
   try {
     const db = openFileEngine(tmpDir);
@@ -179,6 +192,17 @@ test('R1/R2 单元：560 字中文块尾全保留、2.6 万字章节分块、停
     assert.equal(SCHEMA_VERSION, 4);
     assert.equal(currentSchemaVersion(db), 4);
     db.close();
+    const sqliteMod = await import('node:sqlite').catch(() => null);
+    if (sqliteMod) {
+      const sdb = openSqliteEngine(join(tmpDir, 'sqlite-plan'), sqliteMod);
+      runMigrations(sdb);
+      const plan = sdb.queryRaw(
+        "EXPLAIN QUERY PLAN SELECT chunkIndex, kind, content FROM searchChunks WHERE nodeId = 'n1' AND chunkIndex IN (0, 2)",
+      );
+      const detail = plan.map((r) => String(r.detail || '')).join(' ');
+      assert.match(detail, /searchChunks_nodeId/, `邻块拼接必须走 searchChunks_nodeId 索引，严禁误选 searchChunks_kind（实际：${detail}）`);
+      sdb.close();
+    }
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
   }
@@ -281,7 +305,16 @@ test('R2/R3 HTTP E2E：同源复用 Key、侧栏+RAG 共用精排、假前提拒
   assert.equal(abstEvts.some((e) => e.type === 'recall'), false, '假前提低分候选必须被 Reranker 拒答门控拦截');
   assert.ok(!JSON.stringify(ds.requests[reqIdxAbst].body.messages).includes('跨会话历史参考'));
 
-  // 7. 故障隔离降级：Reranker 503 时侧栏搜索与聊天仍 200 正常返回（降级回 RRF）
+  // 7. 偶发 429 自动短退避重试恢复：单次 429 后应重试成功且保持 reranked=true
+  srv.state.failRerankOnce429 = true;
+  const retryBefore = srv.state.rerankCalls.length;
+  const retrySide = await (await fetch(`${bot.base}/api/sessions?q=${encodeURIComponent('青铜熔断器')}`, { headers: bot.headers })).json();
+  assert.equal(srv.state.rerankCalls.length - retryBefore, 2, '单次 429 应触发 1 次退避重试');
+  const retryHit = retrySide.sessions.find((s) => s.id === sidPlaybook);
+  assert.ok(retryHit, '429 重试后应命中容灾切换剧本会话');
+  assert.equal(retryHit.reranked, true, '429 重试成功后应正常保留精排标记');
+
+  // 8. 故障隔离降级：Reranker 持续 503 时侧栏搜索与聊天仍 200 正常返回（降级回 RRF）
   srv.state.failRerank = true;
   const fallbackSide = await (await fetch(`${bot.base}/api/sessions?q=${encodeURIComponent('青铜熔断器')}`, { headers: bot.headers })).json();
   assert.ok(fallbackSide.sessions.some((s) => s.id === sidPlaybook), 'Reranker 故障时必须无缝降级回 RRF');

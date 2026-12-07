@@ -86,17 +86,35 @@ async function callRerankRaw(
       top_n: Math.min(documents.length, Math.max(1, opts?.topN || documents.length)),
       return_documents: false,
     };
-    const res = await fetch(resolveRerankEndpoint(c.baseUrl), {
-      method: 'POST',
-      signal: ctl.signal,
-      headers,
-      body: JSON.stringify(body),
-    });
-    if (!res.ok) {
-      const raw = await res.text().catch(() => '');
+    const endpoint = resolveRerankEndpoint(c.baseUrl);
+    const bodyText = JSON.stringify(body);
+    const deadline = Date.now() + timeoutMs;
+
+    // 对免费档/网关偶发 429/502/503/504 在剩余超时预算内做 1 次短退避重试
+    let res: Response | null = null;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      res = await fetch(endpoint, {
+        method: 'POST',
+        signal: ctl.signal,
+        headers,
+        body: bodyText,
+      });
+      if (res.ok || attempt === 1) break;
+      if (res.status !== 429 && res.status !== 502 && res.status !== 503 && res.status !== 504) break;
+      const retryAfterSec = Number(res.headers.get('retry-after') || 0);
+      const delayMs = Number.isFinite(retryAfterSec) && retryAfterSec > 0
+        ? Math.min(2000, Math.round(retryAfterSec * 1000))
+        : 450;
+      if (Date.now() + delayMs + 1500 >= deadline) break;
+      await new Promise((r) => setTimeout(r, delayMs));
+      if (ctl.signal.aborted) break;
+    }
+    if (!res || !res.ok) {
+      const status = res?.status ?? 502;
+      const raw = res ? await res.text().catch(() => '') : '';
       throw Object.assign(
-        new Error(`Reranker 接口返回 ${res.status}${raw ? `：${raw.slice(0, 200)}` : ''}`),
-        { status: res.status === 401 ? 401 : 400, isUserError: true },
+        new Error(`Reranker 接口返回 ${status}${raw ? `：${raw.slice(0, 200)}` : ''}`),
+        { status: status === 401 ? 401 : 400, isUserError: true },
       );
     }
     const json = (await res.json()) as {

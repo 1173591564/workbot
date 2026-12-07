@@ -39,12 +39,30 @@ const ZH_STOP_CHARS = new Set([
 ]);
 
 const EN_STOP_WORDS = new Set([
-  'the', 'a', 'an', 'is', 'are', 'was', 'were', 'be', 'been', 'being',
-  'of', 'in', 'on', 'at', 'to', 'for', 'with', 'by', 'from', 'about',
-  'as', 'into', 'that', 'this', 'these', 'those', 'it', 'its', 'they',
-  'we', 'you', 'i', 'me', 'my', 'our', 'your', 'and', 'or', 'but',
-  'if', 'then', 'so', 'what', 'which', 'who', 'where', 'when', 'how',
-  'why', 'can', 'could', 'would', 'should', 'please', 'help', 'find',
+  // 冠词/系动词/助动词（严禁加入任何否定词如 not/no/never/none/without 及常见编程关键字如 new/type/use/get/set/try）
+  'the', 'a', 'an', 'is', 'are', 'was', 'were', 'am', 'be', 'been', 'being',
+  'do', 'does', 'did', 'doing', 'done', 'have', 'has', 'had', 'having',
+  'will', 'shall', 'may', 'might', 'must', 'can', 'could', 'would', 'should',
+  // 介词/连词/代词/限定词
+  'of', 'in', 'on', 'at', 'to', 'for', 'with', 'by', 'from', 'about', 'as', 'into',
+  'up', 'down', 'out', 'off', 'over', 'under', 'through', 'between', 'during', 'until', 'while',
+  'that', 'this', 'these', 'those', 'it', 'its', 'they', 'them', 'their',
+  'he', 'him', 'his', 'she', 'her', 'hers', 'we', 'us', 'our', 'you', 'your', 'i', 'me', 'my',
+  'and', 'or', 'but', 'if', 'then', 'so', 'than', 'because', 'since', 'though', 'although',
+  'what', 'which', 'who', 'where', 'when', 'how', 'why',
+  'all', 'any', 'both', 'each', 'few', 'many', 'more', 'most', 'much', 'some', 'such', 'other', 'another', 'every',
+  // 高频英文口语寒暄与缩写碎片（仅长问句触发，且保留全部否定与实体词）
+  'here', 'there', 'just', 'now', 'only', 'also', 'already', 'always', 'still', 'too', 'very',
+  'even', 'ever', 'often', 'again', 'once', 'well', 'back', 'away', 'really', 'quite', 'pretty',
+  'maybe', 'perhaps', 'actually', 'probably', 'lately', 'recently', 'currently', 'previously', 'earlier', 'ago',
+  'please', 'help', 'find', 'something', 'anything', 'everything', 'things', 'thing', 'someone', 'anyone',
+  'suggest', 'recommend', 'recommended', 'recommendation', 'recommendations', 'advice', 'tips', 'tip', 'ideas', 'idea',
+  'remind', 'remember', 'recall', 'mention', 'mentioned', 'conversation', 'previous', 'follow', 'wondering',
+  'want', 'wanted', 'need', 'needed', 'like', 'feel', 'feeling', 'felt', 'think', 'thinking', 'thought',
+  'know', 'knew', 'tell', 'told', 'say', 'said', 'got', 'getting', 'made', 'making',
+  'take', 'took', 'taken', 'go', 'going', 'went', 'gone', 'come', 'came', 'give', 'gave',
+  // 英文撇号缩写的孤立词尾碎片（I'm / Mary's / I've / you're / we'll / I'd / don't）
+  'm', 's', 't', 've', 're', 'll', 'd',
 ]);
 
 export function normalizeText(text: string): string {
@@ -226,17 +244,20 @@ export function parseSearchQuery(query: string): ParsedQuery {
   for (const seg of segs) {
     if (seg.kind === 'ascii') {
       pushUnique(rawTerms, seenRaw, seg.value);
-      const expr = seg.value.length >= 2 ? `${ftsQuote(seg.value)}*` : ftsQuote(seg.value);
-      strictGroups.push(expr);
-      pushUnique(relaxedTokens, seenRelaxed, expr);
+      // 严格 AND 保留 ≥2 字符前缀通配（支持侧栏增量键入如 "sq" 命中 "sqlite"）；
+      // 宽松 OR 仅对 ≥4 字符实词开启前缀通配，防止 2~3 字母短词在大库里触发全词表前缀爆炸
+      const strictExpr = seg.value.length >= 2 ? `${ftsQuote(seg.value)}*` : ftsQuote(seg.value);
+      const relaxedExpr = seg.value.length >= 4 ? `${ftsQuote(seg.value)}*` : ftsQuote(seg.value);
+      strictGroups.push(strictExpr);
+      pushUnique(relaxedTokens, seenRelaxed, relaxedExpr);
       pushUnique(bm25Terms, seenBm25, seg.value);
-      // 复合标识符在宽松路补充子词，提高局部容错
+      // 复合标识符在宽松路补充子词（跳过英文虚词子词如 coffee-to-water 中的 to），提高局部容错
       if (/[-_.]/.test(seg.value)) {
         for (const part of seg.value.split(/[-_.]+/)) {
-          if (part.length >= 2) {
-            pushUnique(relaxedTokens, seenRelaxed, `${ftsQuote(part)}*`);
-            pushUnique(bm25Terms, seenBm25, part);
-          }
+          if (part.length < 2) continue;
+          if (isLongQuery && EN_STOP_WORDS.has(part)) continue;
+          pushUnique(relaxedTokens, seenRelaxed, part.length >= 4 ? `${ftsQuote(part)}*` : ftsQuote(part));
+          pushUnique(bm25Terms, seenBm25, part);
         }
       }
       continue;

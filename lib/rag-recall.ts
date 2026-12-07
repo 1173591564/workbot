@@ -4,7 +4,7 @@
  * 原则：
  *   1. 严格排除当前会话自身（excludeSessionId），避免重复回声当前上下文；
  *   2. 混合检索（FTS5 + 可选 Int8 向量池 + 可选 Cross-Encoder Reranker）并优先纳入工作记忆；
- *   3. 严格拒答控噪：启用 Reranker 时卡绝对相关性分 `>= 0.35`；未启用时按词法覆盖率/语义置信度过滤假前提；
+ *   3. 严格拒答控噪：启用 Reranker 时卡绝对相关性分 `>= 0.20`（经 37k 真库帕累托实测校准）；未启用时按词法覆盖率/语义置信度过滤假前提；
  *   4. 时间中立排序 + 每条注入片段强制标注精确日期 `[YYYY-MM-DD]`，由大模型自主比对新旧日期消解知识变更；
  *   5. 超长消息多块命中时懒加载 `[chunkIndex - 1, chunkIndex + 1]` 邻块拼补上下文，防止跨块丢操作步骤；
  *   6. 向前端发射透明的 `recall` SSE 事件（含日期与精排标记），所有引用均可点击跳回原会话核对。
@@ -64,15 +64,19 @@ function stitchAdjacentChunks(hit: SearchChunkHit, maxTotalChars: number): strin
   let neighbors: Array<{ chunkIndex: number; content: string }> = [];
 
   if (db.kind === 'sqlite' && db.queryRaw) {
+    // 刻意不在 WHERE 中写 kind = 'message'：避免无 ANALYZE 统计的 SQLite 误选低基数索引 searchChunks_kind 触发全表扫描，
+    // 强制走 searchChunks_nodeId 索引并在内存中过滤最多 2 条邻块
     const rows = db.queryRaw(
-      `SELECT chunkIndex, content FROM searchChunks
-       WHERE nodeId = ? AND kind = 'message' AND chunkIndex IN (?, ?)
-       ORDER BY chunkIndex ASC`,
+      `SELECT chunkIndex, kind, content FROM searchChunks
+       WHERE nodeId = ? AND chunkIndex IN (?, ?)`,
       hit.nodeId,
       prevIdx,
       nextIdx,
-    ) as Array<{ chunkIndex: number; content: string }>;
-    neighbors = rows.map((r) => ({ chunkIndex: Number(r.chunkIndex), content: String(r.content || '') }));
+    ) as Array<{ chunkIndex: number; kind: string; content: string }>;
+    neighbors = rows
+      .filter((r) => r.kind === 'message')
+      .map((r) => ({ chunkIndex: Number(r.chunkIndex), content: String(r.content || '') }))
+      .sort((a, b) => a.chunkIndex - b.chunkIndex);
   } else {
     const rows = (db.all('searchChunks', { nodeId: hit.nodeId }) as StoredSearchChunk[])
       .filter((r) => r.kind === 'message' && (r.chunkIndex === prevIdx || r.chunkIndex === nextIdx))

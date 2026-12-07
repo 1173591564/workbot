@@ -9,7 +9,7 @@
  *      - 零配置时：仅当精确词法路 0 命中时对最近 400 条活跃块做轻量字符二元组模糊补位，彻底消除全表扫描；
  *   3. 惰性回表 + RRF 融合：仅按最终候选 chunkId 做 `WHERE id IN (...)` 投影回表（不读 tokens / vec BLOB）；
  *   4. 可选 Cross-Encoder Reranker（侧栏搜索 + 跨会话 RAG 共用）：携带 `[标题 · 日期 · 章节]` 上下文
- *      对 Top 24 候选逐条细读精排，8 秒超时或异常无缝降级回 RRF。
+ *      按会话轮询多样化抽取最多 48 条候选逐条细读精排，8 秒超时或异常无缝降级回 RRF。
  */
 import { getDb } from './orm/index.js';
 import {
@@ -29,7 +29,7 @@ import type { SessionTree } from './types.js';
 
 const RRF_K = 60;
 const MAX_PER_SESSION_COARSE = 4;
-const RERANK_POOL_SIZE = 32;
+const RERANK_POOL_SIZE = 48;
 const QUERY_VEC_CACHE_MAX = 64;
 const queryVecCache = new Map<string, Float32Array>();
 
@@ -167,7 +167,8 @@ function runSqliteFts(
       const metaParams: unknown[] = [...rawIds];
       if (allowedKinds && allowedKinds.size) {
         const list = [...allowedKinds];
-        metaConds.push(`kind IN (${list.map(() => '?').join(', ')})`);
+        // +kind 防止 SQLite 误用低基数 searchChunks_kind 替代主键 id IN (...)
+        metaConds.push(`+kind IN (${list.map(() => '?').join(', ')})`);
         metaParams.push(...list);
       }
       const validRows = db.queryRaw(
@@ -386,6 +387,7 @@ export async function hybridSearchChunks(
     kinds?: Array<'message' | 'memory' | 'surface'>;
     minVectorSim?: number;
     useRerank?: boolean;
+    rerankPoolSize?: number;
   },
 ): Promise<{
   hits: SearchChunkHit[];
@@ -551,7 +553,8 @@ export async function hybridSearchChunks(
   // 4. 可选 Cross-Encoder Reranker 精排（侧栏搜索 + 跨会话 RAG 共用；8s 超时自动降级 RRF）
   let usedRerank = false;
   if (opts?.useRerank !== false && rerankConfigured() && merged.length > 0) {
-    const poolSize = Math.min(RERANK_POOL_SIZE, Math.max(limit, 24));
+    const targetPool = Math.max(8, Math.min(64, opts?.rerankPoolSize ?? RERANK_POOL_SIZE));
+    const poolSize = Math.min(merged.length, targetPool);
     const pool = selectRerankPool(merged, poolSize);
     const docs = pool.map((h) => {
       const prefix = buildContextualPrefix({
@@ -566,10 +569,12 @@ export async function hybridSearchChunks(
       usedRerank = true;
       const ordered: SearchChunkHit[] = [];
       const seenPool = new Set<number>();
+      const seenIds = new Set<string>();
       for (const item of reranked) {
         const hit = pool[item.index];
         if (!hit || seenPool.has(item.index)) continue;
         seenPool.add(item.index);
+        seenIds.add(hit.chunkId);
         hit.reranked = true;
         // 精确代码标识符/严格词法全中在 Reranker 低置信时保底微加权，避免罕见代码符号被通用语义模型压低
         const exactLexFloor = hit.strictHit && hit.lexCoverage >= 0.85 ? 0.18 : 0;
@@ -582,6 +587,14 @@ export async function hybridSearchChunks(
         if (Math.abs(diff) >= 0.005) return diff;
         return (b.score - a.score) || (b.updatedAt - a.updatedAt);
       });
+      // 若 limit 超过精排池大小（如侧栏大分页），将剩余 RRF 尾部追加在精排结果之后
+      if (ordered.length < limit) {
+        for (const h of merged) {
+          if (seenIds.has(h.chunkId)) continue;
+          ordered.push(h);
+          if (ordered.length >= limit) break;
+        }
+      }
       return {
         hits: ordered.slice(0, limit),
         usedVector,

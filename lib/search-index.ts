@@ -272,19 +272,20 @@ export function syncSessionBranchActive(sessionId: string): void {
   const db = getDb();
   if (db.kind === 'sqlite' && db.runRaw) {
     db.transaction(() => {
-      db.runRaw("UPDATE searchChunks SET isActive = 0 WHERE sessionId = ? AND kind = 'message'", sessionId);
+      // +kind 抑制低基数 searchChunks_kind 索引，强制走 searchChunks_sessionId
+      db.runRaw("UPDATE searchChunks SET isActive = 0 WHERE sessionId = ? AND +kind = 'message'", sessionId);
       const ids = [...activeNodeIds];
       const batch = 200;
       for (let i = 0; i < ids.length; i += batch) {
         const slice = ids.slice(i, i + batch);
         const ph = slice.map(() => '?').join(', ');
         db.runRaw(
-          `UPDATE searchChunks SET isActive = 1 WHERE sessionId = ? AND kind = 'message' AND nodeId IN (${ph})`,
+          `UPDATE searchChunks SET isActive = 1 WHERE sessionId = ? AND +kind = 'message' AND nodeId IN (${ph})`,
           sessionId,
           ...slice,
         );
       }
-      db.runRaw("UPDATE searchChunks SET isActive = 1 WHERE sessionId = ? AND kind != 'message'", sessionId);
+      db.runRaw("UPDATE searchChunks SET isActive = 1 WHERE sessionId = ? AND +kind != 'message'", sessionId);
     });
   } else {
     const rows = db.all('searchChunks', { sessionId }) as StoredSearchChunk[];
