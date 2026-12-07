@@ -29,7 +29,7 @@ import type { SessionTree } from './types.js';
 
 const RRF_K = 60;
 const MAX_PER_SESSION_COARSE = 4;
-const RERANK_POOL_SIZE = 24;
+const RERANK_POOL_SIZE = 32;
 const QUERY_VEC_CACHE_MAX = 64;
 const queryVecCache = new Map<string, Float32Array>();
 
@@ -351,6 +351,33 @@ export interface SearchChunkHit {
   rerankScore?: number;
 }
 
+/**
+ * 按会话轮询多样化挑选送入 Reranker 的候选池：
+ *   第一轮每会话最多取 2 块（覆盖至少 16~32 个不同会话，防止 6 个长会话占满 32 槽挤掉后续真命会话），
+ *   第二轮再把剩余名额补齐，确保长文档的次优针孔块也有机会进精排。
+ */
+function selectRerankPool(merged: SearchChunkHit[], poolSize: number): SearchChunkHit[] {
+  if (merged.length <= poolSize) return merged;
+  const picked: SearchChunkHit[] = [];
+  const pickedSet = new Set<string>();
+  const perSess = new Map<string, number>();
+
+  for (const h of merged) {
+    const used = perSess.get(h.sessionId) || 0;
+    if (used >= 2) continue;
+    perSess.set(h.sessionId, used + 1);
+    picked.push(h);
+    pickedSet.add(h.chunkId);
+    if (picked.length >= poolSize) return picked;
+  }
+  for (const h of merged) {
+    if (pickedSet.has(h.chunkId)) continue;
+    picked.push(h);
+    if (picked.length >= poolSize) break;
+  }
+  return picked;
+}
+
 export async function hybridSearchChunks(
   query: string,
   opts?: {
@@ -524,7 +551,8 @@ export async function hybridSearchChunks(
   // 4. 可选 Cross-Encoder Reranker 精排（侧栏搜索 + 跨会话 RAG 共用；8s 超时自动降级 RRF）
   let usedRerank = false;
   if (opts?.useRerank !== false && rerankConfigured() && merged.length > 0) {
-    const pool = merged.slice(0, Math.min(RERANK_POOL_SIZE, Math.max(limit * 2, 16)));
+    const poolSize = Math.min(RERANK_POOL_SIZE, Math.max(limit, 24));
+    const pool = selectRerankPool(merged, poolSize);
     const docs = pool.map((h) => {
       const prefix = buildContextualPrefix({
         title: h.sessionTitle,
@@ -548,10 +576,10 @@ export async function hybridSearchChunks(
         hit.rerankScore = Number(Math.min(1, item.score + exactLexFloor).toFixed(4));
         ordered.push(hit);
       }
-      // 按 Reranker 校准分降序，仅在极近分（< 0.01）时由 RRF 打破平局
+      // 按 Reranker 校准分降序，仅在极近分（< 0.005）时由 RRF 打破平局
       ordered.sort((a, b) => {
         const diff = (b.rerankScore ?? 0) - (a.rerankScore ?? 0);
-        if (Math.abs(diff) >= 0.01) return diff;
+        if (Math.abs(diff) >= 0.005) return diff;
         return (b.score - a.score) || (b.updatedAt - a.updatedAt);
       });
       return {
@@ -611,8 +639,18 @@ export async function searchSessionsHybrid(query: string) {
   }
 
   for (const h of hits) {
-    // 启用 Reranker 时过滤掉明显无关的极低分噪声（< 0.15），但保留已命中标题的会话
-    if (usedRerank && (h.rerankScore ?? 0) < 0.15 && !bestBySession.has(h.sessionId)) continue;
+    // 侧栏搜索以高召回为主（人眼一眼筛选）：真实 bge-reranker 对零字面重合短词（如「海边度假民宿」）
+    // 常把正例排在第一但给 0.003~0.08 的绝对分；仅剔除「精排几乎为 0 且向量与词法双弱」的纯垃圾噪音
+    if (
+      usedRerank &&
+      (h.rerankScore ?? 0) < 0.001 &&
+      h.vecSim < 0.48 &&
+      !h.strictHit &&
+      h.lexCoverage < 0.25 &&
+      !bestBySession.has(h.sessionId)
+    ) {
+      continue;
+    }
     const rankScore = usedRerank ? (h.rerankScore ?? 0) : h.score;
     const prev = bestBySession.get(h.sessionId);
     if (!prev) {

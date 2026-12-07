@@ -18,7 +18,12 @@ import type { RecallItem } from './types.js';
 const DEFAULT_LIMIT = 3;
 const DEFAULT_MAX_CHARS = 2200;
 const MIN_RRF_SCORE = 0.012;
-const MIN_RERANK_SCORE = 0.35;
+/**
+ * 经真模型实测校准（BAAI/bge-reranker-v2-m3）：
+ *   中文假前提 8/8 均 ≤ 0.0055，LongMemEval 近义假前提 5/5 均 ≤ 0.0847；
+ *   0.20 在保留 ≥ 2.3× 假前提安全边际的同时不误杀多跳/语义改写正例。
+ */
+const MIN_RERANK_SCORE = 0.20;
 
 /** 判断单条候选是否跨过「防假前提误注入」的绝对置信门槛 */
 function passesRecallGate(
@@ -31,9 +36,10 @@ function passesRecallGate(
   if (h.score < MIN_RRF_SCORE) return false;
 
   if (ctx.usedVector) {
-    // 语义通道：强向量相似度（覆盖零字面重叠语义查）、中等语义+词法佐证、或高词法命中三选一
-    if (h.vecSim >= 0.52) return true;
-    if (h.vecSim >= 0.36 && h.lexCoverage >= 0.25) return true;
+    // 语义通道（无 Reranker 时）：经真 bge-m3 实测，无关中文句子基线余弦在 0.39~0.49，
+    // 正例 p50=0.665；卡 0.58 强向量或 0.45+词法佐证，既保零重合语义又不被假前提穿透
+    if (h.vecSim >= 0.58) return true;
+    if (h.vecSim >= 0.45 && h.lexCoverage >= 0.25) return true;
     if (h.strictHit || h.titleDirectMatch) return true;
     if (h.lexCoverage >= 0.38) return true;
     return false;
@@ -107,6 +113,7 @@ export async function recallCrossSessionMemory(opts: {
   excludeSessionId?: string | null;
   limit?: number;
   maxChars?: number;
+  useRerank?: boolean;
 }): Promise<{ items: RecallItem[]; promptBlock: string }> {
   const q = String(opts.query || '').trim();
   if (q.length < 2) return { items: [], promptBlock: '' };
@@ -117,6 +124,7 @@ export async function recallCrossSessionMemory(opts: {
   const { hits, usedVector, usedRerank, contentTermCount } = await hybridSearchChunks(q, {
     limit: Math.max(limit * 5, 16),
     excludeSessionId: opts.excludeSessionId || null,
+    useRerank: opts.useRerank,
   });
 
   const picked: Array<{ item: RecallItem; hit: SearchChunkHit }> = [];

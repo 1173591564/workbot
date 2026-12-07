@@ -173,51 +173,67 @@ export async function embedTexts(
   let dim = 0;
   for (let offset = 0; offset < texts.length; offset += MAX_BATCH) {
     const batch = texts.slice(offset, offset + MAX_BATCH).map((t) => String(t || '').slice(0, 6000) || ' ');
-    const ctl = new AbortController();
-    const timer = setTimeout(() => ctl.abort(), EMBED_TIMEOUT_MS);
-    const onAbort = () => ctl.abort();
-    opts?.signal?.addEventListener('abort', onAbort, { once: true });
-    if (opts?.signal?.aborted) ctl.abort();
+    let attempt = 0;
+    for (;;) {
+      const ctl = new AbortController();
+      const timer = setTimeout(() => ctl.abort(), EMBED_TIMEOUT_MS);
+      const onAbort = () => ctl.abort();
+      opts?.signal?.addEventListener('abort', onAbort, { once: true });
+      if (opts?.signal?.aborted) ctl.abort();
 
-    try {
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (c.apiKey) headers.Authorization = `Bearer ${c.apiKey}`;
-      const res = await fetch(`${c.baseUrl}/embeddings`, {
-        method: 'POST',
-        signal: ctl.signal,
-        headers,
-        body: JSON.stringify({ model: c.model, input: batch }),
-      });
-      if (!res.ok) {
-        const raw = await res.text().catch(() => '');
-        throw Object.assign(
-          new Error(`Embedding 接口返回 ${res.status}${raw ? `：${raw.slice(0, 200)}` : ''}`),
-          { status: res.status === 401 ? 401 : 400, isUserError: true },
-        );
-      }
-      const json = (await res.json()) as { data?: Array<{ index?: number; embedding?: number[] }> };
-      const rows = Array.isArray(json?.data) ? [...json.data] : [];
-      rows.sort((x, y) => (x.index ?? 0) - (y.index ?? 0));
-      if (rows.length !== batch.length) {
-        throw new Error(`Embedding 返回条数不匹配（期望 ${batch.length}，实际 ${rows.length}）`);
-      }
-      for (const r of rows) {
-        if (!Array.isArray(r.embedding) || !r.embedding.length) {
-          throw new Error('Embedding 返回了空向量');
+      try {
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (c.apiKey) headers.Authorization = `Bearer ${c.apiKey}`;
+        const res = await fetch(`${c.baseUrl}/embeddings`, {
+          method: 'POST',
+          signal: ctl.signal,
+          headers,
+          body: JSON.stringify({ model: c.model, input: batch }),
+        });
+        if (!res.ok) {
+          // 遇到 429 限流或 502/503/504 瞬时抖动时最多指数退避重试 2 次（测试超时/取消时不重试）
+          if ((res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504) && attempt < 2 && !opts?.signal?.aborted) {
+            const retryAfterSec = Number(res.headers.get('retry-after') || 0);
+            const waitMs = retryAfterSec > 0 && retryAfterSec <= 10
+              ? retryAfterSec * 1000
+              : (attempt === 0 ? 800 : 2000);
+            attempt += 1;
+            clearTimeout(timer);
+            opts?.signal?.removeEventListener('abort', onAbort);
+            await new Promise((r) => setTimeout(r, waitMs));
+            continue;
+          }
+          const raw = await res.text().catch(() => '');
+          throw Object.assign(
+            new Error(`Embedding 接口返回 ${res.status}${raw ? `：${raw.slice(0, 200)}` : ''}`),
+            { status: res.status === 401 ? 401 : 400, isUserError: true },
+          );
         }
-        const vec = normalizeVector(r.embedding);
-        if (!dim) dim = vec.length;
-        all.push(vec);
+        const json = (await res.json()) as { data?: Array<{ index?: number; embedding?: number[] }> };
+        const rows = Array.isArray(json?.data) ? [...json.data] : [];
+        rows.sort((x, y) => (x.index ?? 0) - (y.index ?? 0));
+        if (rows.length !== batch.length) {
+          throw new Error(`Embedding 返回条数不匹配（期望 ${batch.length}，实际 ${rows.length}）`);
+        }
+        for (const r of rows) {
+          if (!Array.isArray(r.embedding) || !r.embedding.length) {
+            throw new Error('Embedding 返回了空向量');
+          }
+          const vec = normalizeVector(r.embedding);
+          if (!dim) dim = vec.length;
+          all.push(vec);
+        }
+        break;
+      } catch (err) {
+        if (isAbortError(err)) {
+          throw Object.assign(new Error('Embedding 请求超时'), { status: 504, isUserError: true });
+        }
+        if ((err as { isUserError?: boolean })?.isUserError) throw err;
+        throw Object.assign(new Error(`连接 Embedding 失败：${errorMessage(err)}`), { status: 502, isUserError: true });
+      } finally {
+        clearTimeout(timer);
+        opts?.signal?.removeEventListener('abort', onAbort);
       }
-    } catch (err) {
-      if (isAbortError(err)) {
-        throw Object.assign(new Error('Embedding 请求超时'), { status: 504, isUserError: true });
-      }
-      if ((err as { isUserError?: boolean })?.isUserError) throw err;
-      throw Object.assign(new Error(`连接 Embedding 失败：${errorMessage(err)}`), { status: 502, isUserError: true });
-    } finally {
-      clearTimeout(timer);
-      opts?.signal?.removeEventListener('abort', onAbort);
     }
   }
 

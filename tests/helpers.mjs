@@ -88,6 +88,13 @@ export async function startChatbot(t, { hermesUrl, env = {}, home = null }) {
         DEEPSEEK_API_KEY: 'fake-key',
         HERMES_API_KEY: 'fake-key',
         HERMES_URL: hermesUrl,
+        // 屏蔽宿主 .env 可能带入的真实 Embedding / Reranker 密钥，防止零配置测试误打真实外部 API
+        EMBEDDING_BASE_URL: '',
+        EMBEDDING_API_KEY: '',
+        EMBEDDING_MODEL: '',
+        RERANK_BASE_URL: '',
+        RERANK_API_KEY: '',
+        RERANK_MODEL: '',
         ...env,
       },
     });
