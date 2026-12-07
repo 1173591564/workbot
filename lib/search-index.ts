@@ -254,7 +254,7 @@ export function backfillSearchIndex({ forceRebuild = false }: { forceRebuild?: b
 /* ---------------- 后台限流向量化队列 ---------------- */
 
 let vectorTimer: ReturnType<typeof setTimeout> | null = null;
-let vectorRunning = false;
+let vectorInFlight: Promise<{ embedded: number; failed: number }> | null = null;
 
 export function scheduleVectorBackfill(delayMs = 120): void {
   if (!embeddingConfigured()) return;
@@ -266,16 +266,19 @@ export function scheduleVectorBackfill(delayMs = 120): void {
   vectorTimer.unref?.();
 }
 
-/** 主动跑完一轮（或全部）待向量化分块；供后台队列与测试确定性等待共用 */
+/** 主动跑完一轮（或全部）待向量化分块；若后台已有在途批次，drainAll=true 会先等待其落盘再继续抽干 */
 export async function runVectorBackfillPass({ drainAll = false }: { drainAll?: boolean } = {}): Promise<{ embedded: number; failed: number }> {
-  if (!embeddingConfigured() || vectorRunning) return { embedded: 0, failed: 0 };
+  if (!embeddingConfigured()) return { embedded: 0, failed: 0 };
+  if (vectorInFlight) {
+    const first = await vectorInFlight;
+    if (!drainAll) return first;
+  }
   const modelKey = activeEmbeddingKey();
   if (!modelKey) return { embedded: 0, failed: 0 };
 
-  vectorRunning = true;
-  let embedded = 0;
-  let failed = 0;
-  try {
+  const task = (async () => {
+    let embedded = 0;
+    let failed = 0;
     for (;;) {
       const db = getDb();
       const rows = (db.all('searchChunks') as StoredSearchChunk[])
@@ -308,10 +311,15 @@ export async function runVectorBackfillPass({ drainAll = false }: { drainAll?: b
         break;
       }
     }
+    return { embedded, failed };
+  })();
+
+  vectorInFlight = task;
+  try {
+    return await task;
   } finally {
-    vectorRunning = false;
+    if (vectorInFlight === task) vectorInFlight = null;
   }
-  return { embedded, failed };
 }
 
 export function getSearchIndexStatus() {
@@ -328,7 +336,7 @@ export function getSearchIndexStatus() {
     pendingVectors: modelKey ? Math.max(0, rows.length - vectorized) : 0,
     embeddingConfigured: embeddingConfigured(),
     embeddingModel: modelKey ? modelKey.split('|').slice(1).join('|') : '',
-    indexing: vectorRunning,
+    indexing: !!vectorInFlight,
   };
 }
 
