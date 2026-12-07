@@ -440,6 +440,7 @@ interface PendingVecRow {
   id: string;
   sessionId: string;
   kind: string;
+  role: string | null;
   isActive: number | boolean | null;
   title: string;
   section: string | null;
@@ -452,13 +453,13 @@ function fetchPendingVectorBatch(modelKey: string, batchSize = 16): PendingVecRo
   if (db.kind === 'sqlite' && db.queryRaw) {
     // 优先走 vecModel IS NULL 索引路径（新建分块占绝大多数），再兜底切换模型后的旧向量
     const fresh = db.queryRaw(
-      'SELECT id, sessionId, kind, isActive, title, section, sourceCreatedAt, content FROM searchChunks WHERE vecModel IS NULL LIMIT ?',
+      'SELECT id, sessionId, kind, role, isActive, title, section, sourceCreatedAt, content FROM searchChunks WHERE vecModel IS NULL LIMIT ?',
       batchSize,
     ) as PendingVecRow[];
     if (fresh.length >= batchSize) return fresh;
     const remain = batchSize - fresh.length;
     const stale = db.queryRaw(
-      'SELECT id, sessionId, kind, isActive, title, section, sourceCreatedAt, content FROM searchChunks WHERE vecModel IS NOT NULL AND (vecModel != ? OR vec IS NULL) LIMIT ?',
+      'SELECT id, sessionId, kind, role, isActive, title, section, sourceCreatedAt, content FROM searchChunks WHERE vecModel IS NOT NULL AND (vecModel != ? OR vec IS NULL) LIMIT ?',
       modelKey,
       remain,
     ) as PendingVecRow[];
@@ -471,6 +472,7 @@ function fetchPendingVectorBatch(modelKey: string, batchSize = 16): PendingVecRo
       id: r.id,
       sessionId: r.sessionId,
       kind: r.kind,
+      role: r.role || null,
       isActive: r.isActive === false ? 0 : 1,
       title: r.title,
       section: r.section || null,
@@ -536,6 +538,8 @@ export async function runVectorBackfillPass({ drainAll = false }: { drainAll?: b
               chunkId: rows[i].id,
               sessionId: rows[i].sessionId,
               kind: rows[i].kind || 'message',
+              role: rows[i].role || null,
+              sourceCreatedAt: rows[i].sourceCreatedAt ?? null,
               isActive: rows[i].isActive !== 0 && rows[i].isActive !== false,
               modelKey,
               i8: q.i8,

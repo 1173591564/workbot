@@ -607,7 +607,7 @@ export async function send(regenNodeId: string | null = null, artifactResponse: 
   let artifactHtml;
   let surfaceSnapshot: SurfaceSnapshot | null = null;
   let streamedSurfaceId: string | null = null;
-  let recallItems: import('../lib/types.js').RecallItem[] = [];
+  let recallPayload: import('./store.js').NodeRecallPayload | null = null;
 
   let resStatus = 0;
   try {
@@ -745,12 +745,29 @@ export async function send(regenNodeId: string | null = null, artifactResponse: 
           break;
         case 'step_done':
           break;
-        case 'recall':
-          if (Array.isArray(evt.items) && evt.items.length) {
-            recallItems = evt.items;
-            handle.setRecall(recallItems);
+        case 'recall_trace': {
+          const st = evt.step;
+          if (st) {
+            els.hintText.textContent = st.tool === 'search_history'
+              ? `深度回忆第 ${st.round} 轮：检索「${(st.query || '').slice(0, 22)}」（命中 ${st.hitCount} 条）…`
+              : `深度回忆第 ${st.round} 轮：核对历史会话原文…`;
           }
           break;
+        }
+        case 'recall': {
+          const items = Array.isArray(evt.items) ? evt.items : [];
+          const profileFacts = Array.isArray(evt.profileFacts) ? evt.profileFacts : [];
+          if (items.length || profileFacts.length) {
+            recallPayload = {
+              items,
+              ...(profileFacts.length ? { profileFacts } : {}),
+              ...(evt.agentic ? { agentic: true, trace: evt.trace } : {}),
+            };
+            handle.setRecall(recallPayload);
+          }
+          if (evt.agentic) els.hintText.textContent = '历史证据已核对，正在生成回答…';
+          break;
+        }
         case 'memory_compact_start':
           els.hintText.textContent = '上下文达到阈值，正在自动压缩较早记忆…';
           break;
@@ -793,7 +810,7 @@ export async function send(regenNodeId: string | null = null, artifactResponse: 
         case 'end':
           if (evt.assistantId) {
             endAssistantId = evt.assistantId;
-            if (recallItems.length) state.recallByNode.set(evt.assistantId, recallItems);
+            if (recallPayload) state.recallByNode.set(evt.assistantId, recallPayload);
           }
           if (typeof evt.content === 'string') content = evt.content;
           if (evt.artifactHtml) artifactHtml = evt.artifactHtml;

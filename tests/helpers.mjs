@@ -95,6 +95,9 @@ export async function startChatbot(t, { hermesUrl, env = {}, home = null }) {
         RERANK_BASE_URL: '',
         RERANK_API_KEY: '',
         RERANK_MODEL: '',
+        // 默认关闭后台异步画像提炼与流前 Agentic 子循环，避免无关用例向假模型发出额外请求；专项测试显式开启
+        PROFILE_AUTO_EXTRACT: '0',
+        AGENTIC_RECALL: '0',
         ...env,
       },
     });

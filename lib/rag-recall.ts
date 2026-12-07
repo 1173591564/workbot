@@ -16,7 +16,9 @@ import type { StoredSearchChunk } from './search-index.js';
 import type { RecallItem } from './types.js';
 
 const DEFAULT_LIMIT = 3;
+const AGGREGATION_LIMIT = 7;
 const DEFAULT_MAX_CHARS = 2200;
+const AGGREGATION_MAX_CHARS = 3200;
 const MIN_RRF_SCORE = 0.012;
 /**
  * 经真模型实测校准（BAAI/bge-reranker-v2-m3）：
@@ -25,13 +27,66 @@ const MIN_RRF_SCORE = 0.012;
  */
 const MIN_RERANK_SCORE = 0.20;
 
+const AGGREGATION_RE =
+  /(?:一共|总共|合计|总计|累计|多少次|几次|多少天|几天|多少个|几个|几种|多少种|多少钱|花[了过]多少|盘点|汇总|列举|统计|有哪些|都有哪些|所有.*(?:记录|历史|之前|过去|买过|去过|做过))|\b(?:how many|how much|total|combined|in total|altogether|count of|list all|all the .* i )\b/i;
+
+const MULTI_HOP_RE =
+  /(?:前一天|后一天|那天之前|那天之后|相比之前|对比之前|两次.*对比|分别.*哪个先|先.*还是先|哪次更)|\b(?:day before|day after|before i had|after i |which .* first|compare .* previous|between .* and )\b/i;
+
+/** 检测是否为跨会话计数/盘点/聚合类问句（需更大 Top-K 与局部线索门控放宽） */
+export function isAggregationQuery(query: string): boolean {
+  return AGGREGATION_RE.test(String(query || ''));
+}
+
+/** 检测是否需要多步 Agentic 深度检索（跨会话聚合盘点或两跳链式推理） */
+export function isComplexHistoryQuery(query: string): boolean {
+  const q = String(query || '').trim();
+  if (q.length < 4) return false;
+  return AGGREGATION_RE.test(q) || MULTI_HOP_RE.test(q);
+}
+
+/** 零 LLM 中英相对时间窗解析（对起始日期默认给 +7 天宽松缓冲防边界漏召回） */
+export function parseTemporalWindow(query: string, nowMs = Date.now()): { dateFrom: string; dateTo: string } {
+  const q = String(query || '').toLowerCase();
+  const dayMs = 86_400_000;
+  let lookbackDays = 0;
+
+  if (/(?:最近|过去|近)(?:两|2)周|\b(?:past|last)\s+(?:two|2)\s+weeks?\b/.test(q)) lookbackDays = 21;
+  else if (/(?:上周|最近一周|过去一周|近一周)|\b(?:past|last)\s+week\b/.test(q)) lookbackDays = 14;
+  else if (/(?:最近|过去|近)(?:三|3)周|\b(?:past|last)\s+(?:three|3)\s+weeks?\b/.test(q)) lookbackDays = 28;
+  else if (/(?:上个月|最近一个月|过去一个月|近一个月|上月)|\b(?:past|last)\s+month\b/.test(q)) lookbackDays = 40;
+  else if (/(?:最近|过去|近)(?:两|2)个月|\b(?:past|last)\s+(?:two|2)\s+months?\b/.test(q)) lookbackDays = 70;
+  else if (/(?:最近|过去|近)(?:几|三|3)个月|\b(?:past|last)\s+(?:few|several|three|3)\s+months?\b/.test(q)) lookbackDays = 105;
+  else if (/(?:今年以来|今年内|今年|去年至今)|\b(?:this|past|last)\s+year\b|\bsince\s+the\s+start\s+of\s+the\s+year\b/.test(q)) lookbackDays = 380;
+
+  const zhDays = q.match(/(?:最近|过去|近)\s*(\d+)\s*天/);
+  const enDays = q.match(/\b(?:past|last)\s+(\d+)\s+days?\b/);
+  const zhMonths = q.match(/(?:最近|过去|近)\s*(\d+)\s*个月/);
+  const enMonths = q.match(/\b(?:past|last)\s+(\d+)\s+months?\b/);
+  if (zhDays) lookbackDays = Math.min(400, Number(zhDays[1]) + 7);
+  else if (enDays) lookbackDays = Math.min(400, Number(enDays[1]) + 7);
+  else if (zhMonths) lookbackDays = Math.min(400, Number(zhMonths[1]) * 31 + 7);
+  else if (enMonths) lookbackDays = Math.min(400, Number(enMonths[1]) * 31 + 7);
+
+  if (!lookbackDays || !Number.isFinite(nowMs) || nowMs <= 0) return { dateFrom: '', dateTo: '' };
+  return {
+    dateFrom: formatDateYmd(nowMs - lookbackDays * dayMs),
+    dateTo: formatDateYmd(nowMs + 2 * dayMs),
+  };
+}
+
 /** 判断单条候选是否跨过「防假前提误注入」的绝对置信门槛 */
 function passesRecallGate(
   h: SearchChunkHit,
-  ctx: { usedVector: boolean; usedRerank: boolean; contentTermCount: number },
+  ctx: { usedVector: boolean; usedRerank: boolean; contentTermCount: number; aggregation?: boolean },
 ): boolean {
   if (ctx.usedRerank) {
-    return (h.rerankScore ?? 0) >= MIN_RERANK_SCORE;
+    const rr = h.rerankScore ?? 0;
+    if (rr >= MIN_RERANK_SCORE) return true;
+    // 37k 实测证明：聚合盘点类问句的局部碎片线索在 QA Reranker 下的绝对分中位数仅 ~0.007（相对排序准确，绝对分偏低），
+    // 故对聚合类问句补一条强语义向量底线放行，避免 0.20 一刀切误杀 89% 的跨会话计数证据
+    if (ctx.aggregation && ctx.usedVector && h.vecSim >= 0.48 && rr >= 0.0005) return true;
+    return false;
   }
   if (h.score < MIN_RRF_SCORE) return false;
 
@@ -40,6 +95,7 @@ function passesRecallGate(
     // 正例 p50=0.665；卡 0.58 强向量或 0.45+词法佐证，既保零重合语义又不被假前提穿透
     if (h.vecSim >= 0.58) return true;
     if (h.vecSim >= 0.45 && h.lexCoverage >= 0.25) return true;
+    if (ctx.aggregation && h.vecSim >= 0.50) return true;
     if (h.strictHit || h.titleDirectMatch) return true;
     if (h.lexCoverage >= 0.38) return true;
     return false;
@@ -118,46 +174,81 @@ export async function recallCrossSessionMemory(opts: {
   limit?: number;
   maxChars?: number;
   useRerank?: boolean;
+  dateFrom?: string | null;
+  dateTo?: string | null;
+  nowMs?: number;
 }): Promise<{ items: RecallItem[]; promptBlock: string }> {
   const q = String(opts.query || '').trim();
   if (q.length < 2) return { items: [], promptBlock: '' };
 
-  const limit = Math.max(1, Math.min(6, opts.limit || DEFAULT_LIMIT));
-  const maxChars = Math.max(400, Math.min(4000, opts.maxChars || DEFAULT_MAX_CHARS));
+  const aggregation = isAggregationQuery(q);
+  const defaultLim = aggregation ? AGGREGATION_LIMIT : DEFAULT_LIMIT;
+  const limit = Math.max(1, Math.min(10, opts.limit || defaultLim));
+  const defaultMaxChars = aggregation ? AGGREGATION_MAX_CHARS : DEFAULT_MAX_CHARS;
+  const maxChars = Math.max(400, Math.min(4800, opts.maxChars || defaultMaxChars));
 
-  const { hits, usedVector, usedRerank, contentTermCount } = await hybridSearchChunks(q, {
-    limit: Math.max(limit * 5, 16),
-    excludeSessionId: opts.excludeSessionId || null,
-    useRerank: opts.useRerank,
-  });
+  const autoWindow = !opts.dateFrom && !opts.dateTo ? parseTemporalWindow(q, opts.nowMs) : { dateFrom: '', dateTo: '' };
+  const dateFrom = opts.dateFrom || autoWindow.dateFrom || null;
+  const dateTo = opts.dateTo || autoWindow.dateTo || null;
 
-  const picked: Array<{ item: RecallItem; hit: SearchChunkHit }> = [];
-  const seenSessions = new Set<string>();
-
-  for (const h of hits) {
-    if (!passesRecallGate(h, { usedVector, usedRerank, contentTermCount })) continue;
-    // 每个历史会话优先取最高分 1 条，确保跨会话多样性（知识演进新旧两会话天然各自独立入选）
-    if (seenSessions.has(h.sessionId)) continue;
-    seenSessions.add(h.sessionId);
-    const sourceDate = h.sourceDate || formatDateYmd(h.sourceCreatedAt || h.updatedAt);
-    picked.push({
-      item: {
-        chunkId: h.chunkId,
-        sessionId: h.sessionId,
-        sessionTitle: h.sessionTitle,
-        nodeId: h.nodeId,
-        kind: h.kind,
-        snippet: h.snippet,
-        score: h.reranked && h.rerankScore !== undefined ? h.rerankScore : h.score,
-        matchType: h.matchType,
-        sourceDate: sourceDate || undefined,
-        section: h.section || undefined,
-        reranked: h.reranked || undefined,
-        rerankScore: h.rerankScore,
-      },
-      hit: h,
+  const runSearch = (df: string | null, dt: string | null) =>
+    hybridSearchChunks(q, {
+      limit: Math.max(limit * 5, 24),
+      excludeSessionId: opts.excludeSessionId || null,
+      useRerank: opts.useRerank,
+      dateFrom: df,
+      dateTo: dt,
     });
-    if (picked.length >= limit) break;
+
+  const collectPicked = (res: Awaited<ReturnType<typeof hybridSearchChunks>>) => {
+    const out: Array<{ item: RecallItem; hit: SearchChunkHit }> = [];
+    const seenSessions = new Set<string>();
+    for (const h of res.hits) {
+      if (!passesRecallGate(h, {
+        usedVector: res.usedVector,
+        usedRerank: res.usedRerank,
+        contentTermCount: res.contentTermCount,
+        aggregation,
+      })) continue;
+      // 每个历史会话优先取最高分 1 条，确保跨会话多样性（知识演进新旧两会话与多会话盘点天然各自独立入选）
+      if (seenSessions.has(h.sessionId)) continue;
+      seenSessions.add(h.sessionId);
+      const sourceDate = h.sourceDate || formatDateYmd(h.sourceCreatedAt || h.updatedAt);
+      out.push({
+        item: {
+          chunkId: h.chunkId,
+          sessionId: h.sessionId,
+          sessionTitle: h.sessionTitle,
+          nodeId: h.nodeId,
+          kind: h.kind,
+          snippet: h.snippet,
+          score: h.reranked && h.rerankScore !== undefined ? h.rerankScore : h.score,
+          matchType: h.matchType,
+          sourceDate: sourceDate || undefined,
+          section: h.section || undefined,
+          reranked: h.reranked || undefined,
+          rerankScore: h.rerankScore,
+        },
+        hit: h,
+      });
+      if (out.length >= limit) break;
+    }
+    return out;
+  };
+
+  const firstRes = await runSearch(dateFrom, dateTo);
+  let picked = collectPicked(firstRes);
+  // 若自动时间窗过滤过严导致召回不足 2 条，自动回退无时间窗补全（严防边界日期误漏）
+  if ((dateFrom || dateTo) && !opts.dateFrom && !opts.dateTo && picked.length < Math.min(2, limit)) {
+    const broadRes = await runSearch(null, null);
+    const broadPicked = collectPicked(broadRes);
+    const seen = new Set(picked.map((p) => p.item.sessionId));
+    for (const bp of broadPicked) {
+      if (seen.has(bp.item.sessionId)) continue;
+      seen.add(bp.item.sessionId);
+      picked.push(bp);
+      if (picked.length >= limit) break;
+    }
   }
 
   if (!picked.length) return { items: [], promptBlock: '' };

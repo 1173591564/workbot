@@ -47,6 +47,8 @@ import {
   testEmbeddingFromSettings,
   testRerankFromSettings,
   reindexSearchFromSettings,
+  addProfileFactFromSettings,
+  extractProfileFromSettings,
 } from './shell.js';
 
 hooks.applyAccurateCV = applyAccurateCV;
@@ -526,6 +528,14 @@ function bindEvents() {
   els.btnTestEmbed?.addEventListener('click', () => void testEmbeddingFromSettings());
   els.btnTestRerank?.addEventListener('click', () => void testRerankFromSettings());
   els.btnReindexSearch?.addEventListener('click', () => void reindexSearchFromSettings());
+  els.btnAddProfileFact?.addEventListener('click', () => void addProfileFactFromSettings());
+  els.profileFactInput?.addEventListener('keydown', (e: KeyboardEvent) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      void addProfileFactFromSettings();
+    }
+  });
+  els.btnExtractProfileRecent?.addEventListener('click', () => void extractProfileFromSettings());
   /* 安卓壳返回键委派：能关 UI 就关 UI，没事可关才退出 app。
      MainActivity.onBackPressed 只看这个函数的返回值——返回 false 就 finish()。
      顺序按「离用户最近的浮层先关」排，并且必须覆盖所有会盖住聊天流的层级：

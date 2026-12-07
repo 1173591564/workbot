@@ -3,7 +3,7 @@
  * （那是文档，不是整库），会话树拆成 sessions + nodes 行。
  */
 
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 
 export const TABLES: Record<string, { pk: string; columns: Record<string, string>; indexes?: string[][] }> = {
   meta: {
@@ -163,6 +163,25 @@ export const TABLES: Record<string, { pk: string; columns: Record<string, string
       updatedAt: 'int',
     },
     indexes: [['sessionId'], ['nodeId'], ['kind'], ['isActive', 'sessionId'], ['vecModel']],
+  },
+  userProfileFacts: {
+    pk: 'id',
+    columns: {
+      id: 'text',
+      category: 'text',
+      fact: 'text',
+      sourceSessionId: 'text',
+      pinned: 'bool',
+      confidence: 'real',
+      vecModel: 'text',
+      vecDim: 'int',
+      vecCodec: 'text',
+      vecScale: 'real',
+      vec: 'blob',
+      createdAt: 'int',
+      updatedAt: 'int',
+    },
+    indexes: [['category'], ['pinned'], ['sourceSessionId'], ['updatedAt']],
   },
 };
 

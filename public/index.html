@@ -374,6 +374,44 @@
         </div>
       </div>
 
+      <div class="field embed-box profile-box">
+        <div class="embed-box-head">
+          <span class="field-label">长期用户画像与深度回忆</span>
+          <span class="embed-status-pill" id="profileCountPill">0 条画像</span>
+        </div>
+        <span class="field-hint">跨会话沉淀你的设备、偏好、习惯与硬性约束，独立低延迟匹配不走聊天大池；置顶项（★）永远保留且绝不被自动覆写。</span>
+        <label class="field switch-row profile-switch">
+          <span>
+            <span class="field-label">自动提炼长期画像</span>
+            <span class="field-hint">会话满 2 轮用户发言后在后台仅读用户发言静默提炼（不阻塞回复）。</span>
+          </span>
+          <input type="checkbox" id="profileAutoExtractCheck">
+        </label>
+        <label class="field switch-row profile-switch">
+          <span>
+            <span class="field-label">多步深度回忆（Agentic 检索）</span>
+            <span class="field-hint">开启「跨会话召回」且问及盘点/计数/多跳时间比较时，自动多轮拆词检索并核对原文。</span>
+          </span>
+          <input type="checkbox" id="agenticRecallCheck">
+        </label>
+        <div class="profile-add-row">
+          <select id="profileCatSelect" class="field-select profile-cat-select" aria-label="画像分类">
+            <option value="preference">偏好</option>
+            <option value="equipment">设备</option>
+            <option value="habit">习惯</option>
+            <option value="constraint">约束</option>
+            <option value="identity">身份</option>
+            <option value="project">项目</option>
+          </select>
+          <input type="text" id="profileFactInput" placeholder="手动添加一条长期偏好或约束（如：不吃折耳根、主力相机 Sony A7R IV）" maxlength="200">
+          <button class="btn-ghost small" id="btnAddProfileFact" type="button">添加</button>
+        </div>
+        <div class="backup-row">
+          <button class="btn-ghost small" id="btnExtractProfileRecent" type="button">从近期对话提炼</button>
+        </div>
+        <div class="profile-facts-list" id="profileFactsList"></div>
+      </div>
+
       <div class="field">
         <span class="field-label">数据备份</span>
         <div class="backup-row">

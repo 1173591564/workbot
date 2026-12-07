@@ -45,7 +45,10 @@ export function fillSettingsForm() {
         ? '同域名自动复用 Embedding Key（留空即可）'
         : 'Rerank API Key（同域名留空自动复用）');
   }
+  if (els.profileAutoExtractCheck) els.profileAutoExtractCheck.checked = state.config.profileAutoExtract !== false;
+  if (els.agenticRecallCheck) els.agenticRecallCheck.checked = state.config.agenticRecall !== false;
   void refreshSearchStatusBadge();
+  void loadProfileFactsForSettings();
   els.searchStatus.innerHTML =
     '联网搜索 / 阅读链接 / 文件解析都由 <code>api.deepseek.com</code> 服务端完成，' +
     '只支持 <code>deepseek-flash</code>；切到 <code>deepseek-v4-pro</code> 时自动停用。';
@@ -79,6 +82,139 @@ export async function refreshSearchStatusBadge() {
   } catch {
     if (pill) pill.textContent = '零配置 FTS5';
     if (rrPill) rrPill.textContent = '未启用';
+  }
+}
+
+const PROFILE_CAT_NAMES: Record<string, string> = {
+  preference: '偏好',
+  equipment: '设备',
+  habit: '习惯',
+  constraint: '约束',
+  identity: '身份',
+  project: '项目',
+};
+
+function renderProfileFactsList(facts: import('../lib/types.js').UserProfileFact[]) {
+  const listEl = els.profileFactsList;
+  const pill = els.profileCountPill;
+  if (pill) {
+    pill.textContent = `${facts.length} 条画像`;
+    pill.classList.toggle('is-hybrid', facts.length > 0);
+  }
+  if (!listEl) return;
+  listEl.innerHTML = '';
+  if (!facts.length) {
+    const empty = document.createElement('div');
+    empty.className = 'profile-empty';
+    empty.textContent = '暂无长期画像。可手动添加偏好/设备/约束，或点上方按钮从近期对话提炼。';
+    listEl.append(empty);
+    return;
+  }
+  for (const f of facts) {
+    const row = document.createElement('div');
+    row.className = `profile-fact-row${f.pinned ? ' is-pinned' : ''}`;
+    row.dataset.id = f.id;
+
+    const tag = document.createElement('span');
+    tag.className = 'profile-cat-tag';
+    tag.textContent = PROFILE_CAT_NAMES[f.category] || '偏好';
+
+    const txt = document.createElement('span');
+    txt.className = 'profile-fact-text';
+    txt.textContent = f.fact;
+
+    const pinBtn = document.createElement('button');
+    pinBtn.type = 'button';
+    pinBtn.className = `profile-act-btn${f.pinned ? ' is-on' : ''}`;
+    pinBtn.title = f.pinned ? '取消置顶' : '置顶（永远保送且不被自动覆盖）';
+    pinBtn.textContent = f.pinned ? '★' : '☆';
+    pinBtn.addEventListener('click', async () => {
+      try {
+        await api(`/api/profile/${encodeURIComponent(f.id)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ pinned: !f.pinned }),
+        });
+        await loadProfileFactsForSettings();
+      } catch (err) {
+        toast(errorMessage(err, '更新置顶状态失败'), true);
+      }
+    });
+
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'profile-act-btn is-del';
+    delBtn.title = '删除这条画像';
+    delBtn.textContent = '×';
+    delBtn.addEventListener('click', async () => {
+      try {
+        await api(`/api/profile/${encodeURIComponent(f.id)}`, { method: 'DELETE' });
+        await loadProfileFactsForSettings();
+        toast('已删除画像');
+      } catch (err) {
+        toast(errorMessage(err, '删除画像失败'), true);
+      }
+    });
+
+    row.append(tag, txt, pinBtn, delBtn);
+    listEl.append(row);
+  }
+}
+
+export async function loadProfileFactsForSettings() {
+  if (!els.profileFactsList && !els.profileCountPill) return;
+  try {
+    const res = await api('/api/profile');
+    renderProfileFactsList(Array.isArray(res.facts) ? res.facts : []);
+  } catch {
+    renderProfileFactsList([]);
+  }
+}
+
+export async function addProfileFactFromSettings() {
+  const input = els.profileFactInput;
+  const catSel = els.profileCatSelect;
+  const btn = els.btnAddProfileFact;
+  const text = input?.value.trim() || '';
+  if (text.length < 2) {
+    toast('请先输入至少 2 个字的画像内容', true);
+    return;
+  }
+  if (btn) btn.disabled = true;
+  try {
+    await api('/api/profile', {
+      method: 'POST',
+      body: JSON.stringify({
+        category: catSel?.value || 'preference',
+        fact: text,
+        pinned: true,
+      }),
+    });
+    if (input) input.value = '';
+    await loadProfileFactsForSettings();
+    toast('已添加到长期画像并置顶');
+  } catch (err) {
+    toast(errorMessage(err, '添加画像失败'), true);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+export async function extractProfileFromSettings() {
+  const btn = els.btnExtractProfileRecent;
+  if (!btn) return;
+  btn.disabled = true;
+  const orig = btn.textContent;
+  btn.textContent = '提炼中…';
+  try {
+    const payload = state.sessionId ? { sessionId: state.sessionId } : { limit: 5 };
+    const r = await api('/api/profile/extract', { method: 'POST', body: JSON.stringify(payload) });
+    await loadProfileFactsForSettings();
+    toast(`画像提炼完成：新增 ${r.added || 0}、更新 ${r.updated || 0}（共 ${r.totalFacts || 0} 条）`);
+  } catch (err) {
+    toast(errorMessage(err, '提炼画像失败'), true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
   }
 }
 
@@ -179,6 +315,7 @@ export async function saveSettings() {
     autoCompact?: boolean; autoCompactThreshold?: number;
     embeddingBaseUrl?: string; embeddingApiKey?: string; embeddingModel?: string;
     rerankBaseUrl?: string; rerankApiKey?: string; rerankModel?: string;
+    profileAutoExtract?: boolean; agenticRecall?: boolean;
   } = {
     baseUrl: els.baseUrlInput.value.trim() || undefined,
     webSearch: els.searchCheck.checked,
@@ -202,6 +339,8 @@ export async function saveSettings() {
   if (els.rerankModelInput) patch.rerankModel = els.rerankModelInput.value.trim();
   const rrKey = els.rerankApiKeyInput?.value.trim() || '';
   if (rrKey) patch.rerankApiKey = rrKey;
+  if (els.profileAutoExtractCheck) patch.profileAutoExtract = els.profileAutoExtractCheck.checked;
+  if (els.agenticRecallCheck) patch.agenticRecall = els.agenticRecallCheck.checked;
   const key = els.apiKeyInput.value.trim();
   if (key) patch.apiKey = key;
 

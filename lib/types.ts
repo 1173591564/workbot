@@ -48,7 +48,7 @@ export interface Usage {
   completion_tokens_details?: { reasoning_tokens?: number };
 }
 
-export type UsageSource = 'fast' | 'deep' | 'gui' | 'compact' | 'action';
+export type UsageSource = 'fast' | 'deep' | 'gui' | 'compact' | 'action' | 'profile' | 'recall';
 
 export interface UsageLogRecord {
   id: string;
@@ -140,9 +140,48 @@ export interface SseMemoryCompactEndEvt {
   error?: string;
 }
 
+export type UserProfileCategory = 'preference' | 'equipment' | 'habit' | 'constraint' | 'identity' | 'project';
+
+export interface UserProfileFact {
+  id: string;
+  category: UserProfileCategory;
+  fact: string;
+  sourceSessionId: string | null;
+  pinned: boolean;
+  confidence: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ProfileRecallItem {
+  id: string;
+  category: UserProfileCategory;
+  fact: string;
+  pinned?: boolean;
+  score?: number;
+}
+
+export interface RecallTraceStep {
+  round: number;
+  tool: 'search_history' | 'read_session';
+  query?: string;
+  dateFrom?: string;
+  dateTo?: string;
+  sessionId?: string;
+  hitCount: number;
+}
+
+export interface SseRecallTraceEvt {
+  type: 'recall_trace';
+  step: RecallTraceStep;
+}
+
 export interface SseRecallEvt {
   type: 'recall';
   items: RecallItem[];
+  profileFacts?: ProfileRecallItem[];
+  agentic?: boolean;
+  trace?: RecallTraceStep[];
 }
 
 export interface SseDoneEvt { type: 'done'; usage?: Usage; finishReason?: string }
@@ -248,7 +287,7 @@ export type ServerEvent =
   | SseToolStartEvt | SseToolResultEvt | SseNoticeEvt | SseDoneEvt | SseErrorEvt
   | SseEndEvt | SseTitleEvt | SseActionEvt | SseActionEndEvt | SseStepDoneEvt | SseBrowserPreviewEvt
   | SseSurfaceStartEvt | SseSurfaceOpEvt | SseSurfaceTraceEvt | SseSurfaceEndEvt
-  | SseMemoryCompactStartEvt | SseMemoryCompactEndEvt | SseRecallEvt;
+  | SseMemoryCompactStartEvt | SseMemoryCompactEndEvt | SseRecallTraceEvt | SseRecallEvt;
 
 /* ---------- 领域对象（内存形态，orm/rows.ts 负责与表行互转） ---------- */
 

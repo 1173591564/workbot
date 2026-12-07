@@ -819,9 +819,13 @@ export function addAssistantMessage(text = '', reasoning = '', tools: ToolCard[]
         if (!renderTimer) flush();
       }
     },
-    setRecall(items: import('../lib/types.js').RecallItem[]) {
-      if (!recallSlot || !items?.length) return;
-      renderRecallBar(recallSlot, items);
+    setRecall(payload: import('./store.js').NodeRecallPayload | import('../lib/types.js').RecallItem[]) {
+      if (!recallSlot) return;
+      const normalized: import('./store.js').NodeRecallPayload = Array.isArray(payload)
+        ? { items: payload }
+        : payload;
+      if (!normalized.items?.length && !normalized.profileFacts?.length) return;
+      renderRecallBar(recallSlot, normalized);
     },
     tools: toolStack,
     actions,
@@ -1038,15 +1042,34 @@ export function fillToolResult(handle: { card: HTMLElement; head: HTMLElement; b
   }
 }
 
-/** 渲染跨会话主动 RAG 召回的可折叠引用条，点击可跳回原历史会话与定位消息 */
-function renderRecallBar(slot: HTMLElement, items: import('../lib/types.js').RecallItem[]) {
+const PROFILE_BADGE_LABELS: Record<string, string> = {
+  preference: '偏好',
+  equipment: '设备',
+  habit: '习惯',
+  constraint: '约束',
+  identity: '身份',
+  project: '项目',
+};
+
+/** 渲染跨会话主动 RAG 召回、长期用户画像与深度回忆轨迹的可折叠引用条 */
+function renderRecallBar(slot: HTMLElement, payload: import('./store.js').NodeRecallPayload) {
   slot.innerHTML = '';
-  if (!items.length) return;
+  const items = payload.items || [];
+  const profileFacts = payload.profileFacts || [];
+  const trace = payload.trace || [];
+  if (!items.length && !profileFacts.length) return;
+
   const box = el('div', 'recall-box');
   const head = el('button', 'recall-head');
   head.type = 'button';
   head.innerHTML = `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2Z"/></svg>`;
-  head.append(el('strong', '', `已参考 ${items.length} 条历史记忆`));
+  const titleParts: string[] = [];
+  if (items.length) titleParts.push(`${items.length} 条历史记忆`);
+  if (profileFacts.length) titleParts.push(`${profileFacts.length} 条用户画像`);
+  head.append(el('strong', '', `已参考 ${titleParts.join(' · ')}`));
+  if (payload.agentic) {
+    head.append(el('span', 's-match-tag is-agentic', '深度回忆'));
+  }
   const more = el('span', 'recall-more', '展开查看');
   head.append(more);
   head.addEventListener('click', () => {
@@ -1055,6 +1078,29 @@ function renderRecallBar(slot: HTMLElement, items: import('../lib/types.js').Rec
   });
 
   const list = el('div', 'recall-list');
+
+  if (profileFacts.length) {
+    const pWrap = el('div', 'recall-profile-group');
+    for (const pf of profileFacts) {
+      const row = el('div', 'recall-profile-chip');
+      const catTag = el('span', 'profile-cat-tag', `${pf.pinned ? '★' : ''}${PROFILE_BADGE_LABELS[pf.category] || '偏好'}`);
+      row.append(catTag, el('span', 'recall-profile-text', pf.fact));
+      pWrap.append(row);
+    }
+    list.append(pWrap);
+  }
+
+  if (trace.length) {
+    const tWrap = el('div', 'recall-trace-group');
+    for (const st of trace) {
+      const desc = st.tool === 'search_history'
+        ? `第 ${st.round} 轮 · 搜「${st.query || ''}」${st.dateFrom ? ` (${st.dateFrom}~)` : ''} → 命中 ${st.hitCount} 条`
+        : `第 ${st.round} 轮 · 核对会话原文 (${st.hitCount} 轮)`;
+      tWrap.append(el('div', 'recall-trace-line', desc));
+    }
+    list.append(tWrap);
+  }
+
   for (const it of items) {
     const btn = el('button', 'recall-item');
     btn.type = 'button';

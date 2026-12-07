@@ -105,6 +105,15 @@ export const MIGRATIONS = [
       engine.exec('CREATE INDEX IF NOT EXISTS searchChunks_vecModel ON searchChunks (vecModel)');
     },
   },
+  {
+    version: 5,
+    name: 'user_profile_facts',
+    up(engine: Db) {
+      if (engine.kind !== 'sqlite') return;
+      // 幂等建出跨会话用户画像/偏好记忆独立表与索引（老库从 v4 升级自动补齐）
+      for (const sql of sqliteCreateStatements()) engine.exec(sql);
+    },
+  },
 ];
 
 if (MIGRATIONS[MIGRATIONS.length - 1].version !== SCHEMA_VERSION) {

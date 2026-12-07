@@ -28,12 +28,13 @@ import type { StoredSearchChunk } from './search-index.js';
 import type { SessionTree } from './types.js';
 
 const RRF_K = 60;
-const MAX_PER_SESSION_COARSE = 4;
+const MAX_PER_SESSION_COARSE = 3;
+const COARSE_TOP_K = 150;
 const RERANK_POOL_SIZE = 48;
 const QUERY_VEC_CACHE_MAX = 64;
 const queryVecCache = new Map<string, Float32Array>();
 
-async function getQueryVector(query: string): Promise<Float32Array | null> {
+export async function getQueryVector(query: string): Promise<Float32Array | null> {
   if (!embeddingConfigured()) return null;
   const modelKey = activeEmbeddingKey();
   const cacheKey = `${modelKey}::${query}`;
@@ -127,13 +128,24 @@ function hydrateChunksByIds(ids: string[], fileChunkMap?: Map<string, StoredSear
   return out;
 }
 
-/** SQLite FTS5 BM25 通道：在 SQL 层直接过滤 isActive / excludeSessionId / kind，并施加单会话粗排配额 */
+/** 将 YYYY-MM-DD 解析为含当日边界的 UTC 毫秒戳 */
+export function parseDateBoundTs(ymd: string | null | undefined, endOfDay = false): number | null {
+  const s = String(ymd || '').trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return null;
+  const ts = Date.parse(endOfDay ? `${s}T23:59:59.999Z` : `${s}T00:00:00.000Z`);
+  return Number.isFinite(ts) ? ts : null;
+}
+
+/** SQLite FTS5 BM25 通道：在 SQL 层直接过滤 isActive / excludeSessionId / kind / role / 时间窗，并施加单会话粗排配额 */
 function runSqliteFts(
   strictFts: string,
   relaxedFts: string,
-  limit = 80,
+  limit = COARSE_TOP_K,
   excludeSessionId?: string | null,
   allowedKinds?: Set<string> | null,
+  role?: 'user' | 'assistant' | null,
+  dateFromTs?: number | null,
+  dateToTs?: number | null,
 ): Array<{ chunkId: string; sessionId: string; score: number; strict: boolean }> {
   const db = getDb();
   if (db.kind !== 'sqlite' || !db.queryRaw) return [];
@@ -144,9 +156,9 @@ function runSqliteFts(
   const runOne = (expr: string, weight: number, isStrict: boolean) => {
     if (!expr) return;
     try {
-      // 不在 FTS5 ORDER BY 内部 JOIN searchChunks：让 FTS5 先用内部倒排快取 Top 240，
-      // 再用一次 WHERE id IN (...) 批量核验 isActive 与 kind，避免大库宽 OR 触发全表随机回表
-      const rawLimit = Math.min(320, limit * 3);
+      // 不在 FTS5 ORDER BY 内部 JOIN searchChunks：让 FTS5 先用内部倒排快取 Top N，
+      // 再用一次 WHERE id IN (...) 批量核验 isActive / kind / role / sourceCreatedAt，避免大库宽 OR 触发全表随机回表
+      const rawLimit = Math.min(480, Math.max(240, limit * 3));
       const rows = (excludeSessionId
         ? db.queryRaw(
             'SELECT chunk_id, session_id, bm25(search_fts, 0, 0, 2.5, 1.0) AS score FROM search_fts WHERE search_fts MATCH ? AND session_id != ? ORDER BY score LIMIT ?',
@@ -162,29 +174,49 @@ function runSqliteFts(
       if (!rows.length) return;
 
       const rawIds = rows.map((r) => r.chunk_id).filter(Boolean);
-      const ph = rawIds.map(() => '?').join(', ');
-      const metaConds = [`id IN (${ph})`, '(isActive IS NULL OR isActive != 0)'];
-      const metaParams: unknown[] = [...rawIds];
-      if (allowedKinds && allowedKinds.size) {
-        const list = [...allowedKinds];
-        // +kind 防止 SQLite 误用低基数 searchChunks_kind 替代主键 id IN (...)
-        metaConds.push(`+kind IN (${list.map(() => '?').join(', ')})`);
-        metaParams.push(...list);
+      const validMetaById = new Map<string, { sessionId: string; kind: string }>();
+      const batch = 200;
+      for (let off = 0; off < rawIds.length; off += batch) {
+        const slice = rawIds.slice(off, off + batch);
+        const ph = slice.map(() => '?').join(', ');
+        const metaConds = [`id IN (${ph})`, '(isActive IS NULL OR isActive != 0)'];
+        const metaParams: unknown[] = [...slice];
+        if (allowedKinds && allowedKinds.size) {
+          const list = [...allowedKinds];
+          // +kind 防止 SQLite 误用低基数 searchChunks_kind 替代主键 id IN (...)
+          metaConds.push(`+kind IN (${list.map(() => '?').join(', ')})`);
+          metaParams.push(...list);
+        }
+        if (role) {
+          metaConds.push('role = ?');
+          metaParams.push(role);
+        }
+        if (dateFromTs && dateFromTs > 0) {
+          metaConds.push('(sourceCreatedAt IS NULL OR sourceCreatedAt = 0 OR sourceCreatedAt >= ?)');
+          metaParams.push(dateFromTs);
+        }
+        if (dateToTs && dateToTs > 0) {
+          metaConds.push('(sourceCreatedAt IS NULL OR sourceCreatedAt = 0 OR sourceCreatedAt <= ?)');
+          metaParams.push(dateToTs);
+        }
+        const validRows = db.queryRaw(
+          `SELECT id, sessionId, kind FROM searchChunks WHERE ${metaConds.join(' AND ')}`,
+          ...metaParams,
+        ) as Array<{ id: string; sessionId: string; kind: string }>;
+        for (const v of validRows) validMetaById.set(v.id, { sessionId: v.sessionId, kind: v.kind || 'message' });
       }
-      const validRows = db.queryRaw(
-        `SELECT id, sessionId FROM searchChunks WHERE ${metaConds.join(' AND ')}`,
-        ...metaParams,
-      ) as Array<{ id: string; sessionId: string }>;
-      const validSessionById = new Map(validRows.map((v) => [v.id, v.sessionId]));
 
       for (const r of rows) {
         if (!r.chunk_id || seen.has(r.chunk_id)) continue;
-        const sid = validSessionById.get(r.chunk_id);
-        if (!sid) continue;
+        const meta = validMetaById.get(r.chunk_id);
+        if (!meta) continue;
+        const sid = meta.sessionId;
+        // 工作记忆每会话至多 1 块且密度最高，豁免普通消息块配额防止被同会话闲聊挤出粗排
+        const isMemory = meta.kind === 'memory';
         const used = perSession.get(sid) || 0;
-        if (used >= MAX_PER_SESSION_COARSE) continue;
+        if (!isMemory && used >= MAX_PER_SESSION_COARSE) continue;
         seen.add(r.chunk_id);
-        perSession.set(sid, used + 1);
+        if (!isMemory) perSession.set(sid, used + 1);
         hits.push({
           chunkId: r.chunk_id,
           sessionId: sid,
@@ -218,7 +250,7 @@ function runMemoryBm25(
     const words = String(c.tokens || '').split(' ').filter(Boolean);
     const tf = new Map<string, number>();
     for (const w of words) tf.set(w, (tf.get(w) || 0) + 1);
-    return { id: c.id, sessionId: c.sessionId, len: words.length || 1, tf };
+    return { id: c.id, sessionId: c.sessionId, kind: c.kind || 'message', len: words.length || 1, tf };
   });
   const avgLen = docs.reduce((s, d) => s + d.len, 0) / N || 1;
   const df = new Map<string, number>();
@@ -233,7 +265,7 @@ function runMemoryBm25(
   }
 
   const scoreWith = (requireAll: boolean) => {
-    const raw: Array<{ chunkId: string; sessionId: string; score: number; strict: boolean }> = [];
+    const raw: Array<{ chunkId: string; sessionId: string; kind: string; score: number; strict: boolean }> = [];
     for (const d of docs) {
       let score = 0;
       let matched = 0;
@@ -251,17 +283,18 @@ function runMemoryBm25(
         score += idf * ((freq * (k1 + 1)) / (freq + k1 * (1 - b + b * (d.len / avgLen))));
       }
       if (score > 0 && (!requireAll || matched === terms.length)) {
-        raw.push({ chunkId: d.id, sessionId: d.sessionId, score, strict: requireAll });
+        raw.push({ chunkId: d.id, sessionId: d.sessionId, kind: d.kind, score, strict: requireAll });
       }
     }
     raw.sort((x, y) => y.score - x.score);
-    const out: typeof raw = [];
+    const out: Array<{ chunkId: string; sessionId: string; score: number; strict: boolean }> = [];
     const perSession = new Map<string, number>();
     for (const r of raw) {
+      const isMemory = r.kind === 'memory';
       const used = perSession.get(r.sessionId) || 0;
-      if (used >= MAX_PER_SESSION_COARSE) continue;
-      perSession.set(r.sessionId, used + 1);
-      out.push(r);
+      if (!isMemory && used >= MAX_PER_SESSION_COARSE) continue;
+      if (!isMemory) perSession.set(r.sessionId, used + 1);
+      out.push({ chunkId: r.chunkId, sessionId: r.sessionId, score: r.score, strict: r.strict });
       if (out.length >= limit) break;
     }
     return out;
@@ -353,27 +386,49 @@ export interface SearchChunkHit {
 }
 
 /**
- * 按会话轮询多样化挑选送入 Reranker 的候选池：
- *   第一轮每会话最多取 2 块（覆盖至少 16~32 个不同会话，防止 6 个长会话占满 32 槽挤掉后续真命会话），
- *   第二轮再把剩余名额补齐，确保长文档的次优针孔块也有机会进精排。
+ * 按会话轮询多样化 + 用户发言保底挑选送入 Reranker 的候选池（Retrieval v3 · 阶段 0）：
+ *   - 37k 实测证明 71%~75% 精排掉榜源于「对的会话进了冗长助手建议块，没进用户原话块」；
+ *   - 第一轮每会话最多取 2 槽：若该会话在粗排中存在 role='user' 块，第 2 槽（或第 1 槽）保底留给
+ *     该会话最高分 user 块，确保用户偏好/事实原话绝不被通用助手长回复挤出精排池；
+ *   - 第二轮再把剩余名额补齐。
  */
 function selectRerankPool(merged: SearchChunkHit[], poolSize: number): SearchChunkHit[] {
   if (merged.length <= poolSize) return merged;
   const picked: SearchChunkHit[] = [];
   const pickedSet = new Set<string>();
   const perSess = new Map<string, number>();
+  const sessHasPickedUser = new Set<string>();
+  const bestUserBySess = new Map<string, SearchChunkHit>();
 
   for (const h of merged) {
+    if (h.role === 'user' && !bestUserBySess.has(h.sessionId)) {
+      bestUserBySess.set(h.sessionId, h);
+    }
+  }
+
+  for (const h of merged) {
+    if (pickedSet.has(h.chunkId)) continue;
     const used = perSess.get(h.sessionId) || 0;
     if (used >= 2) continue;
-    perSess.set(h.sessionId, used + 1);
-    picked.push(h);
-    pickedSet.add(h.chunkId);
+
+    // 若这是该会话第 2 槽、此前尚未选入 user 块且该会话存在 user 块，则优先把该会话最高分 user 块保底入池
+    let chosen = h;
+    if (used === 1 && !sessHasPickedUser.has(h.sessionId) && h.role !== 'user') {
+      const userCandidate = bestUserBySess.get(h.sessionId);
+      if (userCandidate && !pickedSet.has(userCandidate.chunkId)) {
+        chosen = userCandidate;
+      }
+    }
+    perSess.set(chosen.sessionId, used + 1);
+    if (chosen.role === 'user') sessHasPickedUser.add(chosen.sessionId);
+    picked.push(chosen);
+    pickedSet.add(chosen.chunkId);
     if (picked.length >= poolSize) return picked;
   }
   for (const h of merged) {
     if (pickedSet.has(h.chunkId)) continue;
     picked.push(h);
+    pickedSet.add(h.chunkId);
     if (picked.length >= poolSize) break;
   }
   return picked;
@@ -385,6 +440,9 @@ export async function hybridSearchChunks(
     limit?: number;
     excludeSessionId?: string | null;
     kinds?: Array<'message' | 'memory' | 'surface'>;
+    role?: 'user' | 'assistant' | null;
+    dateFrom?: string | null;
+    dateTo?: string | null;
     minVectorSim?: number;
     useRerank?: boolean;
     rerankPoolSize?: number;
@@ -397,12 +455,15 @@ export async function hybridSearchChunks(
   contentTermCount: number;
 }> {
   const q = String(query || '').trim();
-  const limit = Math.max(1, Math.min(50, opts?.limit || 12));
+  const limit = Math.max(1, Math.min(60, opts?.limit || 12));
   if (!q) return { hits: [], usedVector: false, usedRerank: false, rawTerms: [], contentTermCount: 0 };
 
   const parsed = parseSearchQuery(q);
   const db = getDb();
   const allowedKinds = opts?.kinds?.length ? new Set<string>(opts.kinds) : null;
+  const roleFilter = opts?.role || null;
+  const dateFromTs = parseDateBoundTs(opts?.dateFrom, false);
+  const dateToTs = parseDateBoundTs(opts?.dateTo, true);
 
   // Node 20 File 引擎无 SQLite 索引，准备内存可见列表；SQLite 路径 0 全表加载！
   let fileVisible: StoredSearchChunk[] | undefined;
@@ -415,6 +476,12 @@ export async function hybridSearchChunks(
     fileVisible = (db.all('searchChunks') as StoredSearchChunk[]).filter((c) => {
       if (opts?.excludeSessionId && c.sessionId === opts.excludeSessionId) return false;
       if (allowedKinds && !allowedKinds.has(c.kind)) return false;
+      if (roleFilter && c.role !== roleFilter) return false;
+      if (dateFromTs || dateToTs) {
+        const ts = Number(c.sourceCreatedAt || c.updatedAt || 0);
+        if (dateFromTs && ts > 0 && ts < dateFromTs) return false;
+        if (dateToTs && ts > 0 && ts > dateToTs) return false;
+      }
       if (c.isActive === false || c.isActive === 0) return false;
       const activeNodes = activeBySession.get(c.sessionId);
       if (!activeNodes) return false;
@@ -427,10 +494,10 @@ export async function hybridSearchChunks(
     fileChunkMap = new Map(fileVisible.map((c) => [c.id, c]));
   }
 
-  // 1. 词法路（SQLite FTS5 JOIN isActive 或 File 内存 BM25，内置单会话 ≤ 4 块配额）
+  // 1. 词法路（SQLite FTS5 或 File 内存 BM25，单会话 ≤ 2 块配额 + 140 槽粗排覆盖 70+ 会话）
   const rawLexical = db.kind === 'sqlite'
-    ? runSqliteFts(parsed.strictFts, parsed.relaxedFts, 80, opts?.excludeSessionId, allowedKinds)
-    : runMemoryBm25(fileVisible || [], parsed.bm25Terms, 80);
+    ? runSqliteFts(parsed.strictFts, parsed.relaxedFts, COARSE_TOP_K, opts?.excludeSessionId, allowedKinds, roleFilter, dateFromTs, dateToTs)
+    : runMemoryBm25(fileVisible || [], parsed.bm25Terms, COARSE_TOP_K);
 
   const ftsRank = new Map<string, number>();
   const ftsScoreMap = new Map<string, number>();
@@ -441,7 +508,7 @@ export async function hybridSearchChunks(
     if (h.strict) strictHitIds.add(h.chunkId);
   });
 
-  // 2. 向量语义路（常驻 Int8 连续内存池零 DB 读取）或零配置有界模糊补位
+  // 2. 向量语义路（常驻 Int8 连续内存池零 DB 读取，支持时间窗与角色过滤）或零配置有界模糊补位
   const vecRank = new Map<string, number>();
   const vecSimMap = new Map<string, number>();
   let usedVector = false;
@@ -452,10 +519,13 @@ export async function hybridSearchChunks(
     const minSim = opts?.minVectorSim ?? 0.28;
     const slabHits = vectorSlab.searchTopK(qVec, {
       modelKey,
-      topK: 80,
+      topK: COARSE_TOP_K,
       minSim,
       excludeSessionId: opts?.excludeSessionId,
       allowedKinds,
+      role: roleFilter,
+      dateFromTs,
+      dateToTs,
       maxPerSession: MAX_PER_SESSION_COARSE,
     });
     if (slabHits.length) {

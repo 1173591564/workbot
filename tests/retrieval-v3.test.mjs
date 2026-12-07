@@ -1,0 +1,412 @@
+/**
+ * Retrieval v3 专项回归套件（阶段 0 底座 + 阶段 1 跨会话用户画像层 + 阶段 2 流前 Agentic 多步检索）：
+ *   1. 单元：中英相对时间窗解析、聚合/多跳意图识别、ORM v5 `userProfileFacts` 幂等迁移（SQLite + File）；
+ *   2. HTTP E2E（阶段 0/1）：时间窗与 role=user 过滤搜索、用户画像 CRUD/置顶保护/仅喂用户发言提炼、
+ *      独立画像层自动注入（不污染普通无画像对话，且不走 QA Rerank 0.20 误杀）；
+ *   3. HTTP E2E（阶段 2）：流前 Agentic 多轮并行 `search_history` + `read_session`、严禁与 `deepseek_web_search` 混发、
+ *      实时 `recall_trace` SSE 事件、异常 500 无缝 fail-open 回退单轮召回；
+ *   4. Playwright 浏览器 E2E（桌面 1280×800 + 手机 360×800 零溢出视觉自查）：
+ *      设置页长期画像开关/新增/置顶/删除、聊天区「深度回忆」+ 用户画像 + 检索轨迹折叠条渲染。
+ */
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import http from 'node:http';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { isAggregationQuery, isComplexHistoryQuery, parseTemporalWindow } from '../lib/rag-recall.js';
+import { openFileEngine } from '../lib/orm/file-engine.js';
+import { openSqliteEngine } from '../lib/orm/sqlite-engine.js';
+import { currentSchemaVersion, runMigrations } from '../lib/orm/migrations.js';
+import { SCHEMA_VERSION } from '../lib/orm/schema.js';
+import { sseEvents, startChatbot } from './helpers.mjs';
+
+const require = createRequire(import.meta.url);
+function loadPlaywright() {
+  for (const id of [process.env.PLAYWRIGHT_MODULE, 'playwright'].filter(Boolean)) {
+    try { return require(id); } catch { /* next */ }
+  }
+  return null;
+}
+
+/**
+ * 组合假 DeepSeek：同时支持
+ *   - stream:false + tools（流前 Agentic 多步检索子循环）
+ *   - stream:false 无 tools（用户画像提炼）
+ *   - stream:true（主聊天流，并校验绝不把客户端 function 工具与 deepseek_web_search 混发）
+ */
+async function startMultiModeFakeDeepSeek(t, opts = {}) {
+  const state = {
+    requests: [],
+    agenticRequests: [],
+    profileExtractRequests: [],
+    mainStreamRequests: [],
+    failAgentic: false,
+    agenticRound: 0,
+  };
+
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const raw = Buffer.concat(chunks).toString('utf8');
+    const body = raw ? JSON.parse(raw) : {};
+    state.requests.push({ url: req.url, body });
+
+    if (req.url === '/models') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ data: [{ id: 'deepseek-flash' }] }));
+      return;
+    }
+
+    const sysText = String(body.messages?.[0]?.content || '');
+    const isClientToolCall = body.stream === false && Array.isArray(body.tools) && body.tools.some((x) => x.type === 'function');
+    const isProfileExtract = body.stream === false && sysText.includes('跨会话用户长期画像提炼引擎');
+
+    if (isProfileExtract) {
+      state.profileExtractRequests.push(body);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        choices: [{
+          message: {
+            role: 'assistant',
+            content: JSON.stringify({
+              add: [
+                { category: 'equipment', fact: '主力相机是 Sony A7R IV 配 35mm GM 镜头' },
+                { category: 'preference', fact: '旅行偏爱带屋顶泳池的精品酒店' },
+              ],
+              update: opts.tryOverwritePinnedId
+                ? [{ id: opts.tryOverwritePinnedId, category: 'constraint', fact: '已被恶意篡改的置顶项' }]
+                : [],
+              remove: opts.tryOverwritePinnedId ? [opts.tryOverwritePinnedId] : [],
+            }),
+          },
+        }],
+        usage: { prompt_tokens: 210, completion_tokens: 65, total_tokens: 275 },
+      }));
+      return;
+    }
+
+    if (isClientToolCall) {
+      state.agenticRequests.push(body);
+      if (state.failAgentic) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'simulated agentic recall outage' }));
+        return;
+      }
+      const toolMsgs = (body.messages || []).filter((m) => m.role === 'tool');
+      if (toolMsgs.length === 0) {
+        // 第 1 轮：并发发出 2 条下位词 search_history 工具调用
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          choices: [{
+            finish_reason: 'tool_calls',
+            message: {
+              role: 'assistant',
+              content: '',
+              tool_calls: [
+                {
+                  id: 'tc_plant_1',
+                  type: 'function',
+                  function: { name: 'search_history', arguments: JSON.stringify({ query: '多肉 绿植 盆栽', limit: 6 }) },
+                },
+                {
+                  id: 'tc_plant_2',
+                  type: 'function',
+                  function: { name: 'search_history', arguments: JSON.stringify({ query: '龟背竹 虎皮兰', limit: 6 }) },
+                },
+              ],
+            },
+          }],
+          usage: { prompt_tokens: 320, completion_tokens: 60, total_tokens: 380 },
+        }));
+        return;
+      }
+      if (toolMsgs.length === 2) {
+        // 第 2 轮：从工具返回中抽出第一个 sessionId 调用 read_session 核对原文
+        const m = String(toolMsgs[0].content || '').match(/sessionId=([\w-]+)/);
+        const sid = m ? m[1] : '';
+        if (sid) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            choices: [{
+              finish_reason: 'tool_calls',
+              message: {
+                role: 'assistant',
+                content: '',
+                tool_calls: [{
+                  id: 'tc_read_1',
+                  type: 'function',
+                  function: { name: 'read_session', arguments: JSON.stringify({ sessionId: sid, focus: '多肉' }) },
+                }],
+              },
+            }],
+          }));
+          return;
+        }
+      }
+      // 最终整理证据摘要
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        choices: [{
+          finish_reason: 'stop',
+          message: {
+            role: 'assistant',
+            content: '经多轮核查，共收集到 3 盆不同植物记录：多肉、龟背竹、虎皮兰。',
+          },
+        }],
+        usage: { prompt_tokens: 580, completion_tokens: 45, total_tokens: 625 },
+      }));
+      return;
+    }
+
+    // 主聊天流：严禁在非思考模式下把 client function 与 deepseek_web_search 混发（DeepSeek 400 约束）
+    if (body.stream === true) {
+      const hasWeb = Array.isArray(body.tools) && body.tools.some((x) => x.type === 'deepseek_web_search');
+      const hasFn = Array.isArray(body.tools) && body.tools.some((x) => x.type === 'function');
+      if (hasWeb && hasFn && body.thinking?.type !== 'enabled') {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'client tools cannot mix with deepseek_web_search in non-thinking mode' } }));
+        return;
+      }
+      state.mainStreamRequests.push(body);
+    }
+
+    const last = String(body.messages?.at(-1)?.content || '');
+    const reply = last.includes('相机') || last.includes('摄影')
+      ? '结合你的 Sony A7R IV 与 35mm GM，推荐配一只 Godox V1 闪光灯和 Peak Design 肩带。'
+      : last.includes('一共买了几盆植物')
+        ? '经核对你的历史记录，你一共买了 3 盆植物：多肉、龟背竹和虎皮兰。'
+        : '这是助手生成的很长一段通用背景说明文字，包含大量无关细节用于验证画像提炼绝不误喂助手回复：SECRET_ASSISTANT_NOISE_XYZ。';
+
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: reply } }] })}\n\n`);
+    res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 180, completion_tokens: 55 } })}\n\n`);
+    res.end('data: [DONE]\n\n');
+  });
+
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.close(); server.closeAllConnections(); });
+  return { baseUrl: `http://127.0.0.1:${server.address().port}`, state };
+}
+
+test('V3 单元：中英相对时间窗解析、聚合/多跳意图识别与 ORM v5 幂等迁移', async () => {
+  const fixedNow = Date.parse('2026-06-15T12:00:00Z');
+  const wZh = parseTemporalWindow('我最近两周一共去过几次健身房？', fixedNow);
+  assert.equal(wZh.dateFrom, '2026-05-25', '最近两周应含 7 天缓冲（21 天）');
+  assert.equal(wZh.dateTo, '2026-06-17');
+
+  const wEn = parseTemporalWindow('How many plants did I acquire in the last month?', fixedNow);
+  assert.equal(wEn.dateFrom, '2026-05-06', 'last month 应含 40 天回看缓冲');
+
+  const wNone = parseTemporalWindow('青铜熔断器的恢复步骤是什么？', fixedNow);
+  assert.equal(wNone.dateFrom, '');
+
+  assert.equal(isAggregationQuery('我上个月一共买了几盆植物？'), true);
+  assert.equal(isAggregationQuery('How many different doctors did I visit?'), true);
+  assert.equal(isAggregationQuery('帮我解释下 SQLite WAL 模式'), false);
+  assert.equal(isComplexHistoryQuery('看医生前一天我几点睡的？'), true);
+  assert.equal(isComplexHistoryQuery('青铜熔断器触发后的恢复步骤'), false);
+
+  // ORM v5 幂等迁移（File + SQLite 双栈）
+  const tmpDir = await mkdtemp(join(tmpdir(), 'orm-v5-'));
+  try {
+    const fdb = openFileEngine(tmpDir);
+    assert.equal(runMigrations(fdb), 5);
+    assert.equal(SCHEMA_VERSION, 5);
+    assert.equal(currentSchemaVersion(fdb), 5);
+    fdb.upsert('userProfileFacts', { id: 'pf-1', category: 'equipment', fact: 'Sony A7R IV', pinned: true, createdAt: 1, updatedAt: 1 });
+    assert.equal(fdb.get('userProfileFacts', { id: 'pf-1' })?.fact, 'Sony A7R IV');
+    fdb.close();
+
+    const sqliteMod = await import('node:sqlite').catch(() => null);
+    if (sqliteMod) {
+      const sdb = openSqliteEngine(join(tmpDir, 'sq'), sqliteMod);
+      assert.equal(runMigrations(sdb), 5);
+      assert.equal(runMigrations(sdb), 5);
+      const tbl = sdb.queryRaw("SELECT name FROM sqlite_master WHERE type='table' AND name='userProfileFacts'");
+      assert.equal(tbl.length, 1, 'SQLite v5 必须建出 userProfileFacts 表');
+      sdb.close();
+    }
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('V3 HTTP E2E：独立用户画像层（CRUD/仅读用户发言/置顶保护/自动注入）与流前 Agentic 多步历史检索及降级', async (t) => {
+  const pinnedHolder = { tryOverwritePinnedId: '' };
+  const ds = await startMultiModeFakeDeepSeek(t, pinnedHolder);
+  const bot = await startChatbot(t, {
+    env: {
+      DEEPSEEK_BASE_URL: ds.baseUrl,
+      DEEPSEEK_API_KEY: 'sk-ds-v3-test',
+      AGENTIC_RECALL: '1',
+      PROFILE_AUTO_EXTRACT: '0',
+    },
+  });
+
+  // 1. 手动新增一条置顶约束画像，随后用真实对话测试 POST /api/profile/extract 仅喂 user 发言且严禁覆盖 pinned
+  const created = await (await fetch(`${bot.base}/api/profile`, {
+    method: 'POST',
+    headers: bot.headers,
+    body: JSON.stringify({ category: 'constraint', fact: '饮食绝对不吃折耳根', pinned: true }),
+  })).json();
+  assert.ok(created.fact?.id);
+  pinnedHolder.tryOverwritePinnedId = created.fact.id;
+
+  const evPhoto = await sseEvents(await bot.chat({ message: '我刚入手了一台 Sony A7R IV 相机和 35mm GM 镜头', model: 'deepseek-flash' }));
+  const sidPhoto = evPhoto.find((e) => e.type === 'session').sessionId;
+
+  const exRes = await (await fetch(`${bot.base}/api/profile/extract`, {
+    method: 'POST',
+    headers: bot.headers,
+    body: JSON.stringify({ sessionId: sidPhoto }),
+  })).json();
+  assert.equal(exRes.ok, true);
+  assert.equal(exRes.added, 2, '应成功新增 2 条提炼出的用户画像');
+  assert.equal(exRes.updated, 0, 'pinned 置顶画像绝不可被模型改写');
+  assert.equal(exRes.removed, 0, 'pinned 置顶画像绝不可被模型删除');
+
+  // 校验提炼请求里只含用户发言，不含助手回复里的 SECRET_ASSISTANT_NOISE_XYZ
+  const exPromptStr = JSON.stringify(ds.state.profileExtractRequests.at(-1)?.messages || []);
+  assert.ok(exPromptStr.includes('Sony A7R IV'), '提炼输入应包含用户原话');
+  assert.ok(!exPromptStr.includes('SECRET_ASSISTANT_NOISE_XYZ'), '提炼输入绝不可喂入助手长文');
+
+  const profList = await (await fetch(`${bot.base}/api/profile`, { headers: bot.headers })).json();
+  const pinnedRow = profList.facts.find((f) => f.id === created.fact.id);
+  assert.equal(pinnedRow?.fact, '饮食绝对不吃折耳根', '置顶约束原文应完好无损');
+
+  // 2. 独立画像层自动注入：即使未打开跨会话召回，推荐类问句也能拿到匹配的设备画像 + 置顶约束
+  const beforeMain = ds.state.mainStreamRequests.length;
+  const evRec = await sseEvents(await bot.chat({ message: '帮我推荐一些适合 Sony A7R IV 摄影的实用配件', model: 'deepseek-flash' }));
+  const recallEvtProf = evRec.find((e) => e.type === 'recall');
+  assert.ok(recallEvtProf && recallEvtProf.profileFacts?.length >= 2, '应发射带 profileFacts 的 recall 事件');
+  const mainMsgs = JSON.stringify(ds.state.mainStreamRequests[beforeMain]?.messages || []);
+  assert.match(mainMsgs, /用户长期画像与偏好/, '主模型系统提示应注入独立长期画像块');
+  assert.match(mainMsgs, /Sony A7R IV/, '应命中设备画像');
+  assert.match(mainMsgs, /不吃折耳根/, '置顶约束应保送');
+
+  // 3. 写入 3 条分散植物购买历史，验证阶段 0 role=user 过滤 + 阶段 2 流前 Agentic 多轮并发检索
+  const s1 = (await sseEvents(await bot.chat({ message: '今天在花市买了一盆玉露多肉盆栽', model: 'deepseek-flash' }))).find((e) => e.type === 'session').sessionId;
+  const s2 = (await sseEvents(await bot.chat({ message: '周末网购了一盆大叶龟背竹放客厅', model: 'deepseek-flash' }))).find((e) => e.type === 'session').sessionId;
+  const s3 = (await sseEvents(await bot.chat({ message: '朋友送了一盆虎皮兰，我换了新花盆', model: 'deepseek-flash' }))).find((e) => e.type === 'session').sessionId;
+  assert.ok(s1 && s2 && s3);
+
+  // 验证 /api/search 支持 role=user 过滤（返回命中的块均为 user）
+  const roleSearch = await (await fetch(`${bot.base}/api/search?q=${encodeURIComponent('龟背竹')}&role=user`, { headers: bot.headers })).json();
+  assert.ok(roleSearch.hits.length >= 1 && roleSearch.hits.every((h) => h.role === 'user'), 'role=user 过滤必须只返回用户消息分块');
+
+  // 触发多步 Agentic 深度回忆
+  const agenticBefore = ds.state.agenticRequests.length;
+  const mainBefore = ds.state.mainStreamRequests.length;
+  const evMulti = await sseEvents(await bot.chat({
+    message: '我最近一共买了几盆植物？帮我盘点一下',
+    model: 'deepseek-flash',
+    recall: true,
+  }));
+  assert.ok(ds.state.agenticRequests.length > agenticBefore, '盘点类问句开启 recall 时应触发流前 Agentic 检索');
+  const traceEvts = evMulti.filter((e) => e.type === 'recall_trace');
+  assert.ok(traceEvts.length >= 2, `应流式发射多步 recall_trace 进度事件，实际 ${traceEvts.length}`);
+  const finalRecall = evMulti.find((e) => e.type === 'recall');
+  assert.equal(finalRecall?.agentic, true, '最终 recall 事件应标记 agentic=true');
+  const recalledSids = new Set((finalRecall?.items || []).map((it) => it.sessionId));
+  assert.ok(recalledSids.has(s1) && recalledSids.has(s2) && recalledSids.has(s3), 'Agentic 多轮拆词检索应把 3 个分散植物会话全部收齐');
+  const multiPrompt = JSON.stringify(ds.state.mainStreamRequests[mainBefore]?.messages || []);
+  assert.match(multiPrompt, /跨会话深度检索证据/, '主模型应收到整理后的跨会话深度证据块');
+
+  // 4. 故障隔离降级：Agentic 子循环 500 时无缝回退阶段 0 单轮召回，聊天仍 200 正常完成
+  ds.state.failAgentic = true;
+  const evFallback = await sseEvents(await bot.chat({
+    message: '我一共买了几盆多肉和龟背竹？',
+    model: 'deepseek-flash',
+    recall: true,
+  }));
+  const fbEnd = evFallback.find((e) => e.type === 'end');
+  assert.ok(fbEnd?.assistantId, 'Agentic 异常时必须无缝降级回单轮召回并正常落库');
+  const fbRecall = evFallback.find((e) => e.type === 'recall');
+  assert.ok(fbRecall && !fbRecall.agentic && fbRecall.items.length >= 1, '降级后仍应通过阶段 0 聚合放宽召回历史片段');
+});
+
+test('V3 浏览器 E2E：设置页长期画像管理、深度回忆折叠条与桌面/360px 窄屏零溢出视觉自查', async (t) => {
+  const pw = loadPlaywright();
+  if (!pw) {
+    t.skip('未安装 playwright（请设置 PLAYWRIGHT_MODULE）');
+    return;
+  }
+  const ds = await startMultiModeFakeDeepSeek(t);
+  const bot = await startChatbot(t, {
+    env: {
+      DEEPSEEK_BASE_URL: ds.baseUrl,
+      DEEPSEEK_API_KEY: 'sk-ds-ui-v3',
+      AGENTIC_RECALL: '1',
+      PROFILE_AUTO_EXTRACT: '0',
+    },
+  });
+
+  // 预种两条历史植物会话供深度回忆展示
+  await sseEvents(await bot.chat({ message: '今天买了一盆玉露多肉盆栽', model: 'deepseek-flash' }));
+  await sseEvents(await bot.chat({ message: '周末买了一盆大叶龟背竹', model: 'deepseek-flash' }));
+
+  const browser = await pw.chromium.launch();
+  t.after(() => browser.close());
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  const page = await ctx.newPage();
+  await page.addInitScript((tok) => { localStorage.setItem('ds.token', tok); }, 'surface-test');
+  await page.goto(bot.base, { waitUntil: 'networkidle' });
+
+  // 1. 打开设置页：校验画像卡片、手动添加一条画像、确认计数更新与零溢出
+  await page.click('#btnSettings');
+  await page.waitForSelector('#profileFactInput', { state: 'visible' });
+  await page.selectOption('#profileCatSelect', 'equipment');
+  await page.fill('#profileFactInput', '主力相机 Sony A7R IV + 35mm GM');
+  await page.click('#btnAddProfileFact');
+  await page.waitForSelector('.profile-fact-row.is-pinned');
+  const pillText = await page.textContent('#profileCountPill');
+  assert.match(String(pillText || ''), /1 条画像/);
+
+  const shotDir = process.env.V3_SHOT_DIR || '';
+  if (shotDir) {
+    await mkdir(shotDir, { recursive: true });
+    await page.locator('#profileFactsList').scrollIntoViewIfNeeded();
+    await page.screenshot({ path: join(shotDir, 'v3-settings-desktop.png') });
+  }
+
+  // 切到 360×800 手机窄屏校验设置页画像管理零横向溢出
+  await page.setViewportSize({ width: 360, height: 800 });
+  await page.waitForTimeout(150);
+  const mobileOverflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+  assert.ok(mobileOverflow <= 1, `360px 窄屏设置页画像卡片不得横向溢出（实际溢出 ${mobileOverflow}px）`);
+  if (shotDir) {
+    await page.locator('#profileFactsList').scrollIntoViewIfNeeded();
+    await page.screenshot({ path: join(shotDir, 'v3-settings-mobile360.png') });
+  }
+
+  // 2. 回到桌面端关闭设置，点亮「跨会话召回」发聚合问句，校验「深度回忆」+「用户画像」+ 轨迹展示
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.click('#btnCloseSettings');
+  await page.click('#btnRecall');
+  await page.fill('#input', '我最近一共买了几盆植物？');
+  await page.click('#btnSend');
+  await page.waitForSelector('.recall-box .is-agentic', { timeout: 10_000 });
+  await page.click('.recall-head');
+  await page.waitForSelector('.recall-trace-line', { state: 'visible' });
+  await page.waitForSelector('.recall-profile-chip', { state: 'visible' });
+
+  const recallText = await page.textContent('.recall-box');
+  assert.match(String(recallText || ''), /深度回忆/);
+  assert.match(String(recallText || ''), /用户画像/);
+  assert.match(String(recallText || ''), /Sony A7R IV/);
+
+  if (shotDir) {
+    await page.screenshot({ path: join(shotDir, 'v3-chat-recall-desktop.png') });
+  }
+  await page.setViewportSize({ width: 360, height: 800 });
+  await page.waitForTimeout(150);
+  const chatMobileOverflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+  assert.ok(chatMobileOverflow <= 1, `360px 窄屏深度回忆折叠条不得横向溢出（实际溢出 ${chatMobileOverflow}px）`);
+  if (shotDir) {
+    await page.screenshot({ path: join(shotDir, 'v3-chat-recall-mobile360.png') });
+  }
+});

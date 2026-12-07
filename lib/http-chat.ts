@@ -48,6 +48,8 @@ import { recordUsage } from './usage.js';
 import { activeCheckpointForPath, formatWorkingMemoryForPrompt, hasMemoryContent, toBudgetCheckpointHint } from './memory.js';
 import { compactSessionMemory } from './memory-compactor.js';
 import { recallCrossSessionMemory } from './rag-recall.js';
+import { matchProfileFacts, scheduleProfileExtraction } from './user-profile.js';
+import { runAgenticRecall, shouldUseAgenticRecall } from './agentic-recall.js';
 import {
   json,
   readJsonBody,
@@ -415,20 +417,67 @@ export async function handleChat(req: Req, res: Res, { pathname, method }: Route
       }
     }
 
-    // 跨会话主动 RAG 召回（默认关闭，仅在用户显式点亮「跨会话召回」开关时触发）
+    // 跨会话主动 RAG 召回 + 独立用户长期画像注入（Retrieval v3）
     let recallBlock = '';
-    if (body.recall === true && userDisplayText) {
+    if (userDisplayText) {
+      const blocks: string[] = [];
+      let profileFacts: import('./types.js').ProfileRecallItem[] = [];
+      let recallItems: import('./types.js').RecallItem[] = [];
+      let usedAgentic = false;
+      let recallTrace: import('./types.js').RecallTraceStep[] | undefined;
+
+      // 1. 独立用户画像/偏好层：有画像数据时自动低延迟匹配（置顶保送 + Int8 阈值 0.55，绝不过 QA Rerank 0.20）
       try {
-        const recalled = await recallCrossSessionMemory({
-          query: userDisplayText,
-          excludeSessionId: session.id,
-        });
-        if (recalled.items.length && recalled.promptBlock) {
-          recallBlock = recalled.promptBlock;
-          trySend({ type: 'recall', items: recalled.items });
+        const prof = await matchProfileFacts(userDisplayText, { limit: 5 });
+        if (prof.items.length && prof.promptBlock) {
+          profileFacts = prof.items;
+          blocks.push(prof.promptBlock);
         }
       } catch (err) {
-        console.warn(`[recall] 跨会话召回跳过（${session.id}）：${errorMessage(err)}`);
+        console.warn(`[profile] 长期画像匹配跳过（${session.id}）：${errorMessage(err)}`);
+      }
+
+      // 2. 跨会话历史片段召回（默认关闭，仅在用户显式点亮「跨会话召回」开关时触发）
+      if (body.recall === true) {
+        try {
+          const forceAgentic = body.agenticRecall === true;
+          if (shouldUseAgenticRecall(userDisplayText, { excludeSessionId: session.id, forceAgentic })) {
+            const ag = await runAgenticRecall({
+              query: userDisplayText,
+              excludeSessionId: session.id,
+              signal: deep ? undefined : abort.signal,
+              onTrace: (step) => trySend({ type: 'recall_trace', step }),
+            });
+            if (ag && ag.items.length && ag.promptBlock) {
+              recallItems = ag.items;
+              usedAgentic = true;
+              recallTrace = ag.trace;
+              blocks.push(ag.promptBlock);
+            }
+          }
+          if (!recallItems.length) {
+            const recalled = await recallCrossSessionMemory({
+              query: userDisplayText,
+              excludeSessionId: session.id,
+            });
+            if (recalled.items.length && recalled.promptBlock) {
+              recallItems = recalled.items;
+              blocks.push(recalled.promptBlock);
+            }
+          }
+        } catch (err) {
+          console.warn(`[recall] 跨会话召回跳过（${session.id}）：${errorMessage(err)}`);
+        }
+      }
+
+      if (blocks.length) {
+        recallBlock = blocks.join('\n\n');
+        trySend({
+          type: 'recall',
+          items: recallItems,
+          ...(profileFacts.length ? { profileFacts } : {}),
+          ...(usedAgentic ? { agentic: true, trace: recallTrace } : {}),
+        });
       }
     }
 
@@ -456,6 +505,7 @@ export async function handleChat(req: Req, res: Res, { pathname, method }: Route
           send: trySend,
           signal: abort.signal,
         });
+        scheduleProfileExtraction(session.id);
       } finally {
         clearInterval(heartbeat);
         // 锁由 runDeepTurn 的 finally 按引用释放。这里绝不能无条件 delete：
@@ -669,6 +719,7 @@ export async function handleChat(req: Req, res: Res, { pathname, method }: Route
         ...(freshForBudget ? { contextBudget: computeSessionContextBudget(freshForBudget, budgetHint) } : {}),
       });
       trySend({ type: 'title', title: getSession(session.id)?.title || '新对话' });
+      scheduleProfileExtraction(session.id);
     } else {
       // 中止/失败：提问已经落库了，分支停在这条提问上，重试时可以复用它。
       // 但重新生成场景下 userNode 已有旧回答子节点——leaf 必须落到最深的

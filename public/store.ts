@@ -75,6 +75,13 @@ export interface Attachment {
   purpose?: string;
 }
 
+export interface NodeRecallPayload {
+  items: import('../lib/types.js').RecallItem[];
+  profileFacts?: import('../lib/types.js').ProfileRecallItem[];
+  agentic?: boolean;
+  trace?: import('../lib/types.js').RecallTraceStep[];
+}
+
 export const state = {
   config: null as any,
   sessions: [] as any[],
@@ -102,7 +109,7 @@ export const state = {
   contextBudget: null as import('../lib/types.js').ContextBudget | null,
   sessionUsage: null as any,
   memoryCheckpoint: null as import('../lib/types.js').MemoryCheckpoint | null,
-  recallByNode: new Map<string, import('../lib/types.js').RecallItem[]>(),
+  recallByNode: new Map<string, NodeRecallPayload>(),
   surfaceViews: new Map(),  // surfaceId → 当前挂载的视图
   surfacePolls: new Map(),  // surfaceId → 动作轮询 timer
   surfaceRuns: new Set(),   // 正在流式执行动作的 surfaceId
@@ -182,6 +189,14 @@ export const els = {
   rerankModelInput: $<HTMLInputElement>('#rerankModelInput'),
   rerankStatusPill: $('#rerankStatusPill'),
   btnTestRerank: $<HTMLButtonElement>('#btnTestRerank'),
+  profileAutoExtractCheck: $<HTMLInputElement>('#profileAutoExtractCheck'),
+  agenticRecallCheck: $<HTMLInputElement>('#agenticRecallCheck'),
+  profileCountPill: $('#profileCountPill'),
+  profileCatSelect: $<HTMLSelectElement>('#profileCatSelect'),
+  profileFactInput: $<HTMLInputElement>('#profileFactInput'),
+  btnAddProfileFact: $<HTMLButtonElement>('#btnAddProfileFact'),
+  btnExtractProfileRecent: $<HTMLButtonElement>('#btnExtractProfileRecent'),
+  profileFactsList: $('#profileFactsList'),
   hintText: $('#hintText'),
   settingsModal: $('#settingsModal'),
   apiKeyInput: $<HTMLInputElement>('#apiKeyInput'),

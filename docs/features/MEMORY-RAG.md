@@ -46,3 +46,19 @@
 - **双轨评测体系**：仓库内置 6 分桶压力集（`npm run eval:memory`，支持 `--scale 10000` / `--live`）+ 权威公榜适配器（`npm run eval:public`，支持 ICLR 2025 LongMemEval 与 MIRACL-zh 自动拉取缓存评测）。
 
 详细方案与 Before/After 实测数据见：[docs/plans/RETRIEVAL-V2.md](../plans/RETRIEVAL-V2.md)。
+
+---
+
+## 5. Retrieval v3 升级：底座增广 + 独立用户画像层 + 流前 Agentic 深度回忆（已落地）
+
+基于 37,111 块全量 ICLR 2025 LongMemEval（940 真实会话）漏斗剖析与控制变量实验，完整落地三层增强：
+
+- **阶段 0 · 零 LLM 检索底座升级**（`lib/vector-slab.ts`、`lib/search.ts`、`lib/rag-recall.ts`）：
+  - 粗排扩至 `topK=150, maxPerSession=3`（且工作记忆 `kind='memory'` 豁免普通消息配额，覆盖会话数从 ~25 增至 50–75+）；精排池每会话保底至少 1 槽给 `role='user'` 发言块，根治 71%–75% 助手建议块挤占用户原话的掉榜问题；
+  - 向量池与混合检索原生支持 `dateFrom / dateTo / role` 过滤，零 LLM 中英相对时间窗解析自带 +7 天缓冲，聚合盘点类问句自动放宽至 Top-7 并启用向量底线，避免 QA Reranker `0.20` 误杀多会话局部证据。
+- **阶段 1 · ORM v5 独立跨会话用户画像层**（`lib/user-profile.ts`、`lib/orm/schema.ts`、`lib/http-search.ts`）：
+  - 独立 `userProfileFacts` 表（支持 6 类标签与 `pinned` 置顶零篡改保护），写时仅喂 `role='user'` 发言增量提炼（省 93% 输入 Token），读时复用已有 `queryVec` 本地 Int8 独立检索（不混入聊天大池、不走 QA Reranker `0.20` 硬门控），设置页提供完整增删改/置顶/提炼管理 UI；
+  - 120 强对抗会话（544 条原子画像）真模型实测：隐式偏好 `R@5` 从 **46.7% 跃升至 73.3%（R@10 达 86.7%，MRR 0.516）**。
+- **阶段 2 · 流前 Agentic 多步历史检索子循环**（`lib/agentic-recall.ts`、`lib/http-chat.ts`、`tests/retrieval-v3.test.mjs`）：
+  - 作为独立流前子代理运行（规避 DeepSeek 非思考模式禁止客户端 `function` 与 `deepseek_web_search` 混发的 400 限制，全通道兼容 Fast / V4-Pro / Hermes），仅对盘点/计数/多跳时间比较问句按需启动，提供 `search_history` 与 `read_session` 只读工具（≤ 3 轮、≤ 8 次调用、16s 超时自动 fail-open 回退单轮召回）并通过 `recall_trace` SSE 实时展示检索轨迹；
+  - 940 会话最难 25 道多会话计数题（84 目标会话）真模型实测：全收齐率从 **16.0% 跃升至 76.0%（4.75×）**，目标会话召回达 **89.3%（75/84）**。

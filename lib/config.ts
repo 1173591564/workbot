@@ -51,6 +51,8 @@ const defaults = {
   rerankBaseUrl: process.env.RERANK_BASE_URL || '',
   rerankApiKey: process.env.RERANK_API_KEY || '',
   rerankModel: process.env.RERANK_MODEL || '',
+  profileAutoExtract: process.env.PROFILE_AUTO_EXTRACT !== '0',
+  agenticRecall: process.env.AGENTIC_RECALL !== '0',
   systemPrompt:
     process.env.SYSTEM_PROMPT ||
     [
@@ -86,6 +88,7 @@ function pick(obj: Record<string, unknown>): Record<string, unknown> {
     'autoCompact', 'autoCompactThreshold',
     'embeddingBaseUrl', 'embeddingApiKey', 'embeddingModel',
     'rerankBaseUrl', 'rerankApiKey', 'rerankModel',
+    'profileAutoExtract', 'agenticRecall',
   ]) {
     if (obj[k] !== undefined && obj[k] !== null && obj[k] !== '') out[k] = obj[k];
   }
@@ -170,6 +173,8 @@ export function setConfig(patch: Partial<typeof defaults> & { systemPrompt?: str
   if (typeof patch.rerankModel === 'string') {
     current.rerankModel = patch.rerankModel.trim().slice(0, 120);
   }
+  if (typeof patch.profileAutoExtract === 'boolean') current.profileAutoExtract = patch.profileAutoExtract;
+  if (typeof patch.agenticRecall === 'boolean') current.agenticRecall = patch.agenticRecall;
   // 允许清空：留空表示「不要系统提示词」。以前这里判了 trim() 非空，
   // 用户把内容全删掉点保存，看到的却是旧提示词还在。
   if (typeof patch.systemPrompt === 'string') {
@@ -215,6 +220,8 @@ export function publicConfig() {
     hasRerankKey: rrKey.length > 4,
     rerankKeyHint: rrKey ? `${rrKey.slice(0, 3)}••••${rrKey.slice(-4)}` : '',
     rerankKeyReused,
+    profileAutoExtract: current.profileAutoExtract !== false,
+    agenticRecall: current.agenticRecall !== false,
     // 脚本岛动作的确认策略（confirm/auto）——前端据此决定是否弹确认条
     scriptActions: SCRIPT_ACTIONS_MODE,
     // 脚本岛能读多少数据（strict = 只发 reads ∪ edits；legacy = 整份 data）
