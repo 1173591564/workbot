@@ -51,10 +51,16 @@ async function sendHere(page, text, expectMsgs) {
   await page.fill('#input', text);
   await page.click('#btnDeep');
   await page.click('#btnSend');
-  await waitFor(() => page.evaluate((n) => document.querySelectorAll('.msg').length >= n, expectMsgs), {
-    timeout: 30_000, what: '这一轮的消息渲染出来',
+  // 必须等助手消息真正落库拿到 data-id（只数 .msg 会在流式占位刚挂出时就提前返回）
+  await waitFor(() => page.evaluate((n) => document.querySelectorAll('.msg[data-id]').length >= n, expectMsgs), {
+    timeout: 30_000, what: '这一轮的消息落库并渲染出来',
   });
-  await page.waitForTimeout(400);   // 服务端把 running 标记清掉
+  // 等本轮结束后的基线对账 / 哨兵请求落定，避免它在「另一台设备」写入后才返回从而把远端消息吃进基线
+  await page.waitForResponse(
+    (r) => r.request().method() === 'GET' && new URL(r.url()).pathname === '/api/sessions' && r.ok(),
+    { timeout: 10_000 },
+  );
+  await page.waitForTimeout(50);
 }
 
 /** 当前最新的一条会话 id（页面刚发完一轮，服务端按 updatedAt 排序） */
