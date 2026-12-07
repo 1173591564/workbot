@@ -43,6 +43,8 @@ import {
   syncDeepUI,
   trackDeepRun,
   untrackDeepRun,
+  testEmbeddingFromSettings,
+  reindexSearchFromSettings,
 } from './shell.js';
 
 hooks.applyAccurateCV = applyAccurateCV;
@@ -384,6 +386,8 @@ function bindEvents() {
   $('#btnSettings').addEventListener('click', openSettings);
   $('#btnCloseSettings').addEventListener('click', closeSettings);
   $('#btnSaveSettings').addEventListener('click', saveSettings);
+  els.btnTestEmbed?.addEventListener('click', () => void testEmbeddingFromSettings());
+  els.btnReindexSearch?.addEventListener('click', () => void reindexSearchFromSettings());
   /* 安卓壳返回键委派：能关 UI 就关 UI，没事可关才退出 app。
      MainActivity.onBackPressed 只看这个函数的返回值——返回 false 就 finish()。
      顺序按「离用户最近的浮层先关」排，并且必须覆盖所有会盖住聊天流的层级：

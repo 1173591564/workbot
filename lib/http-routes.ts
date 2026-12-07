@@ -20,6 +20,8 @@ import { handleFiles } from './http-files.js';
 import { handleSessions } from './http-sessions.js';
 import { handleSurfaces } from './http-surfaces.js';
 import { handleUsage } from './http-usage.js';
+import { handleSearch } from './http-search.js';
+import { scheduleVectorBackfill } from './search-index.js';
 import { handleChat } from './http-chat.js';
 import { buildInfo } from './build-info.js';
 import crypto from 'node:crypto';
@@ -50,6 +52,7 @@ export async function handleRequest(req: Req, res: Res, { authToken }: { authTok
     if (pathname === '/api/config' && method === 'POST') {
       const patch = await readJsonBody(req);
       const next = setConfig(patch);
+      if (next.embeddingBaseUrl && next.embeddingModel) scheduleVectorBackfill(150);
       return json(res, 200, { ...next, models: MODELS, browserPreview: browserPreviewEnabled() });
     }
 
@@ -70,6 +73,7 @@ export async function handleRequest(req: Req, res: Res, { authToken }: { authTok
     if (await handleSessions(req, res, { pathname, method })) return;
     if (await handleSurfaces(req, res, { pathname, method })) return;
     if (await handleUsage(req, res, { pathname, method })) return;
+    if (await handleSearch(req, res, { pathname, method })) return;
     if (await handleChat(req, res, { pathname, method })) return;
 
     if (pathname === '/api/health') {

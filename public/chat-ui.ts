@@ -104,6 +104,37 @@ export function bindSessionSearch() {
 
 /* ============ 5. 会话列表 ============ */
 
+const MATCH_BADGES: Record<string, string> = {
+  hybrid: '混合',
+  vector: '语义',
+  memory: '记忆',
+};
+
+/** XSS 安全的关键词高亮节点构造（纯 textNode + <mark>，绝不拼接 raw HTML） */
+function buildHighlightedSnippet(text: string, terms: string[] = []): HTMLElement {
+  const span = el('span', 's-snippet');
+  const cleanTerms = [...new Set(terms.map((t) => String(t || '').trim()).filter((t) => t.length >= 1))]
+    .sort((a, b) => b.length - a.length)
+    .slice(0, 8);
+  if (!cleanTerms.length) {
+    span.textContent = text;
+    return span;
+  }
+  const escaped = cleanTerms.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  const re = new RegExp(`(${escaped.join('|')})`, 'gi');
+  let last = 0;
+  for (const m of text.matchAll(re)) {
+    const idx = m.index ?? -1;
+    if (idx < last) continue;
+    if (idx > last) span.append(document.createTextNode(text.slice(last, idx)));
+    const mark = el('mark', '', m[0]);
+    span.append(mark);
+    last = idx + m[0].length;
+  }
+  if (last < text.length) span.append(document.createTextNode(text.slice(last)));
+  return span;
+}
+
 export function renderSessionList() {
   els.sessionList.innerHTML = '';
   if (!state.sessions.length) {
@@ -113,10 +144,15 @@ export function renderSessionList() {
         : '还没有对话记录\n点上面「开启新对话」开始'));
     return;
   }
-  const groups: Record<string, typeof state.sessions> = { 今天: [], 更早: [] };
-  const today = new Date().toDateString();
-  for (const s of state.sessions) {
-    (new Date(s.updatedAt).toDateString() === today ? groups['今天'] : groups['更早']).push(s);
+  // 搜索态按服务端 RRF 相关度排序（不再按「今天/更早」打散相关度顺序）
+  const groups: Record<string, typeof state.sessions> = state.sessionQuery
+    ? { [`相关对话 · ${state.sessions.length}`]: state.sessions }
+    : { 今天: [], 更早: [] };
+  if (!state.sessionQuery) {
+    const today = new Date().toDateString();
+    for (const s of state.sessions) {
+      (new Date(s.updatedAt).toDateString() === today ? groups['今天'] : groups['更早']).push(s);
+    }
   }
   for (const [label, list] of Object.entries(groups)) {
     if (!list.length) continue;
@@ -127,8 +163,15 @@ export function renderSessionList() {
       // 正文命中时标题下面再挂一行摘要，所以标题/摘要要包成一块竖排，
       // 不然它们会被 .session-item 的横排 flex 摆成同一行
       const main = el('div', 's-main');
-      main.append(el('span', 's-title', s.title || '新对话'));
-      if (s.snippet) main.append(el('span', 's-snippet', s.snippet));
+      const titleRow = el('div', 's-title-row');
+      titleRow.append(el('span', 's-title', s.title || '新对话'));
+      if (state.sessionQuery && s.matchType && MATCH_BADGES[s.matchType]) {
+        titleRow.append(el('span', `s-match-tag is-${s.matchType}`, MATCH_BADGES[s.matchType]));
+      }
+      main.append(titleRow);
+      if (s.snippet) {
+        main.append(buildHighlightedSnippet(s.snippet, Array.isArray(s.matchedTerms) ? s.matchedTerms : [state.sessionQuery]));
+      }
       item.append(main);
       if (s.model === 'deepseek-v4-pro') item.append(el('span', 's-badge', 'Pro'));
       if (s.hermesId) item.append(el('span', 's-badge deep', '深度'));
@@ -168,7 +211,7 @@ export function renderSessionList() {
       });
       item.append(del);
       item.addEventListener('click', () => {
-        openSession(s.id);
+        openSession(s.id, { focusNodeId: s.hitNodeId || null });
         els.app.classList.remove('mobile-open');
       });
       els.sessionList.append(item);
@@ -176,7 +219,7 @@ export function renderSessionList() {
   }
 }
 
-export async function openSession(id: string) {
+export async function openSession(id: string, opts?: { focusNodeId?: string | null }) {
   clearStreamAnchor();
   if (state.streaming) hooks.stopStreaming();
   state.streamToken += 1;   // 让旧会话里在途的流作废
@@ -210,7 +253,20 @@ export async function openSession(id: string) {
     els.chatTitle.textContent = session.title || '';
     renderMessages();
     renderSessionList();
-    scrollToBottom(true);
+    if (opts?.focusNodeId) {
+      const hitEl = els.messages.querySelector<HTMLElement>(`.msg[data-id="${cssEscape(opts.focusNodeId)}"]`);
+      if (hitEl) {
+        requestAnimationFrame(() => {
+          hitEl.scrollIntoView({ block: 'center', behavior: 'smooth' });
+          hitEl.classList.add('msg-search-hit');
+          window.setTimeout(() => hitEl.classList.remove('msg-search-hit'), 2200);
+        });
+      } else {
+        scrollToBottom(true);
+      }
+    } else {
+      scrollToBottom(true);
+    }
     // 刚切到这个会话：以服务端当前状态为基线，别把「切会话」当外部更新
     hooks.sessionBaseline();
     // 断连恢复: 这个会话的深度任务还在跑——开始追踪,跑完自动更新

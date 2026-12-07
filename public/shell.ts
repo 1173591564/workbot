@@ -27,9 +27,78 @@ export function fillSettingsForm() {
     const valid = ['0', '128000', '256000', '512000'];
     els.autoCompactSelect.value = valid.includes(String(t)) ? String(t) : '256000';
   }
+  if (els.embedBaseUrlInput) els.embedBaseUrlInput.value = state.config.embeddingBaseUrl || '';
+  if (els.embedModelInput) els.embedModelInput.value = state.config.embeddingModel || '';
+  if (els.embedApiKeyInput) {
+    els.embedApiKeyInput.value = '';
+    els.embedApiKeyInput.placeholder = state.config.hasEmbeddingKey
+      ? `已保存 ${state.config.embeddingKeyHint}（留空则不修改）`
+      : 'Embedding API Key（本机 Ollama 可留空）';
+  }
+  void refreshSearchStatusBadge();
   els.searchStatus.innerHTML =
     '联网搜索 / 阅读链接 / 文件解析都由 <code>api.deepseek.com</code> 服务端完成，' +
     '只支持 <code>deepseek-flash</code>；切到 <code>deepseek-v4-pro</code> 时自动停用。';
+}
+
+export async function refreshSearchStatusBadge() {
+  const pill = els.embedStatusPill;
+  if (!pill) return;
+  try {
+    const st = await api('/api/search/status');
+    const eng = st.engine === 'sqlite-fts5' ? 'SQLite FTS5' : 'File BM25';
+    if (st.embeddingConfigured) {
+      pill.textContent = `混合语义 · ${st.vectorizedChunks}/${st.totalChunks} 块`;
+      pill.classList.add('is-hybrid');
+    } else {
+      pill.textContent = `${eng} · ${st.totalChunks} 块`;
+      pill.classList.remove('is-hybrid');
+    }
+  } catch {
+    pill.textContent = '零配置 FTS5';
+  }
+}
+
+export async function testEmbeddingFromSettings() {
+  const btn = els.btnTestEmbed;
+  if (!btn) return;
+  btn.disabled = true;
+  const orig = btn.textContent;
+  btn.textContent = '测试中…';
+  try {
+    const payload: Record<string, string> = {};
+    const baseUrl = els.embedBaseUrlInput?.value.trim() || '';
+    const apiKey = els.embedApiKeyInput?.value.trim() || '';
+    const model = els.embedModelInput?.value.trim() || '';
+    if (baseUrl) payload.embeddingBaseUrl = baseUrl;
+    if (apiKey) payload.embeddingApiKey = apiKey;
+    if (model) payload.embeddingModel = model;
+    const r = await api('/api/test-embedding', { method: 'POST', body: JSON.stringify(payload) });
+    toast(`Embedding 连通正常：${r.model}（${r.dim} 维，${r.ms}ms）`);
+  } catch (err) {
+    toast(errorMessage(err, 'Embedding 测试失败'), true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
+  }
+}
+
+export async function reindexSearchFromSettings() {
+  const btn = els.btnReindexSearch;
+  if (!btn) return;
+  btn.disabled = true;
+  const orig = btn.textContent;
+  btn.textContent = '重建中…';
+  try {
+    const st = await api('/api/search/reindex', { method: 'POST', body: JSON.stringify({ force: true }) });
+    toast(`搜索索引已重建（共 ${st.totalChunks} 块${st.embeddingConfigured ? '，向量后台补全中' : ''}）`);
+    await refreshSearchStatusBadge();
+  } catch (err) {
+    toast(errorMessage(err, '索引重建失败'), true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
+  }
 }
 
 export function openSettings() {
@@ -53,6 +122,7 @@ export async function saveSettings() {
     baseUrl?: string; webSearch: boolean; readUrl: boolean; thinking: boolean;
     safety: boolean; title: boolean; systemPrompt: string; apiKey?: string;
     autoCompact?: boolean; autoCompactThreshold?: number;
+    embeddingBaseUrl?: string; embeddingApiKey?: string; embeddingModel?: string;
   } = {
     baseUrl: els.baseUrlInput.value.trim() || undefined,
     webSearch: els.searchCheck.checked,
@@ -68,6 +138,10 @@ export async function saveSettings() {
     patch.autoCompact = threshold > 0;
     patch.autoCompactThreshold = threshold;
   }
+  if (els.embedBaseUrlInput) patch.embeddingBaseUrl = els.embedBaseUrlInput.value.trim();
+  if (els.embedModelInput) patch.embeddingModel = els.embedModelInput.value.trim();
+  const embKey = els.embedApiKeyInput?.value.trim() || '';
+  if (embKey) patch.embeddingApiKey = embKey;
   const key = els.apiKeyInput.value.trim();
   if (key) patch.apiKey = key;
 

@@ -336,6 +336,21 @@
         <span class="field-hint">决定助手的语气和边界，改动立即生效于新消息。</span>
       </label>
 
+      <div class="field embed-box">
+        <div class="embed-box-head">
+          <span class="field-label">混合语义检索（Embedding · 可选）</span>
+          <span class="embed-status-pill" id="embedStatusPill">零配置 FTS5</span>
+        </div>
+        <span class="field-hint">默认零配置已启用中文 FTS5 全文检索；填入任意 OpenAI 兼容 Embedding（如硅基流动 <code>BAAI/bge-m3</code>、通义或本机 Ollama）即可开启向量语义 + RRF 混合检索。</span>
+        <input type="text" id="embedBaseUrlInput" placeholder="https://api.siliconflow.cn/v1（留空=零配置 FTS5）" spellcheck="false">
+        <input type="password" id="embedApiKeyInput" placeholder="Embedding API Key（本机 Ollama 可留空）" autocomplete="off" spellcheck="false">
+        <input type="text" id="embedModelInput" placeholder="BAAI/bge-m3" spellcheck="false">
+        <div class="backup-row">
+          <button class="btn-ghost small" id="btnTestEmbed" type="button">测试 Embedding</button>
+          <button class="btn-ghost small" id="btnReindexSearch" type="button">重建搜索索引</button>
+        </div>
+      </div>
+
       <div class="field">
         <span class="field-label">数据备份</span>
         <div class="backup-row">

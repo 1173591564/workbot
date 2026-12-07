@@ -239,6 +239,7 @@ export function importSessions(incoming: unknown): { imported: number; skipped: 
       for (const s of store.sessions) putSession(db, s);
     });
     evictOverflow();
+    emitSessionChange({ type: 'sessions_imported' });
   }
   return { imported, skipped, rejected };
 }
@@ -344,6 +345,7 @@ export function createSession({ title = '新对话', model = 'deepseek-flash' }:
 export function updateSession(id: string, patch: Partial<ChatSession> & { forceHermes?: boolean } = {}) {
   const s = getSession(id);
   if (!s) return null;
+  const prevTitle = s.title;
   if (typeof patch.title === 'string') s.title = patch.title.slice(0, 80);
   if (typeof patch.model === 'string') s.model = patch.model;
   // hermesId: 深度模式会话绑定的 hermes 会话 id（cb-<sessionId>），绑定后不变——
@@ -358,6 +360,7 @@ export function updateSession(id: string, patch: Partial<ChatSession> & { forceH
   }
   s.updatedAt = Date.now();
   write((db) => persistSessionHead(db, s));
+  if (s.title !== prevTitle) emitSessionChange({ type: 'title_updated', sessionId: s.id, title: s.title });
   return s;
 }
 
@@ -368,6 +371,7 @@ export function updateNodeContent(sessionId: string, nodeId: string, content: st
   if (!n) return null;
   n.content = content;
   write((db) => upsertNode(db, sessionId, n));
+  emitSessionChange({ type: 'node_upsert', sessionId, title: s.title, node: n });
   return n;
 }
 
@@ -382,6 +386,7 @@ export function deleteSession(id: string): boolean {
       }
       dropSessionRows(db, id);
     });
+    emitSessionChange({ type: 'session_deleted', sessionId: id });
   }
   return store.sessions.length !== before;
 }
@@ -432,6 +437,7 @@ export function addNode(sessionId: string, { parentId = null, role, content = ''
     persistNode(db, s.id, node);
     persistSessionHead(db, s);
   });
+  emitSessionChange({ type: 'node_upsert', sessionId: s.id, title: s.title, node });
   return node;
 }
 
@@ -443,6 +449,23 @@ export const evictionProtected: Set<string> = new Set();
 const dropHooks: Array<(sessionId: string) => void> = [];
 export function onSessionDrop(fn: (sessionId: string) => void) {
   dropHooks.push(fn);
+}
+
+export type SessionChangeEvent =
+  | { type: 'node_upsert'; sessionId: string; title: string; node: ChatNode }
+  | { type: 'nodes_removed'; sessionId: string; nodeIds: string[] }
+  | { type: 'session_deleted'; sessionId: string }
+  | { type: 'title_updated'; sessionId: string; title: string }
+  | { type: 'sessions_imported' };
+
+const changeHooks: Array<(evt: SessionChangeEvent) => void> = [];
+export function onSessionChange(fn: (evt: SessionChangeEvent) => void): void {
+  changeHooks.push(fn);
+}
+function emitSessionChange(evt: SessionChangeEvent): void {
+  for (const fn of changeHooks) {
+    try { fn(evt); } catch { /* 写穿透订阅方尽力而为 */ }
+  }
 }
 
 /** 容量淘汰统一入口：受害者按 updatedAt 升序（最久未动先出），受保护的跳过。
@@ -500,6 +523,7 @@ export function truncatePathFrom(sessionId: string, nodeId: string): ChatNode[] 
     dropNodes(db, [...doomed]);
     persistSessionHead(db, s);
   });
+  emitSessionChange({ type: 'nodes_removed', sessionId, nodeIds: [...doomed] });
   return removed;
 }
 

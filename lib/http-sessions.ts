@@ -36,6 +36,7 @@ import {
   updateManualMemory,
 } from './memory.js';
 import { compactSessionMemory } from './memory-compactor.js';
+import { searchSessionsHybrid } from './search.js';
 import {
   json,
   readJsonBody,
@@ -57,7 +58,8 @@ export async function handleSessions(req: Req, res: Res, { pathname, method }: R
     } catch {
       q = '';
     }
-    return json(res, 200, { sessions: listSessions(q), query: q });
+    const sessions = q ? await searchSessionsHybrid(q) : listSessions('');
+    return json(res, 200, { sessions, query: q });
   }
 
   if (pathname === '/api/export' && method === 'GET') {
