@@ -166,8 +166,15 @@ export function renderSessionList() {
       const main = el('div', 's-main');
       const titleRow = el('div', 's-title-row');
       titleRow.append(el('span', 's-title', s.title || '新对话'));
-      if (state.sessionQuery && s.matchType && MATCH_BADGES[s.matchType]) {
-        titleRow.append(el('span', `s-match-tag is-${s.matchType}`, MATCH_BADGES[s.matchType]));
+      if (state.sessionQuery) {
+        if (s.reranked) {
+          titleRow.append(el('span', 's-match-tag is-rerank', '精排'));
+        } else if (s.matchType && MATCH_BADGES[s.matchType]) {
+          titleRow.append(el('span', `s-match-tag is-${s.matchType}`, MATCH_BADGES[s.matchType]));
+        }
+        if (s.sourceDate) {
+          titleRow.append(el('span', 's-match-date', String(s.sourceDate)));
+        }
       }
       main.append(titleRow);
       if (s.snippet) {
@@ -1052,9 +1059,15 @@ function renderRecallBar(slot: HTMLElement, items: import('../lib/types.js').Rec
     const btn = el('button', 'recall-item');
     btn.type = 'button';
     const itemHead = el('div', 'recall-item-head');
-    itemHead.append(el('span', '', it.sessionTitle || '历史对话'));
+    itemHead.append(el('span', 'recall-item-title', it.sessionTitle || '历史对话'));
+    if (it.sourceDate) {
+      itemHead.append(el('span', 'recall-date', it.sourceDate));
+    }
     const tagText = it.kind === 'memory' ? '工作记忆' : (MATCH_BADGES[it.matchType] || '历史');
     itemHead.append(el('span', `s-match-tag is-${it.matchType}`, tagText));
+    if (it.reranked) {
+      itemHead.append(el('span', 's-match-tag is-rerank', '精排'));
+    }
     btn.append(itemHead);
     btn.append(el('span', 'recall-item-snip', it.snippet || ''));
     btn.addEventListener('click', () => {

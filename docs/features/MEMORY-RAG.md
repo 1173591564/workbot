@@ -37,8 +37,12 @@
 
 ---
 
-## 4. 下一阶段演进（Retrieval v2）
+## 4. Retrieval v2 升级（已落地）
 
-面向个人/小团队中长期规模（1 万–10 万分块 + 2–6 万字超长报告 + 200+ 轮超长对话），下一阶段规划包括：确定性 6 分桶压力回归集、Markdown Contextual 分块与去截断、ORM v4 + 内存常驻 Int8 向量 Slab、可选 Cross-Encoder Reranker 精排与拒答门控、以及带精确 `[YYYY-MM-DD]` 日期与邻块扩展的跨会话 RAG。
+面向个人/小团队中长期规模（1 万–10 万分块 + 2–6 万字超长报告 + 200+ 轮超长对话），已完整落地 R0–R3：
+- **去截断与 Contextual 分块**（`lib/tokenizer.ts`）：两阶段 1600-token 分词（根治 560 字中文块尾丢词）、Markdown 标题与代码围栏感知分块（上限 128 块 ≈ 6 万字）、中英口语虚词过滤（严守保留否定/约束词）及 `[会话标题 · YYYY-MM-DD · 章节]` 上下文前缀。
+- **ORM v4 惰性回表 + 常驻 Int8 向量池**（`lib/orm/schema.ts`、`lib/orm/migrations.ts`、`lib/vector-slab.ts`、`lib/search-index.ts`、`lib/search.ts`）：`isActive` 分支写穿透 + `rowid` 对齐 FTS5 更新（消除 O(N²) 删表）+ 仅按候选 ID `WHERE id IN (...)` 懒回表 + 对称 Int8 连续内存向量池（体积 -75%，向下兼容 v3 Float32），9,731 块规模查询 p50 压至 **4–6 ms**。
+- **可选 Cross-Encoder Reranker + 带日期邻块 RAG**（`lib/reranker.ts`、`lib/rag-recall.ts`、`lib/http-search.ts`）：侧栏搜索与跨会话 RAG 共用 `/rerank` 精排（同源且 Key 留空自动复用 Embedding Key、8s 超时无缝降级 RRF）、绝对分拒答门控、每条跨会话注入强制标明 `[YYYY-MM-DD]` 日期并支持 `[idx-1, idx+1]` 邻块拼补。
+- **双轨评测体系**：仓库内置 6 分桶压力集（`npm run eval:memory`，支持 `--scale 10000` / `--live`）+ 权威公榜适配器（`npm run eval:public`，支持 ICLR 2025 LongMemEval 与 MIRACL-zh 自动拉取缓存评测）。
 
-完整工程实施计划见：[docs/plans/RETRIEVAL-V2.md](../plans/RETRIEVAL-V2.md)。
+详细方案与 Before/After 实测数据见：[docs/plans/RETRIEVAL-V2.md](../plans/RETRIEVAL-V2.md)。

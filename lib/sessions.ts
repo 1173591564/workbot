@@ -244,6 +244,15 @@ export function importSessions(incoming: unknown): { imported: number; skipped: 
   return { imported, skipped, rejected };
 }
 
+/** 轻量只读会话头列表（不深拷贝节点树，供侧栏搜索标题匹配等热路径使用） */
+export function listSessionHeads(): Array<{ id: string; title: string; updatedAt: number }> {
+  return store.sessions.map((s) => ({
+    id: s.id,
+    title: s.title,
+    updatedAt: s.updatedAt || 0,
+  }));
+}
+
 /** 全量导出（含节点树）。给 /api/export 与工作台快照一起打包。 */
 export function exportSessions() {
   return JSON.parse(JSON.stringify(store.sessions));
@@ -346,6 +355,7 @@ export function updateSession(id: string, patch: Partial<ChatSession> & { forceH
   const s = getSession(id);
   if (!s) return null;
   const prevTitle = s.title;
+  const prevLeaf = s.leafId;
   if (typeof patch.title === 'string') s.title = patch.title.slice(0, 80);
   if (typeof patch.model === 'string') s.model = patch.model;
   // hermesId: 深度模式会话绑定的 hermes 会话 id（cb-<sessionId>），绑定后不变——
@@ -361,6 +371,7 @@ export function updateSession(id: string, patch: Partial<ChatSession> & { forceH
   s.updatedAt = Date.now();
   write((db) => persistSessionHead(db, s));
   if (s.title !== prevTitle) emitSessionChange({ type: 'title_updated', sessionId: s.id, title: s.title });
+  if (s.leafId !== prevLeaf) emitSessionChange({ type: 'branch_changed', sessionId: s.id });
   return s;
 }
 
@@ -456,6 +467,7 @@ export type SessionChangeEvent =
   | { type: 'nodes_removed'; sessionId: string; nodeIds: string[] }
   | { type: 'session_deleted'; sessionId: string }
   | { type: 'title_updated'; sessionId: string; title: string }
+  | { type: 'branch_changed'; sessionId: string }
   | { type: 'sessions_imported' };
 
 const changeHooks: Array<(evt: SessionChangeEvent) => void> = [];
@@ -532,9 +544,11 @@ export function setLeaf(sessionId: string, nodeId: string | null): SessionTree |
   const s = getSession(sessionId);
   if (!s) return null;
   if (nodeId && !findNode(s, nodeId)) return null;
+  const prevLeaf = s.leafId;
   s.leafId = nodeId || null;
   s.updatedAt = Date.now();
   write((db) => persistSessionHead(db, s));
+  if (s.leafId !== prevLeaf) emitSessionChange({ type: 'branch_changed', sessionId: s.id });
   return s;
 }
 

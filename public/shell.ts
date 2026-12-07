@@ -35,6 +35,16 @@ export function fillSettingsForm() {
       ? `已保存 ${state.config.embeddingKeyHint}（留空则不修改）`
       : 'Embedding API Key（本机 Ollama 可留空）';
   }
+  if (els.rerankBaseUrlInput) els.rerankBaseUrlInput.value = state.config.rerankBaseUrl || '';
+  if (els.rerankModelInput) els.rerankModelInput.value = state.config.rerankModel || '';
+  if (els.rerankApiKeyInput) {
+    els.rerankApiKeyInput.value = '';
+    els.rerankApiKeyInput.placeholder = state.config.hasRerankKey
+      ? `已保存 ${state.config.rerankKeyHint}（留空则不修改）`
+      : (state.config.rerankKeyReused
+        ? '同域名自动复用 Embedding Key（留空即可）'
+        : 'Rerank API Key（同域名留空自动复用）');
+  }
   void refreshSearchStatusBadge();
   els.searchStatus.innerHTML =
     '联网搜索 / 阅读链接 / 文件解析都由 <code>api.deepseek.com</code> 服务端完成，' +
@@ -43,19 +53,60 @@ export function fillSettingsForm() {
 
 export async function refreshSearchStatusBadge() {
   const pill = els.embedStatusPill;
-  if (!pill) return;
+  const rrPill = els.rerankStatusPill;
+  if (!pill && !rrPill) return;
   try {
     const st = await api('/api/search/status');
     const eng = st.engine === 'sqlite-fts5' ? 'SQLite FTS5' : 'File BM25';
-    if (st.embeddingConfigured) {
-      pill.textContent = `混合语义 · ${st.vectorizedChunks}/${st.totalChunks} 块`;
-      pill.classList.add('is-hybrid');
-    } else {
-      pill.textContent = `${eng} · ${st.totalChunks} 块`;
-      pill.classList.remove('is-hybrid');
+    if (pill) {
+      if (st.embeddingConfigured) {
+        pill.textContent = `混合 Int8 · ${st.vectorizedChunks}/${st.totalChunks} 块`;
+        pill.classList.add('is-hybrid');
+      } else {
+        pill.textContent = `${eng} · ${st.totalChunks} 块`;
+        pill.classList.remove('is-hybrid');
+      }
+    }
+    if (rrPill) {
+      if (st.rerankConfigured) {
+        rrPill.textContent = st.rerankKeyReused ? '精排已启用 · 复用 Key' : '精排已启用';
+        rrPill.classList.add('is-hybrid');
+      } else {
+        rrPill.textContent = '未启用';
+        rrPill.classList.remove('is-hybrid');
+      }
     }
   } catch {
-    pill.textContent = '零配置 FTS5';
+    if (pill) pill.textContent = '零配置 FTS5';
+    if (rrPill) rrPill.textContent = '未启用';
+  }
+}
+
+export async function testRerankFromSettings() {
+  const btn = els.btnTestRerank;
+  if (!btn) return;
+  btn.disabled = true;
+  const orig = btn.textContent;
+  btn.textContent = '测试中…';
+  try {
+    const payload: Record<string, string> = {};
+    const baseUrl = els.rerankBaseUrlInput?.value.trim() || '';
+    const apiKey = els.rerankApiKeyInput?.value.trim() || '';
+    const model = els.rerankModelInput?.value.trim() || '';
+    const embBaseUrl = els.embedBaseUrlInput?.value.trim() || '';
+    const embApiKey = els.embedApiKeyInput?.value.trim() || '';
+    if (baseUrl) payload.rerankBaseUrl = baseUrl;
+    if (apiKey) payload.rerankApiKey = apiKey;
+    if (model) payload.rerankModel = model;
+    if (embBaseUrl) payload.embeddingBaseUrl = embBaseUrl;
+    if (embApiKey) payload.embeddingApiKey = embApiKey;
+    const r = await api('/api/test-rerank', { method: 'POST', body: JSON.stringify(payload) });
+    toast(`Reranker 连通正常：${r.model}（${r.ms}ms${r.keyReused ? '，已复用 Embedding Key' : ''}）`);
+  } catch (err) {
+    toast(errorMessage(err, 'Reranker 测试失败'), true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
   }
 }
 
@@ -127,6 +178,7 @@ export async function saveSettings() {
     safety: boolean; title: boolean; systemPrompt: string; apiKey?: string;
     autoCompact?: boolean; autoCompactThreshold?: number;
     embeddingBaseUrl?: string; embeddingApiKey?: string; embeddingModel?: string;
+    rerankBaseUrl?: string; rerankApiKey?: string; rerankModel?: string;
   } = {
     baseUrl: els.baseUrlInput.value.trim() || undefined,
     webSearch: els.searchCheck.checked,
@@ -146,6 +198,10 @@ export async function saveSettings() {
   if (els.embedModelInput) patch.embeddingModel = els.embedModelInput.value.trim();
   const embKey = els.embedApiKeyInput?.value.trim() || '';
   if (embKey) patch.embeddingApiKey = embKey;
+  if (els.rerankBaseUrlInput) patch.rerankBaseUrl = els.rerankBaseUrlInput.value.trim();
+  if (els.rerankModelInput) patch.rerankModel = els.rerankModelInput.value.trim();
+  const rrKey = els.rerankApiKeyInput?.value.trim() || '';
+  if (rrKey) patch.rerankApiKey = rrKey;
   const key = els.apiKeyInput.value.trim();
   if (key) patch.apiKey = key;
 

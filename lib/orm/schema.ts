@@ -3,7 +3,7 @@
  * （那是文档，不是整库），会话树拆成 sessions + nodes 行。
  */
 
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 export const TABLES: Record<string, { pk: string; columns: Record<string, string>; indexes?: string[][] }> = {
   meta: {
@@ -148,20 +148,27 @@ export const TABLES: Record<string, { pk: string; columns: Record<string, string
       kind: 'text',
       role: 'text',
       title: 'text',
+      section: 'text',
+      chunkIndex: 'int',
+      sourceCreatedAt: 'int',
+      isActive: 'bool',
       content: 'text',
       tokens: 'text',
       contentHash: 'text',
       vecModel: 'text',
       vecDim: 'int',
+      vecCodec: 'text',
+      vecScale: 'real',
       vec: 'blob',
       updatedAt: 'int',
     },
-    indexes: [['sessionId'], ['nodeId'], ['kind']],
+    indexes: [['sessionId'], ['nodeId'], ['kind'], ['isActive', 'sessionId'], ['vecModel']],
   },
 };
 
 export function sqlType(type: string): string {
   if (type === 'int' || type === 'bool') return 'INTEGER';
+  if (type === 'real') return 'REAL';
   if (type === 'blob') return 'BLOB';
   return 'TEXT';
 }
@@ -180,7 +187,7 @@ export function encodeCell(type: string, value: unknown): string | number | Uint
   }
   if (type === 'json') return typeof value === 'string' ? value : JSON.stringify(value);
   if (type === 'bool') return value ? 1 : 0;
-  if (type === 'int') return Number(value);
+  if (type === 'int' || type === 'real') return Number(value);
   return String(value);
 }
 
@@ -200,7 +207,7 @@ export function decodeCell(type: string, value: unknown): unknown {
     try { return JSON.parse(value); } catch { return null; }
   }
   if (type === 'bool') return value === 1 || value === true || value === '1';
-  if (type === 'int') return Number(value);
+  if (type === 'int' || type === 'real') return Number(value);
   return String(value);
 }
 

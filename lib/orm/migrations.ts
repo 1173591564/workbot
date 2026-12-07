@@ -79,6 +79,32 @@ export const MIGRATIONS = [
       );
     },
   },
+  {
+    version: 4,
+    name: 'retrieval_v2_chunks',
+    up(engine: Db) {
+      if (engine.kind !== 'sqlite') return;
+      // 老库从 v3 升 v4 时幂等补齐 Retrieval v2 列（新库跑完 v1/v3 时已由最新 TABLES 建出）
+      const extraCols: Array<[string, string]> = [
+        ['section', 'TEXT'],
+        ['chunkIndex', 'INTEGER DEFAULT 0'],
+        ['sourceCreatedAt', 'INTEGER'],
+        ['isActive', 'INTEGER DEFAULT 1'],
+        ['vecCodec', 'TEXT'],
+        ['vecScale', 'REAL'],
+      ];
+      for (const [col, defSql] of extraCols) {
+        try {
+          engine.exec(`ALTER TABLE searchChunks ADD COLUMN ${ident(col)} ${defSql}`);
+        } catch (err) {
+          if (!/duplicate column/i.test(errorMessage(err))) throw err;
+        }
+      }
+      engine.exec('UPDATE searchChunks SET isActive = 1 WHERE isActive IS NULL');
+      engine.exec('CREATE INDEX IF NOT EXISTS searchChunks_isActive_sessionId ON searchChunks (isActive, sessionId)');
+      engine.exec('CREATE INDEX IF NOT EXISTS searchChunks_vecModel ON searchChunks (vecModel)');
+    },
+  },
 ];
 
 if (MIGRATIONS[MIGRATIONS.length - 1].version !== SCHEMA_VERSION) {

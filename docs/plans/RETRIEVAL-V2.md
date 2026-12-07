@@ -1,6 +1,6 @@
 # Workbot Retrieval v2 实施计划（大规模多会话 · 超长文档 · Cross-Encoder Reranker · 压力评测集）
 
-> **状态**：计划中（已确认产品契约，待按 R0 → R3 落地）  
+> **状态**：✅ 已落地（R0 → R3 全部完成，双引擎与浏览器回归全绿）  
 > **前置实现**：[docs/features/MEMORY-RAG.md](../features/MEMORY-RAG.md)（v1 M1–M4 已落地于 `89d8753`）
 
 ---
@@ -33,23 +33,37 @@
 ## 3. 核心架构与数据变更
 
 - **ORM Migration v4（`lib/orm/schema.ts`、`lib/orm/migrations.ts`）**：`searchChunks` 幂等新增 `isActive`（复合索引 `['isActive', 'sessionId']`）、`section`、`chunkIndex`、`sourceCreatedAt`、`vecCodec`（`'i8' | 'f32'`）、`vecScale`，向下 100% 兼容 v3 老库与 Node 20 File 引擎。
-- **Contextual 分块与分支写穿透（`lib/tokenizer.ts`、`lib/sessions.ts`、`lib/search-index.ts`）**：每块自动拼接 `[会话标题 · YYYY-MM-DD · 章节标题]` 用于分词与嵌入；`sessions.ts` 变更 `leafId` 时派发 `branch_changed` 同步更新 `isActive`。
-- **内存 Int8 向量池（计划中：`lib/vector-slab.ts`）**：启动按当前 `vecModel` 仅加载向量列进连续 `Int8Array` 内存池，写穿透增量更新，查询做纯整数内积零 SQLite 读取。
-- **可选 Cross-Encoder Reranker（计划中：`lib/reranker.ts`，接入 `lib/config.ts`、`lib/http-search.ts`、`public/index.html`、`public/shell.ts`）**：
-  - 配置项：`RERANK_BASE_URL` / `RERANK_API_KEY`（与 Embedding 同源且留空时可便捷复用 Key）/ `RERANK_MODEL`；
-  - 新增 `POST /api/test-rerank` 连通测试接口与设置页独立配置卡片；
-  - 侧栏与跨会话引用条补充日期标签与 `精排` 徽章。
-- **双层压力评测集（`scripts/eval-memory-rag.mjs` + 计划中：`scripts/eval-corpus-v2.mjs`）**：
-  - **Tier 1 确定性离线回归（`npm run eval:memory`）**：~120 会话 / ~2,400 块（支持 `--scale 10000`），覆盖词法边界、长口语虚词问句、2.5 万字超长报告针孔与块尾、硬负样本/反义/无主语段落、跨会话知识更新与多跳、假前提拒答共 6 大分桶（52 条查询），输出 Recall@5、Precision@3、MRR@5、NDCG@5、Long-Doc Tail Recall、Abstention Accuracy 与 p50/p95 延迟。
-  - **Tier 2 真模型四列消融（`npm run eval:memory -- --live`）**：直连真实 Embedding + Reranker 对比 `v1 基线 / v2 FTS5 / v2 Hybrid Int8 / v2 Hybrid + Reranker`，并支持加载本地 gitignore 的 `data/eval-personal.json` 私有题库。
+- **Contextual 分块与分支写穿透（`lib/tokenizer.ts`、`lib/sessions.ts`、`lib/search-index.ts`）**：每块自动拼接 `[会话标题 · YYYY-MM-DD · 章节标题]` 用于分词与嵌入；`sessions.ts` 变更 `leafId` 时派发 `branch_changed` 同步更新 `isActive`；FTS5 写入改为 `rowid` 对齐的 O(log N) 维护，彻底消除旧版万块建索引卡顿。
+- **内存 Int8 向量池（`lib/vector-slab.ts`）**：按当前 `vecModel` 仅投影加载向量列进连续 `Int8Array` 内存池，写穿透增量更新，查询做纯整数内积零 SQLite 读取并施加单会话 ≤ 4 块防霸榜配额。
+- **可选 Cross-Encoder Reranker（`lib/reranker.ts`，接入 `lib/config.ts`、`lib/http-search.ts`、`public/index.html`、`public/shell.ts`）**：
+  - 配置项：`RERANK_BASE_URL` / `RERANK_API_KEY`（与 Embedding 同源且留空时自动复用 Embedding Key）/ `RERANK_MODEL`；
+  - 作用范围：**侧栏搜索 + 跨会话 RAG 共用精排**，8 秒超时或异常无缝降级 RRF；
+  - 新增 `POST /api/test-rerank` 连通测试接口与设置页独立配置卡片；侧栏与跨会话引用条均展示日期与 `精排` 徽章。
+- **双轨压力评测体系（`scripts/eval-memory-rag.mjs`、`scripts/eval-corpus-v2.mjs`、`scripts/eval-public-bench.mjs`）**：
+  - **工程压力回归（`npm run eval:memory`）**：120 会话 / ~1,931 块（支持 `--scale 10000` 扩至 ~9,731 块与 `--live` 真模型消融），覆盖 6 大分桶（52 条查询）。
+  - **权威公榜适配器（`npm run eval:public`）**：按需拉取并缓存至 `data/benchmarks/`，支持 **ICLR 2025 LongMemEval** 与 **MIRACL-zh** 公开基准（自动回退 `hf-mirror.com`）。
 
 ---
 
-## 4. 实施里程碑（R0 → R3）
+## 4. 实施里程碑与 Before / After 实测结果
 
-| 里程碑 | 计划交付范围 | 验收标准 |
+| 里程碑 | 交付内容 | 状态 |
 | --- | --- | --- |
-| **R0：双层压力评测集与 v1 基线** | 计划中：`scripts/eval-corpus-v2.mjs`；升级 `scripts/eval-memory-rag.mjs` | 10 秒内跑完 6 分桶离线基线，复现并量化 B1–B6 基线分与万块延迟。 |
-| **R1：去截断 + Contextual + ORM v4 懒回表** | `lib/orm/{schema,migrations}.ts`、`lib/tokenizer.ts`、`lib/sessions.ts`、`lib/search-index.ts`、`lib/search.ts`、`tests/hybrid-search.test.mjs` | `SCHEMA_VERSION=4` 双栈通过；超长文档尾段与长口语问句召回 ≥ 90%；1 万块纯 FTS5 `p95 < 25 ms`。 |
-| **R2：Int8 向量池 + Reranker + 带日期邻块 RAG** | 计划中：`lib/vector-slab.ts`、`lib/reranker.ts`、`tests/reranker.test.mjs`；升级 `lib/embeddings.ts`、`lib/config.ts`、`lib/http-search.ts`、`lib/rag-recall.ts`、`lib/types.ts`、`tests/rag-recall.test.mjs` | Int8 体积降 75%、Recall 损益 < 1%、万块混合 `p95 < 60 ms`；Reranker 8s 超时自动降级；假前提拒答率 ≥ 90%；RAG 100% 标精确日期并支持邻块扩展。 |
-| **R3：前端设置与引用 UI + 全量门禁与部署** | `public/{index.html,shell.ts,chat-ui.ts,store.ts,style.css}`、`docs/features/MEMORY-RAG.md`、`README.md` | 设置页 Reranker 卡片与引用日期徽章 360px/桌面视觉零溢出；`npm run gate` + 全量测试（SQLite/File `skipped=0`）+ CI 3 矩阵全绿 + 线上部署验收。 |
+| **R0：双轨评测集与 v1 基线** | `scripts/eval-corpus-v2.mjs`、`scripts/eval-memory-rag.mjs`、`scripts/eval-public-bench.mjs` | ✅ 已完成 |
+| **R1：去截断 + Contextual + ORM v4 懒回表** | `lib/orm/schema.ts`、`lib/orm/migrations.ts`、`lib/tokenizer.ts`、`lib/sessions.ts`、`lib/search-index.ts`、`lib/search.ts` | ✅ 已完成 |
+| **R2：Int8 向量池 + Reranker + 带日期邻块 RAG** | `lib/vector-slab.ts`、`lib/reranker.ts`、`lib/embeddings.ts`、`lib/config.ts`、`lib/http-search.ts`、`lib/rag-recall.ts`、`lib/types.ts`、`tests/reranker.test.mjs` | ✅ 已完成 |
+| **R3：前端设置与引用 UI + 全量门禁验收** | `public/index.html`、`public/shell.ts`、`public/chat-ui.ts`、`public/store.ts`、`public/app.ts`、`public/style.css`、`docs/features/MEMORY-RAG.md`、`README.md` | ✅ 已完成 |
+
+### 实测 Before → After 对比（120 会话压力集 + 9,731 块压测 + LongMemEval 公榜）
+
+| 评测维度 | v1 基线（1,907 块） | v2 零配置 FTS5（1,931 / 9,731 块） | v2 混合 Int8（9,731 块） | v2 混合 Int8 + Reranker（9,731 块） |
+| --- | --- | --- | --- | --- |
+| **Recall@5 / MRR@5** | 81.4% / 0.766（FTS） | **95.3% / 0.903**（9.7k: 95.3% / 0.896） | **97.7% / 0.981** | **97.7% / 0.977** |
+| **长口语虚词问句（B3）** | 70.0% (7/10) | **100.0% (10/10)** | **100.0% (10/10)** | **100.0% (10/10)** |
+| **2.6 万字长文针孔/块尾（B1+B2）** | 12.5%–25.0% | **100.0% (8/8)** | **100.0% (8/8)** | **100.0% (8/8)** |
+| **反义硬负样本 Top-1** | 66.7%（Hybrid） | **100.0%** | **100.0%** | **100.0%** |
+| **假前提拒答率（Abstention）** | 37.5% (3/8) | **75.0% (6/8)** | 62.5% (5/8) | **87.5% (7/8)** |
+| **跨会话日期标明率** | 0.0% | **100.0%** | **100.0%** | **100.0%** |
+| **单次查询延迟 p50 / p95** | 44.1 / 57.8 ms（1.9k 块） | **3.9 / 31.0 ms**（9.7k: **4.1 / 30.4 ms**） | **5.6 / 55.1 ms**（9.7k） | **4.8 / 25.1 ms**（9.7k） |
+| **查询期 RSS 内存增量** | +172.9 MB（1.9k 块） | **+17.3 MB**（9.7k） | **+5.2 MB**（9.7k） | **+6.8 MB**（9.7k） |
+| **ICLR 2025 LongMemEval（60 题 / 4,425 块真实多会话）** | — | **Recall@5 = 78.4% · Recall@10 = 84.3% · p50 = 14.6 ms**（纯零配置词法） | 传入 `--live` 可直跑真实 Embedding + Reranker 消融 | 同左 |

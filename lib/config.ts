@@ -48,6 +48,9 @@ const defaults = {
   embeddingBaseUrl: process.env.EMBEDDING_BASE_URL || '',
   embeddingApiKey: process.env.EMBEDDING_API_KEY || '',
   embeddingModel: process.env.EMBEDDING_MODEL || '',
+  rerankBaseUrl: process.env.RERANK_BASE_URL || '',
+  rerankApiKey: process.env.RERANK_API_KEY || '',
+  rerankModel: process.env.RERANK_MODEL || '',
   systemPrompt:
     process.env.SYSTEM_PROMPT ||
     [
@@ -80,7 +83,9 @@ function pick(obj: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const k of [
     'apiKey', 'baseUrl', 'webSearch', 'readUrl', 'thinking', 'safety', 'title', 'systemPrompt',
-    'autoCompact', 'autoCompactThreshold', 'embeddingBaseUrl', 'embeddingApiKey', 'embeddingModel',
+    'autoCompact', 'autoCompactThreshold',
+    'embeddingBaseUrl', 'embeddingApiKey', 'embeddingModel',
+    'rerankBaseUrl', 'rerankApiKey', 'rerankModel',
   ]) {
     if (obj[k] !== undefined && obj[k] !== null && obj[k] !== '') out[k] = obj[k];
   }
@@ -149,6 +154,22 @@ export function setConfig(patch: Partial<typeof defaults> & { systemPrompt?: str
   if (typeof patch.embeddingModel === 'string') {
     current.embeddingModel = patch.embeddingModel.trim().slice(0, 120);
   }
+  if (typeof patch.rerankBaseUrl === 'string') {
+    const u = patch.rerankBaseUrl.trim().replace(/\/+$/, '');
+    if (u && !/^https?:\/\/[^\s]+$/i.test(u)) {
+      throw Object.assign(new Error('Reranker 接口地址必须是 http(s):// 开头'), {
+        status: 400,
+        isUserError: true,
+      });
+    }
+    current.rerankBaseUrl = u;
+  }
+  if (typeof patch.rerankApiKey === 'string') {
+    current.rerankApiKey = patch.rerankApiKey.trim();
+  }
+  if (typeof patch.rerankModel === 'string') {
+    current.rerankModel = patch.rerankModel.trim().slice(0, 120);
+  }
   // 允许清空：留空表示「不要系统提示词」。以前这里判了 trim() 非空，
   // 用户把内容全删掉点保存，看到的却是旧提示词还在。
   if (typeof patch.systemPrompt === 'string') {
@@ -158,10 +179,21 @@ export function setConfig(patch: Partial<typeof defaults> & { systemPrompt?: str
   return publicConfig();
 }
 
+export function sameOriginUrl(a: string, b: string): boolean {
+  if (!a || !b) return false;
+  try {
+    return new URL(a).origin === new URL(b).origin;
+  } catch {
+    return false;
+  }
+}
+
 /** 给前端看的配置：密钥做了掩码，绝不外泄原文 */
 export function publicConfig() {
   const key = current.apiKey || '';
   const embKey = current.embeddingApiKey || '';
+  const rrKey = current.rerankApiKey || '';
+  const rerankKeyReused = !rrKey && !!embKey && sameOriginUrl(current.rerankBaseUrl, current.embeddingBaseUrl);
   return {
     hasKey: key.length > 4,
     keyHint: key ? `${key.slice(0, 3)}••••${key.slice(-4)}` : '',
@@ -178,6 +210,11 @@ export function publicConfig() {
     embeddingModel: current.embeddingModel,
     hasEmbeddingKey: embKey.length > 4,
     embeddingKeyHint: embKey ? `${embKey.slice(0, 3)}••••${embKey.slice(-4)}` : '',
+    rerankBaseUrl: current.rerankBaseUrl,
+    rerankModel: current.rerankModel,
+    hasRerankKey: rrKey.length > 4,
+    rerankKeyHint: rrKey ? `${rrKey.slice(0, 3)}••••${rrKey.slice(-4)}` : '',
+    rerankKeyReused,
     // 脚本岛动作的确认策略（confirm/auto）——前端据此决定是否弹确认条
     scriptActions: SCRIPT_ACTIONS_MODE,
     // 脚本岛能读多少数据（strict = 只发 reads ∪ edits；legacy = 整份 data）

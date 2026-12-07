@@ -45,6 +45,7 @@ import {
   trackDeepRun,
   untrackDeepRun,
   testEmbeddingFromSettings,
+  testRerankFromSettings,
   reindexSearchFromSettings,
 } from './shell.js';
 
@@ -523,6 +524,7 @@ function bindEvents() {
   $('#btnCloseSettings').addEventListener('click', closeSettings);
   $('#btnSaveSettings').addEventListener('click', saveSettings);
   els.btnTestEmbed?.addEventListener('click', () => void testEmbeddingFromSettings());
+  els.btnTestRerank?.addEventListener('click', () => void testRerankFromSettings());
   els.btnReindexSearch?.addEventListener('click', () => void reindexSearchFromSettings());
   /* 安卓壳返回键委派：能关 UI 就关 UI，没事可关才退出 app。
      MainActivity.onBackPressed 只看这个函数的返回值——返回 false 就 finish()。

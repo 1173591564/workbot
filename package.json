@@ -14,7 +14,8 @@
     "selfcheck": "node scripts/selfcheck.mjs",
     "deploy": "node scripts/deploy.mjs",
     "eval:genui": "node scripts/eval-genui.mjs",
-    "eval:memory": "node scripts/eval-memory-rag.mjs"
+    "eval:memory": "node scripts/eval-memory-rag.mjs",
+    "eval:public": "node scripts/eval-public-bench.mjs"
   },
   "devDependencies": {
     "typescript": "6.0.3",

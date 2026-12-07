@@ -13,22 +13,12 @@
 | **基础架构与工程基建** | 全量 TypeScript 迁移、单进程 ORM（SQLite / JSON 双栈）、CI 三矩阵门禁（`skipped=0`）、三方版本标识（`lib/build-info.ts`）、`X-Request-Id` 诊断、`npm run selfcheck`、`npm run deploy` 原子部署与回滚 | [README.md](README.md)、[.github/workflows/ci.yml](.github/workflows/ci.yml) | ✅ 已上线 |
 | **核心正确性与安全基线** | 快速通道会话级互斥（`lib/session-lock.ts`）、`annotations` 前置码点零漂移、图片 `purpose=user_data` 原生多轮视觉、工作台脚本岛确认条（方案 A）与 `reads ∪ edits` 最小路径下发（方案 B） | [docs/architecture/ARCH-NOTES.md](docs/architecture/ARCH-NOTES.md)、[docs/architecture/SESSION-CONCURRENCY.md](docs/architecture/SESSION-CONCURRENCY.md)、[docs/architecture/WORKBENCH-SANDBOX.md](docs/architecture/WORKBENCH-SANDBOX.md) | ✅ 已上线 |
 | **Generative UI v2** | Zero-Script Reactive DAG、流式 NDJSON 增量编译器与 Live Build Trace、双 Agent GENUI-Harness（`lib/gui-agent.ts` + L0/L1/L2 分层路由）、Mini UI-Tau 评测（`scripts/eval-genui.mjs`） | [docs/features/GENUI-V2.md](docs/features/GENUI-V2.md) | ✅ 已上线 |
-| **长期记忆与混合检索 v1** | Token 账本与 1M 上下文水位计（ORM v3）、7 维结构化工作记忆与非破坏性自动/手动压缩（默认 256K）、SQLite FTS5 + 可插拔 Embedding + RRF 混合检索、默认关闭的跨会话主动 RAG 召回与基准评测（`89d8753`） | [docs/features/MEMORY-RAG.md](docs/features/MEMORY-RAG.md) | ✅ 已上线 |
+| **长期记忆与混合检索 v1 / v2** | Token 账本与 1M 水位计、7 维结构化工作记忆与非破坏性压缩；Retrieval v2（ORM v4 惰性回表、1600 两阶段分词、128 块 Markdown Contextual 分块、常驻 Int8 向量池、侧栏+RAG 共用可选 Cross-Encoder Reranker + 同源 Key 复用、带 `[YYYY-MM-DD]` 日期与邻块拼接的跨会话 RAG、双轨压力与 LongMemEval 公榜评测） | [docs/features/MEMORY-RAG.md](docs/features/MEMORY-RAG.md)、[docs/plans/RETRIEVAL-V2.md](docs/plans/RETRIEVAL-V2.md) | ✅ 已上线 |
 | **安卓端与移动端体验精修** | 360px/390px 窄屏单行滑动工具胶囊（动态双侧渐隐）、工作记忆软键盘避让与 36px 触控热区、纸墨自研轻确认弹窗、`/` 斜杠快捷指令浮层、`OnBackPressedDispatcher` 逐层返回 + 防误触退出、原生 `HapticFeedback` 触觉反馈（`e5683c1`） | [android-app/README.md](android-app/README.md)、`tests/android-shell.test.mjs` | ✅ 已上线 |
 
 ---
 
 ## 2. 下一阶段演进方向
-
-### P0 · Retrieval v2：大规模多会话、超长文档与 Cross-Encoder Reranker（已定稿，待执行）
-
-面向个人/小团队中长期规模（1 万–10 万块 + 数万字深度报告 + 200+ 轮超长对话），按 **R0 → R3** 推进：
-- **R0**：双层确定性压力回归集（6 大分桶 + `--scale 10000` + `--live` 真模型四列消融）与 v1 基线建档；
-- **R1**：修掉 720-token 块尾丢词与 `maxChunks=16` 超长文档截断，落地 Markdown Contextual Prefix、口语停用词、ORM v4 `isActive` 写穿透懒回表与单会话防霸榜配额；
-- **R2**：内存常驻对称 Int8 向量池、设置页可选填 **Cross-Encoder Reranker**（`/rerank` + 8s 故障降级 + 校准拒答门控），以及跨会话 RAG 精确 `[YYYY-MM-DD]` 日期标注与邻块扩展；
-- **R3**：设置页 Reranker 卡片与引用日期徽章、全量双栈门禁与线上部署。
-
-👉 完整工程实施计划见：[docs/plans/RETRIEVAL-V2.md](docs/plans/RETRIEVAL-V2.md)。
 
 ### P1 · Hermes 原生 Run 控制面（Human-in-the-Loop Agent Runtime）
 

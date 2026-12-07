@@ -78,8 +78,8 @@ flowchart LR
 ### 4. 长期记忆、SQLite 混合检索与 Token 治理（[docs/features/MEMORY-RAG.md](docs/features/MEMORY-RAG.md)）
 - **Token 用量账本与 1M 上下文水位计**（`lib/usage.ts`、`lib/token-budget.ts`）：全通道采集快速、深度、工作台编译、动作与压缩消耗，精确统计 DeepSeek 前缀缓存命中率与参考费用；底栏常驻上下文水位条，点击展开「Token 用量与上下文」统计面板。
 - **结构化工作记忆与非破坏性压缩**（`lib/memory.ts`、`lib/memory-compactor.ts`）：将较早历史提炼为 7 维结构化状态（目标 / 约束 / 事实 / 排除项 / 待决 / 脉络 / 用户置顶永久指令），原消息完整保留；右侧面板「工作记忆」支持随时增删改与一键压缩（含 `/compact` 指令），默认 256K 自动压缩（设置页可切 `128K / 256K / 512K / 关闭`）。
-- **SQLite FTS5 + Embedding + RRF 混合检索**（`lib/tokenizer.ts`、`lib/search.ts`、`lib/embeddings.ts`）：零依赖 CJK Bigram+Unigram+ASCII 分词驱动 SQLite FTS5（File 引擎同构内存 BM25），开箱支持 1–2 字中文短词与中英混排，可选接入任意 OpenAI 兼容 Embedding 升级为神经向量 + RRF 融合；侧栏支持 `<mark>` 高亮与点击直达原消息。
-- **跨会话主动 RAG 召回**（`lib/rag-recall.ts`）：输入框提供默认关闭的「跨会话召回」开关，按需点亮后检索他话正文与工作记忆并注入只读参考，附可折叠透明引用条。
+- **SQLite FTS5 + Int8 向量池 + 可选 Reranker 混合检索**（`lib/tokenizer.ts`、`lib/search.ts`、`lib/vector-slab.ts`、`lib/reranker.ts`）：两阶段 CJK Bigram+Unigram+ASCII 分词与 Markdown 章节感知分块（单消息支持 128 块 ≈ 6 万字）驱动 SQLite FTS5（File 引擎同构内存 BM25）；可选接入 OpenAI 兼容 Embedding（对称 Int8 常驻连续内存池，万块查询 p50 ~5ms）与可选 Cross-Encoder Reranker（侧栏搜索 + 跨会话 RAG 共用精排，同域名留空自动复用 Embedding Key）。
+- **跨会话主动 RAG 召回与双轨评测**（`lib/rag-recall.ts`、`scripts/eval-memory-rag.mjs`、`scripts/eval-public-bench.mjs`）：输入框默认关闭「跨会话召回」开关，按需点亮后检索他话正文与工作记忆，强制标注精确 `[YYYY-MM-DD]` 日期并自动拼接相邻分块，附可折叠透明引用条（支持 `npm run eval:memory` 压力回归与 `npm run eval:public` LongMemEval / MIRACL-zh 公榜评测）。
 
 ### 5. 多端同步、持久化与可观测性
 - **统一鉴权**：全部 `/api/*` 接口校验 `Authorization: Bearer <token>`（优先读取 `AUTH_TOKEN`，否则首次启动生成至 `data/auth-token`）。

@@ -360,6 +360,20 @@
         </div>
       </div>
 
+      <div class="field embed-box">
+        <div class="embed-box-head">
+          <span class="field-label">语义精排（Cross-Encoder Reranker · 可选）</span>
+          <span class="embed-status-pill" id="rerankStatusPill">未启用</span>
+        </div>
+        <span class="field-hint">侧栏搜索与跨会话召回共用精排，大幅提升大库 Top-3 精度并过滤无关历史（推荐硅基流动 <code>BAAI/bge-reranker-v2-m3</code>、Jina 或本机 Xinference）。与 Embedding 同域名且 Key 留空时自动复用 Embedding Key。</span>
+        <input type="text" id="rerankBaseUrlInput" placeholder="https://api.siliconflow.cn/v1（留空=关闭精排）" spellcheck="false">
+        <input type="password" id="rerankApiKeyInput" placeholder="Rerank API Key（同域名留空自动复用 Embedding Key）" autocomplete="off" spellcheck="false">
+        <input type="text" id="rerankModelInput" placeholder="BAAI/bge-reranker-v2-m3" spellcheck="false">
+        <div class="backup-row">
+          <button class="btn-ghost small" id="btnTestRerank" type="button">测试 Reranker</button>
+        </div>
+      </div>
+
       <div class="field">
         <span class="field-label">数据备份</span>
         <div class="backup-row">

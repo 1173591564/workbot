@@ -111,6 +111,14 @@ export interface RecallItem {
   snippet: string;
   score: number;
   matchType: 'fts' | 'vector' | 'hybrid' | 'memory';
+  /** 历史消息/记忆的真实记录日期 YYYY-MM-DD */
+  sourceDate?: string;
+  /** 所属 Markdown 章节标题（若有） */
+  section?: string;
+  /** 是否经过 Cross-Encoder Reranker 精排 */
+  reranked?: boolean;
+  /** Reranker 校准相关性分数（0~1） */
+  rerankScore?: number;
 }
 
 export interface SseMemoryCompactStartEvt {
