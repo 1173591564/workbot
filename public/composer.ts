@@ -4,7 +4,8 @@ import { ARTIFACT_FENCE, formatArtifactResponse } from './artifact-contract.js';
 import { SURFACE_FENCE } from './surface-contract.js';
 import { state, els, LS, el, fmtNum, hooks, ui, type Attachment } from './store.js';
 import { api, authHeaders, showAuthGate, toast } from './http.js';
-import { formatMsgUsageText, renderContextMeter } from './usage-ui.js';
+import { fmtTokens, formatMsgUsageText, renderContextMeter } from './usage-ui.js';
+import { syncMemoryBtn, triggerManualCompact } from './memory-ui.js';
 import { notifyDeepComplete, requestNotifyPermissionOnce } from './notify.js';
 import { capturePhoto, inShell } from './native.js';
 import {
@@ -451,6 +452,21 @@ export async function send(regenNodeId: string | null = null, artifactResponse: 
   }
   if (!text && !files.length) return;
 
+  // 快捷命令 /compact [可选保留重点]：直接触发当前会话手动记忆压缩
+  if (!regenNodeId && !artifactResponse && !files.length) {
+    const compactMatch = text.match(/^\/compact(?:\s+([\s\S]+))?$/i);
+    if (compactMatch) {
+      els.input.value = '';
+      autosize();
+      updateSendState();
+      await triggerManualCompact({
+        focus: compactMatch[1]?.trim() || '',
+        onUpdated: () => renderMessages(),
+      });
+      return;
+    }
+  }
+
   // 若用户先在快速模式下添了附件、发送前才打开深度模式，按需从 rawFile 制备深度载荷
   if (useDeep && files.length) {
     const unsupported: string[] = [];
@@ -727,6 +743,19 @@ export async function send(regenNodeId: string | null = null, artifactResponse: 
           break;
         case 'step_done':
           break;
+        case 'memory_compact_start':
+          els.hintText.textContent = '上下文达到阈值，正在自动压缩较早记忆…';
+          break;
+        case 'memory_compact_end':
+          if (evt.ok) {
+            const saved = fmtTokens(evt.savedTokens || 0);
+            toast(`已自动压缩较早记忆（省 ~${saved} tokens）`);
+            syncMemoryBtn();
+          } else {
+            toast('自动记忆压缩已跳过，继续正常回答');
+          }
+          els.hintText.textContent = '正在生成…';
+          break;
         case 'notice':
           toast(evt.text);
           break;
@@ -917,13 +946,15 @@ export async function refreshSession({ minCount = 0 } = {}) {
   const owner = state.streamToken;
   if (!sessionId) return;
   try {
-    const { session, surfaces, pendingBriefs, contextBudget, sessionUsage } = await api(`/api/sessions/${sessionId}`);
+    const { session, surfaces, pendingBriefs, contextBudget, sessionUsage, memoryCheckpoint } = await api(`/api/sessions/${sessionId}`);
     if (state.sessionId !== sessionId || state.streamToken !== owner) return;
     const msgs = session.messages || [];
     // 服务端还没写完时拉到的可能比本地少，这种情况直接放弃这次重画
     if (msgs.length < minCount) return;
     state.messages = msgs;
     state.branches = session.branches || {};
+    state.memoryCheckpoint = memoryCheckpoint || null;
+    syncMemoryBtn();
     if (contextBudget) {
       state.contextBudget = contextBudget;
       renderContextMeter(contextBudget);

@@ -31,6 +31,7 @@ export const hooks: {
   surfaceExpanded: null | ((surfaceId: string, opts?: { restored?: boolean }) => void);
   /** 会话列表刷新后重设「已看过」的基线（多设备提示用，见 session-watch.ts） */
   sessionBaseline: () => void;
+  renderMessages: () => void;
 } = {
   applyAccurateCV: () => {},
   refreshSession: async () => {},
@@ -42,6 +43,7 @@ export const hooks: {
   syncDeepUI: () => {},
   surfaceExpanded: null,   // panel.js 装配：工作台展开/收回驱动面板开合
   sessionBaseline: () => {},
+  renderMessages: () => {},
 };
 
 /** 纯 UI 瞬时状态（不进 localStorage） */
@@ -98,6 +100,7 @@ export const state = {
   pendingBriefs: new Map<string, { nodeId: string; title: string; error?: string }>(), // GUI 编译失败待独立重试的 ui-brief
   contextBudget: null as import('../lib/types.js').ContextBudget | null,
   sessionUsage: null as any,
+  memoryCheckpoint: null as import('../lib/types.js').MemoryCheckpoint | null,
   surfaceViews: new Map(),  // surfaceId → 当前挂载的视图
   surfacePolls: new Map(),  // surfaceId → 动作轮询 timer
   surfaceRuns: new Set(),   // 正在流式执行动作的 surfaceId
@@ -159,6 +162,7 @@ export const els = {
   usageText: $('#usageText'),
   btnContextMeter: $<HTMLButtonElement>('#btnContextMeter'),
   btnUsage: $<HTMLButtonElement>('#btnUsage'),
+  btnMemory: $<HTMLButtonElement>('#btnMemory'),
   usageModal: $('#usageModal'),
   usageRanges: $('#usageRanges'),
   usageModalBody: $('#usageModalBody'),

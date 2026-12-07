@@ -569,12 +569,28 @@ function todayLine() {
   }）。回答涉及时效性的问题（如"今天""最新""近期"）时，以此日期为准。`;
 }
 
-export function toApiMessages(session: SessionTree, systemPrompt: string | null, upToId?: string | null) {
+export function toApiMessages(
+  session: SessionTree,
+  systemPrompt: string | null,
+  upToId?: string | null,
+  opts?: { memoryBlock?: string; watermarkNodeId?: string | null; recallBlock?: string },
+) {
   const out = [];
   // 模型不知道"今天"是几号，必须客户端注入——否则问时效性问题它按训练数据里的旧日期答
   out.push({ role: 'system', content: todayLine() });
   if (systemPrompt) out.push({ role: 'system', content: systemPrompt });
-  for (const m of pathOf(session, upToId)) {
+  // 结构化工作记忆紧贴系统提示词之后（前缀位置稳定，最大化 DeepSeek KV 缓存命中）
+  if (opts?.memoryBlock) out.push({ role: 'system', content: opts.memoryBlock });
+  if (opts?.recallBlock) out.push({ role: 'system', content: opts.recallBlock });
+
+  const fullPath = pathOf(session, upToId);
+  let slice = fullPath;
+  if (opts?.watermarkNodeId) {
+    const wmIdx = fullPath.findIndex((n) => n.id === opts.watermarkNodeId);
+    if (wmIdx >= 0) slice = fullPath.slice(wmIdx + 1);
+  }
+
+  for (const m of slice) {
     if (m.role !== 'user' && m.role !== 'assistant') continue;
     if (!m.content && !(m.files && m.files.length)) continue;
 

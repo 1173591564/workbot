@@ -13,9 +13,11 @@
  * 面板通过 hooks.surfaceExpanded 听变化；restore（重画后自动恢复）不抢标签。 */
 import { state, el, hooks } from './store.js';
 import { extractSessionRefs } from './references.js';
+import { memoryItemCount, renderMemoryPane } from './memory-ui.js';
 
 let strip: HTMLElement | null = null;
 let refsBox: HTMLElement | null = null;
+let memoryBox: HTMLElement | null = null;
 let tabBar: HTMLElement | null = null;
 let plusMenu: HTMLElement | null = null;
 
@@ -41,9 +43,12 @@ function ensureDom() {
   refsBox = el('div', 'panel-refs');
   refsBox.id = 'panelRefs';
   refsBox.hidden = true;
+  memoryBox = el('div', 'panel-memory');
+  memoryBox.id = 'panelMemory';
+  memoryBox.hidden = true;
   plusMenu = el('div', 'panel-plus-menu');
   plusMenu.hidden = true;
-  document.body.append(strip, refsBox, plusMenu);
+  document.body.append(strip, refsBox, memoryBox, plusMenu);
   strip.addEventListener('click', (e) => {
     if (!(e.target instanceof Element)) return;
     if (e.target.closest('.panel-plus')) { togglePlusMenu(); return; }
@@ -66,8 +71,8 @@ function ensureDom() {
       return;
     }
     if (!state.panel.open) return;
-    // 工作台展开时 Esc 由工作台自己收（它的收起会带动面板关）；引用页兜底
-    if (state.panel.tab === 'references' && !expandedSurfaceView()) closePanel();
+    // 工作台展开时 Esc 由工作台自己收（它的收起会带动面板关）；引用/记忆页兜底
+    if ((state.panel.tab === 'references' || state.panel.tab === 'memory') && !expandedSurfaceView()) closePanel();
   });
 }
 
@@ -105,9 +110,11 @@ function renderStrip() {
     if (!state.panel.openWbs.has(s.surfaceId)) continue;
     tabs.push({ id: `wb:${s.surfaceId}`, label: s.title || '工作台', archived: s.status !== 'active' });
   }
-  // 引用页永远在场（见文件头纪律）
+  // 引用页与工作记忆页永远在场
   const n = refsCount();
   tabs.push({ id: 'references', label: '参考引用', badge: n || 0 });
+  const mCount = memoryItemCount();
+  tabs.push({ id: 'memory', label: '工作记忆', badge: mCount || 0 });
   for (const t of tabs) {
     const btn = el('button', `panel-tab${state.panel.tab === t.id ? ' is-active' : ''}`);
     btn.type = 'button';
@@ -159,6 +166,7 @@ function togglePlusMenu() {
       hint: s.status !== 'active' ? '归档' : `v${s.revision}`,
     })),
     { tab: 'references', label: '参考引用', hint: n ? `${n} 条` : '空' },
+    { tab: 'memory', label: '工作记忆', hint: memoryItemCount() ? `${memoryItemCount()} 条` : '空' },
   ];
   for (const item of items) {
     const row = el('button', 'panel-plus-item');
@@ -249,16 +257,26 @@ function syncVisibility() {
   if (!open) {
     strip.hidden = true;
     refsBox.hidden = true;
+    if (memoryBox) memoryBox.hidden = true;
     if (plusMenu) plusMenu.hidden = true;
     for (const [, view] of state.surfaceViews) view.node.classList.remove('is-backgrounded');
     return;
   }
   const refsActive = tab === 'references';
+  const memActive = tab === 'memory';
   refsBox.hidden = !refsActive;
+  if (memoryBox) memoryBox.hidden = !memActive;
   if (refsActive) renderRefs();
+  if (memActive && memoryBox) {
+    renderMemoryPane(memoryBox, {
+      onAfterCompact: () => {
+        hooks.renderMessages?.();
+      },
+    });
+  }
   // 工作台保持展开状态只是藏起来——display:none 不卸载 iframe，切回即还原
   for (const [, view] of state.surfaceViews) {
-    view.node.classList.toggle('is-backgrounded', refsActive && view.isExpanded?.());
+    view.node.classList.toggle('is-backgrounded', (refsActive || memActive) && view.isExpanded?.());
   }
   renderStrip();
 }
@@ -321,7 +339,7 @@ function moveFocusIntoPanel() {
 function isFocusInPanel() {
   const active = document.activeElement;
   if (!(active instanceof Node)) return false;
-  return !!strip?.contains(active) || !!refsBox?.contains(active);
+  return !!strip?.contains(active) || !!refsBox?.contains(active) || !!memoryBox?.contains(active);
 }
 
 export function closePanel() {

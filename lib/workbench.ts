@@ -17,6 +17,7 @@ import { StreamingFenceSplitter, SurfaceStreamCompiler } from './surface-compile
 import { extractUiBrief, guiAgentModel, synthesizeSurfaceStream } from './gui-agent.js';
 import { computeSessionContextBudget, normalizeUsage } from './token-budget.js';
 import { recordUsage } from './usage.js';
+import { activeCheckpointForPath, formatWorkingMemoryForPrompt, hasMemoryContent, toBudgetCheckpointHint } from './memory.js';
 
 // 深度任务运行登记表: sessionId -> { startedAt, surfaceId?, actionId? }
 // 关键语义: 深度执行与客户端连接解耦——手机锁屏/断网只是观众离席,
@@ -104,8 +105,22 @@ export function shortUrl(u = ''): string {
  * 压缩成背景块置顶——hermes 线程只看得到深度消息,不带背景它会失忆。
  */
 export function buildDeepPrompt(session: SessionTree, userNode: ChatNode | null, text: string, firstDeep: boolean): string {
-  if (!firstDeep && !session.deepSeedPending) return text;
-  const path = [];
+  const cp = activeCheckpointForPath(session, userNode?.parentId || null);
+  const hasStructured = cp && hasMemoryContent(cp.memory);
+  if (!firstDeep && !session.deepSeedPending) {
+    // 非换线轮：若用户有手动置顶的永久约束，轻量附在消息前确保 Hermes 始终遵守
+    if (hasStructured && cp.memory.pinnedNotes.length) {
+      return [
+        '（置顶约束提醒：请严格遵守以下永久要求，无需复述）',
+        ...cp.memory.pinnedNotes.map((x) => `- ${x}`),
+        '',
+        text,
+      ].join('\n');
+    }
+    return text;
+  }
+
+  const path: ChatNode[] = [];
   // Set 环检测：导入可带入环链 parentId——无保护回走会永久循环卡死事件循环
   const seen = new Set();
   let cur = userNode?.parentId ? findNode(session, userNode.parentId) : null;
@@ -114,23 +129,41 @@ export function buildDeepPrompt(session: SessionTree, userNode: ChatNode | null,
     path.unshift(cur);
     cur = cur.parentId ? findNode(session, cur.parentId) : null;
   }
-  if (!path.length) return text;
-  const lines = path.slice(-8).map((n) => {
+  if (!path.length && !hasStructured) return text;
+
+  const sections: string[] = [];
+  let recentSource = path;
+  if (hasStructured) {
+    sections.push(formatWorkingMemoryForPrompt(cp.memory, {
+      title: '（背景：以下是本次对话已提炼的结构化工作记忆，仅供你掌握目标、硬约束与已核实事实，不需要回应）',
+    }));
+    if (cp.watermarkNodeId) {
+      const wmIdx = path.findIndex((n) => n.id === cp.watermarkNodeId);
+      if (wmIdx >= 0) recentSource = path.slice(wmIdx + 1);
+    }
+  }
+
+  const recentLimit = hasStructured ? 4 : 8;
+  const charCap = hasStructured ? 800 : 400;
+  const recentLines = recentSource.slice(-recentLimit).map((n) => {
     const who = n.role === 'user' ? '用户' : '助手';
-    const bodyText = String(n.content || '').replace(/\s+/g, ' ').slice(0, 400);
+    const bodyText = String(n.content || '').replace(/\s+/g, ' ').slice(0, charCap);
     const fileNames = Array.isArray(n.files)
       ? (n.files as { name?: string }[]).map((f) => f?.name).filter(Boolean)
       : [];
     const suffix = fileNames.length ? `（附：${fileNames.slice(0, 4).join('、')}）` : '';
     return `${who}: ${bodyText}${suffix}`;
   });
-  return [
-    '（背景：以下是这次对话此前在快速模式下的问答摘要，仅供你了解上下文，不需要回应）',
-    ...lines,
-    '（背景结束。以下是用户现在要说的话：）',
-    '',
-    text,
-  ].join('\n');
+  if (recentLines.length) {
+    sections.push(
+      hasStructured
+        ? '（以下为工作记忆之后的最近几轮原始对话：）'
+        : '（背景：以下是这次对话此前在快速模式下的问答摘要，仅供你了解上下文，不需要回应）',
+      ...recentLines,
+    );
+  }
+  sections.push('（背景结束。以下是用户现在要说的话：）', '', text);
+  return sections.join('\n');
 }
 
 export function describeCall(call: { action?: { type?: string; queries?: string[]; url?: string; pattern?: string; [k: string]: unknown }; kind?: string; status?: string; sources?: { title?: string; url?: string; snippet?: string }[]; page?: unknown; error?: { code?: string }; index?: number } = {}) {
@@ -970,12 +1003,13 @@ export async function runDeepTurn({ session, userNode, prompt, rawUserPrompt, im
     }
 
     const freshForBudget = getSession(sessionId);
+    const budgetHint = freshForBudget ? toBudgetCheckpointHint(activeCheckpointForPath(freshForBudget)) : null;
     send({
       type: 'end',
       assistantId: assistantNode?.id || null,
       content: visible,
       ...(deepUsage ? { usage: deepUsage } : {}),
-      ...(freshForBudget ? { contextBudget: computeSessionContextBudget(freshForBudget) } : {}),
+      ...(freshForBudget ? { contextBudget: computeSessionContextBudget(freshForBudget, budgetHint) } : {}),
       ...(artifactHtml ? { artifactHtml } : {}),
       ...(out.surfaceId ? { surfaceId: out.surfaceId, surface: out.snapshot } : {}),
     });

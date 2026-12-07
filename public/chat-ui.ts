@@ -19,7 +19,8 @@ interface UrlCitationLike {
   url_citation?: UrlCitationLike;
 }
 import { api, toast } from './http.js';
-import { formatMsgUsageText, renderContextMeter } from './usage-ui.js';
+import { fmtTokens, formatMsgUsageText, renderContextMeter } from './usage-ui.js';
+import { syncMemoryBtn } from './memory-ui.js';
 import {
   surfaceFor,
   surfaceBusy,
@@ -146,7 +147,9 @@ export function renderSessionList() {
           state.surfaces = new Map();
           state.contextBudget = null;
           state.sessionUsage = null;
+          state.memoryCheckpoint = null;
           renderContextMeter(null);
+          syncMemoryBtn();
           clearSessionInFlight();
           state.surfaceFlashes.clear();
           stopAllSurfacePolls();
@@ -179,7 +182,7 @@ export async function openSession(id: string) {
   state.streamToken += 1;   // 让旧会话里在途的流作废
   const openToken = state.streamToken;
   try {
-    const { session, surfaces, pendingBriefs, contextBudget, sessionUsage } = await api(`/api/sessions/${id}`);
+    const { session, surfaces, pendingBriefs, contextBudget, sessionUsage, memoryCheckpoint } = await api(`/api/sessions/${id}`);
     // 等待期间又开了别的会话——这份迟到的响应不得覆盖更新的状态
     if (openToken !== state.streamToken) return;
     hooks.untrackDeepRun();
@@ -190,7 +193,9 @@ export async function openSession(id: string) {
     state.branches = session.branches || {};
     state.contextBudget = contextBudget || null;
     state.sessionUsage = sessionUsage || null;
+    state.memoryCheckpoint = memoryCheckpoint || null;
     renderContextMeter(state.contextBudget);
+    syncMemoryBtn();
     syncSessionSurfaces(surfaces);
     syncPendingBriefs(pendingBriefs);
     state.model = session.model || state.model;
@@ -285,6 +290,7 @@ export function renderMessages() {
     refreshPanel();   // 空会话不得残留旧会话的引用页/工作台标签
     return;
   }
+  const wmId = state.memoryCheckpoint?.watermarkNodeId || null;
   for (const m of state.messages) {
     if (m.role === 'user') addUserMessage(m.content, m.id, m.files);
     else if (m.role === 'assistant') {
@@ -303,6 +309,18 @@ export function renderMessages() {
       const snapshot = surfaceFor(m.id);
       if (snapshot) mountSurface(a.node, snapshot);
       else if (m.id && state.pendingBriefs.has(m.id)) mountPendingBrief(a.node, state.pendingBriefs.get(m.id)!);
+    }
+    if (wmId && m.id === wmId) {
+      const cp = state.memoryCheckpoint!;
+      const saved = Math.max(0, (cp.beforeTokens || 0) - (cp.afterTokens || 0));
+      const div = el('div', 'compact-divider');
+      const lbl = el('span', 'compact-divider-text',
+        `以上 ${cp.compactedCount || '较早'} 条已压缩至工作记忆${saved > 0 ? `（省 ~${fmtTokens(saved)} tokens）` : ''}`);
+      const btn = el('button', 'compact-divider-btn', '查看记忆');
+      btn.type = 'button';
+      btn.addEventListener('click', () => openPanel('memory'));
+      div.append(lbl, btn);
+      els.messages.append(div);
     }
   }
   paintBranches();
@@ -491,10 +509,14 @@ export function addUserMessage(text: string, nodeId: string | null, files: Attac
         autosize();
         updateSendState();
         // 重载会话视图
-        const { session, surfaces } = await api(`/api/sessions/${state.sessionId}`);
+        const { session, surfaces, memoryCheckpoint, contextBudget } = await api(`/api/sessions/${state.sessionId}`);
         state.messages = session.messages || [];
         state.branches = session.branches || {};
         state.hermesGen = session.hermesGen || 0;
+        state.memoryCheckpoint = memoryCheckpoint || null;
+        state.contextBudget = contextBudget || null;
+        renderContextMeter(state.contextBudget);
+        syncMemoryBtn();
         clearSessionInFlight();
         syncSessionSurfaces(surfaces);
         stopAllSurfacePolls();

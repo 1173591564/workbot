@@ -30,8 +30,9 @@ import {
 import { addFiles, attachMenuOpen, closeAttach, openAttach, send, stopStreaming, retrySend, refreshSession, takePhoto } from './composer.js';
 import { bindBackup } from './backup.js';
 import { applyRemoteUpdate, markSessionSynced, startSessionWatch, stopSessionWatch } from './session-watch.js';
-import { initPanel, closePanel } from './panel.js';
+import { initPanel, closePanel, openPanel } from './panel.js';
 import { bindUsageUi, closeUsageModal, renderContextMeter } from './usage-ui.js';
+import { syncMemoryBtn } from './memory-ui.js';
 import {
   fillSettingsForm,
   openSettings,
@@ -52,6 +53,7 @@ hooks.stopStreaming = stopStreaming;
 hooks.trackDeepRun = trackDeepRun;
 hooks.untrackDeepRun = untrackDeepRun;
 hooks.syncDeepUI = syncDeepUI;
+hooks.renderMessages = renderMessages;
 
 async function init() {
   initPanel();
@@ -178,7 +180,9 @@ function bindEvents() {
     state.surfaces = new Map();
     state.contextBudget = null;
     state.sessionUsage = null;
+    state.memoryCheckpoint = null;
     renderContextMeter(null);
+    syncMemoryBtn();
     clearSessionInFlight();
     state.surfaceFlashes.clear();
     state.deepLocked = false;
@@ -206,6 +210,10 @@ function bindEvents() {
   });
   $('#btnNew').addEventListener('click', newSession);
   $('#btnNewTop')?.addEventListener('click', newSession);
+  els.btnMemory?.addEventListener('click', () => {
+    if (state.panel?.open && state.panel.tab === 'memory') closePanel();
+    else openPanel('memory');
+  });
 
   /* 模型切换 */
   els.modelSelect.addEventListener('change', async () => {

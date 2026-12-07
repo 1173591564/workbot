@@ -28,6 +28,15 @@ import {
 import { getSessionUsageSummary } from './usage.js';
 import { computeSessionContextBudget } from './token-budget.js';
 import {
+  activeCheckpointForPath,
+  exportAllCheckpoints,
+  importCheckpoints,
+  pruneDetachedCheckpoints,
+  toBudgetCheckpointHint,
+  updateManualMemory,
+} from './memory.js';
+import { compactSessionMemory } from './memory-compactor.js';
+import {
   json,
   readJsonBody,
 } from './http-util.js';
@@ -56,6 +65,7 @@ export async function handleSessions(req: Req, res: Res, { pathname, method }: R
       exportedAt: new Date().toISOString(),
       sessions: exportSessions(),
       surfaces: surfaces.exportAll(),
+      memoryCheckpoints: exportAllCheckpoints(),
     });
   }
 
@@ -76,6 +86,9 @@ export async function handleSessions(req: Req, res: Res, { pathname, method }: R
       if (orphaned) console.warn(`[import] 丢弃 ${orphaned} 个孤儿工作台（宿主会话不存在）`);
       // 工作台按 id 补回（已存在的跳过）；排队中的动作标成待核实
       out.surfaces = surfaces.importAll(reachable);
+      if (Array.isArray(body.memoryCheckpoints)) {
+        (out as { memoryCheckpoints?: unknown }).memoryCheckpoints = importCheckpoints(body.memoryCheckpoints, validIds);
+      }
       if (orphaned) (out as { orphanedSurfaces?: number }).orphanedSurfaces = orphaned;
       return out;
     });
@@ -92,13 +105,61 @@ export async function handleSessions(req: Req, res: Res, { pathname, method }: R
     return json(res, 200, { session: s });
   }
 
-  const sessionMatch = pathname.match(/^\/api\/sessions\/([\w-]+)(\/rewind)?$/);
+  const sessionMatch = pathname.match(/^\/api\/sessions\/([\w-]+)(\/rewind|\/memory|\/compact)?$/);
   if (sessionMatch) {
     const id = sessionMatch[1];
+    const sub = sessionMatch[2] || '';
     const s = getSession(id);
     if (!s) throw new UserError('会话不存在', 404);
 
-    if (method === 'GET') {
+    if (sub === '/memory' && method === 'GET') {
+      const cp = activeCheckpointForPath(s);
+      return json(res, 200, {
+        checkpoint: cp,
+        contextBudget: computeSessionContextBudget(s, toBudgetCheckpointHint(cp)),
+      });
+    }
+
+    if (sub === '/memory' && method === 'PUT') {
+      const body = await readJsonBody(req);
+      const memIn = body && typeof body.memory === 'object' ? body.memory : body;
+      const cp = updateManualMemory(s, memIn || {});
+      const fresh = getSession(id) || s;
+      return json(res, 200, {
+        ok: true,
+        checkpoint: cp,
+        contextBudget: computeSessionContextBudget(fresh, toBudgetCheckpointHint(cp)),
+      });
+    }
+
+    if (sub === '/compact' && method === 'POST') {
+      if (deepRuns.has(id) || isSessionBusy(id)) {
+        throw new UserError('这个会话正在执行任务，等它答完再压缩记忆', 409);
+      }
+      const body = await readJsonBody(req);
+      const focus = typeof body?.focus === 'string' ? body.focus.trim().slice(0, 400) : undefined;
+      const keepRecentTurns = typeof body?.keepRecentTurns === 'number' ? body.keepRecentTurns : undefined;
+      const activeTitles = surfaces.bySession(id)
+        .filter((sf) => sf.status === 'active')
+        .map((sf) => sf.title)
+        .filter(Boolean);
+      const result = await compactSessionMemory({
+        session: s,
+        trigger: 'manual',
+        focus,
+        keepRecentTurns,
+        activeSurfaceTitles: activeTitles,
+        onHermesRotate: (sid, nextGen) => surfaces.migrateHermesGen(sid, nextGen),
+      });
+      const fresh = getSession(id) || s;
+      return json(res, 200, {
+        ok: true,
+        ...result,
+        contextBudget: computeSessionContextBudget(fresh, toBudgetCheckpointHint(result.checkpoint)),
+      });
+    }
+
+    if (!sub && method === 'GET') {
       // 前端要画「当前分支」和每个分支点的 ‹ 1/2 ›，这里一次算好，
       // 省得把整棵树丢给浏览器再让它自己走一遍。
       const path = pathOf(s);
@@ -115,13 +176,15 @@ export async function handleSessions(req: Req, res: Res, { pathname, method }: R
       }
       // 工作台跟着锚点消息走：只给当前分支上的，前端按 anchorNodeId 挂载
       const onPath = new Set(path.map((n) => n.id));
+      const activeCp = activeCheckpointForPath(s);
       return json(res, 200, {
         surfaces: surfaces.bySession(s.id)
           .filter((sf) => onPath.has(sf.anchorNodeId))
           .map((sf) => surfaces.snapshot(sf.id)),
         pendingBriefs: listPendingBriefsForSession(s.id, onPath, s.hermesGen || 0),
         sessionUsage: getSessionUsageSummary(s.id),
-        contextBudget: computeSessionContextBudget(s),
+        memoryCheckpoint: activeCp,
+        contextBudget: computeSessionContextBudget(s, toBudgetCheckpointHint(activeCp)),
         session: {
           id: s.id,
           title: s.title,
@@ -162,7 +225,7 @@ export async function handleSessions(req: Req, res: Res, { pathname, method }: R
       });
     }
 
-    if (method === 'PATCH') {
+    if (!sub && method === 'PATCH') {
       const body = await readJsonBody(req);
       const archivedSurfaces = inTx(() => {
         // leafId 支持三种写法：具体节点 → 切分支；'prev'/'next' 配合 leafIdFrom 走兄弟节点
@@ -221,13 +284,15 @@ export async function handleSessions(req: Req, res: Res, { pathname, method }: R
         bumpHermesFloor(id, gen);
         surfaceQueue.delete(id);
         // 被回退掉的消息上的工作台随之归档（含还在排队的动作）
-        const archivedSurfaces = surfaces.archiveDetached(id, new Set(pathOf(getSession(id)).map((n) => n.id)), gen);
+        const freshAfterRewind = getSession(id);
+        const archivedSurfaces = surfaces.archiveDetached(id, new Set(pathOf(freshAfterRewind).map((n) => n.id)), gen);
+        if (freshAfterRewind) pruneDetachedCheckpoints(freshAfterRewind);
         return { removed, hermesId: `${base}-r${gen}`, hermesGen: gen, archivedSurfaces };
       });
       return json(res, 200, { ok: true, removed: result.removed.length, hermesId: result.hermesId, hermesGen: result.hermesGen, archivedSurfaces: result.archivedSurfaces });
     }
 
-    if (method === 'DELETE') {
+    if (!sub && method === 'DELETE') {
       // 与 rewind 同口径：任务执行中（含快速通道在跑）拒绝删除——否则继续消耗资源执行,
       // 且重导入同 id 会话后任务收尾会把回答写进不是原来那棵树的会话
       if (deepRuns.has(id) || isSessionBusy(id)) throw new UserError('这个会话还有任务正在执行中，等它跑完再删', 409);

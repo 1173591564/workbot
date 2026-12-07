@@ -141,6 +141,8 @@ export interface BudgetCheckpointHint {
   memoryTokens: number;
   compactedCount: number;
   savedTokens: number;
+  /** 检查点创建时间：早于它的旧消息 usage.prompt_tokens 是压缩前口径，不得当作压缩后锚点 */
+  createdAt?: number;
 }
 
 /**
@@ -198,11 +200,18 @@ export function computeSessionContextBudget(
   const activeSlice = path.slice(startIdx);
   const sysOverhead = estimateTokens(cfg.systemPrompt || '') + 80;
 
-  // 寻找水位线之后最后一个带真实 prompt_tokens 的助手消息
+  // 寻找水位线之后最后一个带真实 prompt_tokens 的助手消息；
+  // 若存在比它更新的记忆压缩检查点，该旧消息的 prompt_tokens 是压缩前的历史口径，必须改走压缩后重算。
+  const cpTime = activeWatermark && checkpoint?.createdAt ? checkpoint.createdAt : 0;
   let lastMeasuredIdx = -1;
   for (let i = activeSlice.length - 1; i >= 0; i -= 1) {
     const u = activeSlice[i].usage;
-    if (activeSlice[i].role === 'assistant' && u && u.prompt_tokens > 0) {
+    if (
+      activeSlice[i].role === 'assistant'
+      && u
+      && u.prompt_tokens > 0
+      && (!cpTime || (activeSlice[i].createdAt || 0) >= cpTime)
+    ) {
       lastMeasuredIdx = i;
       break;
     }
