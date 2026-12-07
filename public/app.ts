@@ -31,6 +31,7 @@ import { addFiles, attachMenuOpen, closeAttach, openAttach, send, stopStreaming,
 import { bindBackup } from './backup.js';
 import { applyRemoteUpdate, markSessionSynced, startSessionWatch, stopSessionWatch } from './session-watch.js';
 import { initPanel, closePanel } from './panel.js';
+import { bindUsageUi, closeUsageModal, renderContextMeter } from './usage-ui.js';
 import {
   fillSettingsForm,
   openSettings,
@@ -175,6 +176,9 @@ function bindEvents() {
     state.sessionId = null;
     state.messages = [];
     state.surfaces = new Map();
+    state.contextBudget = null;
+    state.sessionUsage = null;
+    renderContextMeter(null);
     clearSessionInFlight();
     state.surfaceFlashes.clear();
     state.deepLocked = false;
@@ -192,6 +196,7 @@ function bindEvents() {
   }
   bindSessionSearch();
   bindBackup();
+  bindUsageUi();
   // 多设备：空闲时用会话列表当哨兵，发现别处改过就摆提示条（不自动重画）
   hooks.sessionBaseline = markSessionSynced;
   startSessionWatch();
@@ -376,6 +381,7 @@ function bindEvents() {
      顺序按「离用户最近的浮层先关」排，并且必须覆盖所有会盖住聊天流的层级：
      设置弹层 > 工作台/引用面板 > 浏览器预览 > 手机端抽屉 > 编辑态。 */
   window.__handleBack = function () {
+    if (els.usageModal && !els.usageModal.hidden) { closeUsageModal(); return true; }
     if (!els.settingsModal.hidden) { closeSettings(); return true; }
     // 面板展开时聊天流被整块让位——不关它就等于「返回键把 app 退了，工作台还开着」
     if (state.panel?.open) { closePanel(); return true; }
@@ -432,6 +438,7 @@ function bindEvents() {
         cancelEdit();
         return;
       }
+      if (els.usageModal && !els.usageModal.hidden) { closeUsageModal(); return; }
       if (!els.settingsModal.hidden) closeSettings();
       els.app.classList.remove('mobile-open');
     }

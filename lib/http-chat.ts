@@ -43,6 +43,8 @@ import {
   runDeepTurn,
   describeCall,
 } from './workbench.js';
+import { computeSessionContextBudget, normalizeUsage } from './token-budget.js';
+import { recordUsage } from './usage.js';
 import {
   json,
   readJsonBody,
@@ -418,6 +420,7 @@ export async function handleChat(req: Req, res: Res, { pathname, method }: Route
     let annotations = null;
     let serverCalls = null;
     let streamError: { message?: string; aborted?: boolean } | null = null;
+    let normalizedUsage: import('./types.js').Usage | null = null;
 
     let generatedTitle = '';
     const isFirstAnswer = !(getSession(session.id)?.nodes || []).some((n) => n.role === 'assistant');
@@ -522,7 +525,8 @@ export async function handleChat(req: Req, res: Res, { pathname, method }: Route
           throw firstErr;
         }
       }
-      trySend({ type: 'done', usage: result.usage, finishReason: result.finishReason });
+      normalizedUsage = normalizeUsage(result.usage);
+      trySend({ type: 'done', usage: normalizedUsage || undefined, finishReason: result.finishReason });
     } catch (err) {
       streamError = err;
       // 编号已经在响应头里了（handleRequest 统一生成）：这里取出来随错误事件送回前端，
@@ -555,6 +559,7 @@ export async function handleChat(req: Req, res: Res, { pathname, method }: Route
         model,
         annotations: annotations || undefined,
         serverCalls: serverCalls || undefined,
+        usage: normalizedUsage || undefined,
         tools: toolLog.length
           ? toolLog.map((t) => ({
               tool: t.tool,
@@ -568,10 +573,25 @@ export async function handleChat(req: Req, res: Res, { pathname, method }: Route
           : undefined,
       });
       setLeaf(session.id, assistantNode?.id || userNode.id);
+      if (normalizedUsage) {
+        recordUsage({
+          sessionId: session.id,
+          nodeId: assistantNode?.id || null,
+          source: 'fast',
+          model,
+          usage: normalizedUsage,
+        });
+      }
       if (generatedTitle && isFirstAnswer) {
         updateSession(session.id, { title: generatedTitle });
       }
-      trySend({ type: 'end', assistantId: assistantNode?.id || null });
+      const freshForBudget = getSession(session.id);
+      trySend({
+        type: 'end',
+        assistantId: assistantNode?.id || null,
+        ...(normalizedUsage ? { usage: normalizedUsage } : {}),
+        ...(freshForBudget ? { contextBudget: computeSessionContextBudget(freshForBudget) } : {}),
+      });
       trySend({ type: 'title', title: getSession(session.id)?.title || '新对话' });
     } else {
       // 中止/失败：提问已经落库了，分支停在这条提问上，重试时可以复用它。

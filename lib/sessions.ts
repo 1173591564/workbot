@@ -190,6 +190,7 @@ export function importSessions(incoming: unknown): { imported: number; skipped: 
         serverCalls: Array.isArray(n.serverCalls) ? n.serverCalls : undefined,
         artifactHtml: typeof n.artifactHtml === 'string' ? n.artifactHtml : undefined,
         deep: n.deep ? true : undefined,
+        usage: n.usage && typeof n.usage === 'object' ? n.usage : undefined,
         createdAt: typeof n.createdAt === 'number' ? n.createdAt : (raw.updatedAt || now),
       }));
     if (!nodes.length) { skipped += 1; continue; }
@@ -389,7 +390,7 @@ export function deleteSession(id: string): boolean {
  * 往树里加一条消息。
  * parentId 为 null 表示挂在根上（新会话的第一句）。
  */
-export function addNode(sessionId: string, { parentId = null, role, content = '', reasoning, tools, model, files, annotations, serverCalls, deep, artifactHtml }: {
+export function addNode(sessionId: string, { parentId = null, role, content = '', reasoning, tools, model, files, annotations, serverCalls, deep, artifactHtml, usage }: {
   parentId?: string | null;
   role?: 'user' | 'assistant';
   content?: string;
@@ -401,6 +402,7 @@ export function addNode(sessionId: string, { parentId = null, role, content = ''
   serverCalls?: object[];
   deep?: boolean;
   artifactHtml?: string;
+  usage?: import('./types.js').Usage | null;
 } = {}) {
   const s = getSession(sessionId);
   if (!s) return null;
@@ -419,6 +421,7 @@ export function addNode(sessionId: string, { parentId = null, role, content = ''
   if (serverCalls && serverCalls.length) node.serverCalls = serverCalls;
   if (artifactHtml) node.artifactHtml = artifactHtml;
   if (deep) node.deep = true;
+  if (usage) node.usage = usage;
   s.nodes.push(node);
   s.updatedAt = node.createdAt;
   // 标题取第一轮提问

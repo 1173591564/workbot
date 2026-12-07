@@ -12,6 +12,20 @@ import type { Db } from './db.js';
 type Rows = Record<string, unknown>;
 type Tables = Record<string, Record<string, Rows>>;
 
+function serializeForFile(table: string, row: Record<string, unknown>): Rows {
+  const encoded = encodeRow(table, row);
+  const cols = TABLES[table].columns;
+  const out: Rows = {};
+  for (const [k, v] of Object.entries(encoded)) {
+    if (cols[k] === 'blob' && v instanceof Uint8Array) {
+      out[k] = { __b64: Buffer.from(v.buffer, v.byteOffset, v.byteLength).toString('base64') };
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
 function emptyTables(): Tables {
   const tables: Tables = {};
   for (const name of Object.keys(TABLES)) tables[name] = {};
@@ -123,7 +137,7 @@ export function openFileEngine(dataDir: string): Db & { file: string } {
     },
 
     insert(table: string, row: Record<string, unknown>) {
-      const encoded = encodeRow(table, row);
+      const encoded = serializeForFile(table, row);
       const pk = pkOf(table);
       const id = encoded[pk] as string;
       if (id == null) throw new Error(`orm: ${table} 缺少主键 ${pk}`);
@@ -135,7 +149,7 @@ export function openFileEngine(dataDir: string): Db & { file: string } {
     },
 
     upsert(table: string, row: Record<string, unknown>) {
-      const encoded = encodeRow(table, row);
+      const encoded = serializeForFile(table, row);
       const pk = pkOf(table);
       const id = encoded[pk] as string;
       if (id == null) throw new Error(`orm: ${table} 缺少主键 ${pk}`);
@@ -147,9 +161,10 @@ export function openFileEngine(dataDir: string): Db & { file: string } {
       const cols = TABLES[table].columns;
       for (const row of Object.values(tables[table])) {
         if (!matchWhere(row, where)) continue;
+        const merged = serializeForFile(table, { ...decodeRow(table, row), ...patch });
         for (const [k, v] of Object.entries(patch)) {
           if (!cols[k]) continue;
-          row[k] = v === undefined ? null : encodeRow(table, { ...decodeRow(table, row), [k]: v })[k];
+          row[k] = v === undefined ? null : merged[k];
         }
       }
       persist();

@@ -19,6 +19,7 @@ interface UrlCitationLike {
   url_citation?: UrlCitationLike;
 }
 import { api, toast } from './http.js';
+import { formatMsgUsageText, renderContextMeter } from './usage-ui.js';
 import {
   surfaceFor,
   surfaceBusy,
@@ -143,6 +144,9 @@ export function renderSessionList() {
           state.sessionId = null;
           state.messages = [];
           state.surfaces = new Map();
+          state.contextBudget = null;
+          state.sessionUsage = null;
+          renderContextMeter(null);
           clearSessionInFlight();
           state.surfaceFlashes.clear();
           stopAllSurfacePolls();
@@ -175,7 +179,7 @@ export async function openSession(id: string) {
   state.streamToken += 1;   // 让旧会话里在途的流作废
   const openToken = state.streamToken;
   try {
-    const { session, surfaces, pendingBriefs } = await api(`/api/sessions/${id}`);
+    const { session, surfaces, pendingBriefs, contextBudget, sessionUsage } = await api(`/api/sessions/${id}`);
     // 等待期间又开了别的会话——这份迟到的响应不得覆盖更新的状态
     if (openToken !== state.streamToken) return;
     hooks.untrackDeepRun();
@@ -184,6 +188,9 @@ export async function openSession(id: string) {
     state.sessionId = session.id;
     state.messages = session.messages || [];
     state.branches = session.branches || {};
+    state.contextBudget = contextBudget || null;
+    state.sessionUsage = sessionUsage || null;
+    renderContextMeter(state.contextBudget);
     syncSessionSurfaces(surfaces);
     syncPendingBriefs(pendingBriefs);
     state.model = session.model || state.model;
@@ -283,7 +290,7 @@ export function renderMessages() {
     else if (m.role === 'assistant') {
       // finish() 触发同步冲刷：setContent 走的是为流式输出设计的 60ms 节流渲染，
       // 历史消息若不冲刷，openSession 的 scrollToBottom 会在空壳状态下量出错误高度
-      const a = addAssistantMessage(m.content, m.reasoning, m.tools, m.model, m.id, m.annotations || null);
+      const a = addAssistantMessage(m.content, m.reasoning, m.tools, m.model, m.id, m.annotations || null, m.usage || null);
       a.finish();
       // 统一引用入口：annotations(快速)与正文内联链接(深度)都归并成「参考来源 · N」。
       // 带 annotations 的消息在 flush 里已经挂过一次——这里是幂等重挂,不深究谁先谁后
@@ -578,7 +585,7 @@ export function confirmEdit() {
 /**
  * 创建助手消息容器，返回操作句柄
  */
-export function addAssistantMessage(text = '', reasoning = '', tools: ToolCard[] = [], model = '', nodeId = '', annotationList: UrlCitationLike[] | null = null) {
+export function addAssistantMessage(text = '', reasoning = '', tools: ToolCard[] = [], model = '', nodeId = '', annotationList: UrlCitationLike[] | null = null, usage: import('../lib/types.js').Usage | null = null) {
   els.messages.querySelector('.welcome')?.remove();
   const msg = el('div', 'msg assistant');
   if (state.deepLocked) msg.classList.add('deep-linear');   // 线性线程: 隐藏重生成入口
@@ -639,6 +646,10 @@ export function addAssistantMessage(text = '', reasoning = '', tools: ToolCard[]
   const reasoningMore = reasoningEl.querySelector('.r-more');
   const sourcesSlot = msg.querySelector('.sources-slot');
   const actions = msg.querySelector('.msg-actions');
+  const usageLabel = formatMsgUsageText(usage);
+  if (usageLabel && actions) {
+    actions.append(el('span', 'msg-usage-pill', usageLabel));
+  }
 
   let raw = text;
   let think = reasoning;

@@ -19,6 +19,7 @@ import type { Req, Res } from './http-util.js';
 import { handleFiles } from './http-files.js';
 import { handleSessions } from './http-sessions.js';
 import { handleSurfaces } from './http-surfaces.js';
+import { handleUsage } from './http-usage.js';
 import { handleChat } from './http-chat.js';
 import { buildInfo } from './build-info.js';
 import crypto from 'node:crypto';
@@ -68,6 +69,7 @@ export async function handleRequest(req: Req, res: Res, { authToken }: { authTok
     if (await handleFiles(req, res, { pathname, method })) return;
     if (await handleSessions(req, res, { pathname, method })) return;
     if (await handleSurfaces(req, res, { pathname, method })) return;
+    if (await handleUsage(req, res, { pathname, method })) return;
     if (await handleChat(req, res, { pathname, method })) return;
 
     if (pathname === '/api/health') {

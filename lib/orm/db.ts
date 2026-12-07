@@ -22,5 +22,8 @@ export interface Db {
   deleteAll(table: string): void;
   get(table: string, where: Where): any;
   all(table: string, where?: Where): any[];
+  /** SQLite 专用原语（FTS5 检索与同步）；文件引擎不提供，调用方按需降级 */
+  queryRaw?(sql: string, ...params: unknown[]): any[];
+  runRaw?(sql: string, ...params: unknown[]): void;
   close(): void;
 }

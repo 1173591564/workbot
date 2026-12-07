@@ -15,7 +15,8 @@ import {
   type CompilePatchResult,
   type CompilerEmit,
 } from './surface-compiler.js';
-import type { Surface, SurfaceAction, UiBrief } from './types.js';
+import type { Surface, SurfaceAction, UiBrief, Usage } from './types.js';
+import { normalizeUsage } from './token-budget.js';
 
 const GUI_TIMEOUT_MS = 60_000;
 const UI_BRIEF_OPEN = /^ {0,3}```ui-brief[ \t]*\r?$/m;
@@ -226,7 +227,7 @@ export async function synthesizeSurfaceStream(opts: {
   signal?: AbortSignal;
   emit?: CompilerEmit;
   streamId?: string;
-}): Promise<CompileCreateResult | CompilePatchResult> {
+}): Promise<(CompileCreateResult | CompilePatchResult) & { usage?: Usage | null; model?: string }> {
   const cfg = getConfig();
   const apiKey = (process.env.GUI_AGENT_API_KEY || cfg.apiKey || '').trim();
   const baseUrl = (process.env.GUI_AGENT_BASE_URL || cfg.baseUrl || 'https://api.deepseek.com').trim();
@@ -262,6 +263,7 @@ export async function synthesizeSurfaceStream(opts: {
   const body = {
     model,
     stream: true,
+    stream_options: { include_usage: true },
     thinking: { type: 'disabled' },
     messages: [
       { role: 'system', content: systemPrompt },
@@ -306,6 +308,7 @@ export async function synthesizeSurfaceStream(opts: {
     let sseBuf = '';
     let sawDone = false;
     let finishReason = '';
+    let usage: Usage | null = null;
 
     while (true) {
       const { done, value } = await reader.read();
@@ -328,6 +331,7 @@ export async function synthesizeSurfaceStream(opts: {
         } catch {
           continue;
         }
+        if (chunk?.usage) usage = normalizeUsage(chunk.usage);
         const choice = chunk?.choices?.[0];
         if (!choice) continue;
         if (choice.finish_reason) finishReason = String(choice.finish_reason);
@@ -338,7 +342,7 @@ export async function synthesizeSurfaceStream(opts: {
       }
     }
 
-    const compiled = compiler.finalize();
+    const compiled = Object.assign(compiler.finalize(), { usage, model });
     if (!sawDone && !finishReason && !compiled.ok) {
       compiled.errors.push('界面编译流在未收到结束信号前意外中断');
     }

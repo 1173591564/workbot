@@ -25,6 +25,8 @@ import {
   surfaceQueue,
   listPendingBriefsForSession,
 } from './workbench.js';
+import { getSessionUsageSummary } from './usage.js';
+import { computeSessionContextBudget } from './token-budget.js';
 import {
   json,
   readJsonBody,
@@ -118,6 +120,8 @@ export async function handleSessions(req: Req, res: Res, { pathname, method }: R
           .filter((sf) => onPath.has(sf.anchorNodeId))
           .map((sf) => surfaces.snapshot(sf.id)),
         pendingBriefs: listPendingBriefsForSession(s.id, onPath, s.hermesGen || 0),
+        sessionUsage: getSessionUsageSummary(s.id),
+        contextBudget: computeSessionContextBudget(s),
         session: {
           id: s.id,
           title: s.title,
@@ -151,6 +155,7 @@ export async function handleSessions(req: Req, res: Res, { pathname, method }: R
             annotations: n.annotations,
             artifactHtml: n.artifactHtml,
             deep: n.deep || undefined,
+            usage: n.usage || undefined,
           })),
           branches,
         },

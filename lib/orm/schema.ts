@@ -3,7 +3,7 @@
  * （那是文档，不是整库），会话树拆成 sessions + nodes 行。
  */
 
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 export const TABLES: Record<string, { pk: string; columns: Record<string, string>; indexes?: string[][] }> = {
   meta: {
@@ -44,6 +44,7 @@ export const TABLES: Record<string, { pk: string; columns: Record<string, string
       files: 'json',
       annotations: 'json',
       serverCalls: 'json',
+      usage: 'json',
     },
     indexes: [['sessionId'], ['parentId']],
   },
@@ -104,10 +105,64 @@ export const TABLES: Record<string, { pk: string; columns: Record<string, string
     },
     indexes: [['surfaceId']],
   },
+  usageLogs: {
+    pk: 'id',
+    columns: {
+      id: 'text',
+      sessionId: 'text',
+      nodeId: 'text',
+      source: 'text',
+      model: 'text',
+      promptTokens: 'int',
+      completionTokens: 'int',
+      reasoningTokens: 'int',
+      cacheHitTokens: 'int',
+      cacheMissTokens: 'int',
+      totalTokens: 'int',
+      createdAt: 'int',
+    },
+    indexes: [['sessionId'], ['createdAt']],
+  },
+  memoryCheckpoints: {
+    pk: 'id',
+    columns: {
+      id: 'text',
+      sessionId: 'text',
+      watermarkNodeId: 'text',
+      memory: 'json',
+      trigger: 'text',
+      beforeTokens: 'int',
+      afterTokens: 'int',
+      compactedCount: 'int',
+      createdAt: 'int',
+      updatedAt: 'int',
+    },
+    indexes: [['sessionId'], ['watermarkNodeId']],
+  },
+  searchChunks: {
+    pk: 'id',
+    columns: {
+      id: 'text',
+      sessionId: 'text',
+      nodeId: 'text',
+      kind: 'text',
+      role: 'text',
+      title: 'text',
+      content: 'text',
+      tokens: 'text',
+      contentHash: 'text',
+      vecModel: 'text',
+      vecDim: 'int',
+      vec: 'blob',
+      updatedAt: 'int',
+    },
+    indexes: [['sessionId'], ['nodeId'], ['kind']],
+  },
 };
 
 export function sqlType(type: string): string {
   if (type === 'int' || type === 'bool') return 'INTEGER';
+  if (type === 'blob') return 'BLOB';
   return 'TEXT';
 }
 
@@ -115,8 +170,14 @@ export function columnNames(table: string): string[] {
   return Object.keys(TABLES[table].columns);
 }
 
-export function encodeCell(type: string, value: unknown): string | number | null {
+export function encodeCell(type: string, value: unknown): string | number | Uint8Array | null {
   if (value === undefined || value === null) return null;
+  if (type === 'blob') {
+    if (value instanceof Uint8Array) return value;
+    if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+    if (typeof value === 'string') return Buffer.from(value, 'base64');
+    return null;
+  }
   if (type === 'json') return typeof value === 'string' ? value : JSON.stringify(value);
   if (type === 'bool') return value ? 1 : 0;
   if (type === 'int') return Number(value);
@@ -125,6 +186,15 @@ export function encodeCell(type: string, value: unknown): string | number | null
 
 export function decodeCell(type: string, value: unknown): unknown {
   if (value === undefined || value === null) return null;
+  if (type === 'blob') {
+    if (value instanceof Uint8Array) return value;
+    if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+    if (typeof value === 'string') return new Uint8Array(Buffer.from(value, 'base64'));
+    if (typeof value === 'object' && value !== null && '__b64' in value && typeof (value as { __b64?: unknown }).__b64 === 'string') {
+      return new Uint8Array(Buffer.from((value as { __b64: string }).__b64, 'base64'));
+    }
+    return null;
+  }
   if (type === 'json') {
     if (typeof value !== 'string') return value;
     try { return JSON.parse(value); } catch { return null; }

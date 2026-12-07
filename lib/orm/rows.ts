@@ -35,6 +35,7 @@ export function nodeRow(sessionId: string, n: ChatNode) {
     files: n.files ?? null,
     annotations: n.annotations ?? null,
     serverCalls: n.serverCalls ?? null,
+    usage: n.usage ?? null,
   };
 }
 
@@ -109,6 +110,13 @@ export function dropNodes(db: Db, ids: Iterable<string>): void {
 }
 
 export function dropSessionRows(db: Db, sessionId: string): void {
+  db.delete('searchChunks', { sessionId });
+  db.delete('memoryCheckpoints', { sessionId });
+  if (db.kind === 'sqlite' && db.runRaw) {
+    try {
+      db.runRaw('DELETE FROM search_fts WHERE session_id = ?', sessionId);
+    } catch { /* FTS 表尚未建立或已清理 */ }
+  }
   db.delete('nodes', { sessionId });
   db.delete('sessions', { id: sessionId });
 }

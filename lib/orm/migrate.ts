@@ -89,6 +89,7 @@ function nodeFromRow(n: any): ChatNode {
   if (n.serverCalls) node.serverCalls = n.serverCalls;
   if (n.artifactHtml) node.artifactHtml = n.artifactHtml;
   if (n.deep) node.deep = true;
+  if (n.usage && typeof n.usage === 'object') node.usage = n.usage;
   return node;
 }
 

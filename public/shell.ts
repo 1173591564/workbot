@@ -22,6 +22,11 @@ export function fillSettingsForm() {
   els.thinkingCheck.checked = !!state.config.thinking;
   els.safetyCheck.checked = !!state.config.safety;
   els.titleCheck.checked = !!state.config.title;
+  if (els.autoCompactSelect) {
+    const t = state.config.autoCompact ? Number(state.config.autoCompactThreshold || 256000) : 0;
+    const valid = ['0', '128000', '256000', '512000'];
+    els.autoCompactSelect.value = valid.includes(String(t)) ? String(t) : '256000';
+  }
   els.searchStatus.innerHTML =
     '联网搜索 / 阅读链接 / 文件解析都由 <code>api.deepseek.com</code> 服务端完成，' +
     '只支持 <code>deepseek-flash</code>；切到 <code>deepseek-v4-pro</code> 时自动停用。';
@@ -47,6 +52,7 @@ export async function saveSettings() {
   const patch: {
     baseUrl?: string; webSearch: boolean; readUrl: boolean; thinking: boolean;
     safety: boolean; title: boolean; systemPrompt: string; apiKey?: string;
+    autoCompact?: boolean; autoCompactThreshold?: number;
   } = {
     baseUrl: els.baseUrlInput.value.trim() || undefined,
     webSearch: els.searchCheck.checked,
@@ -57,6 +63,11 @@ export async function saveSettings() {
     // 传空字符串表示清空系统提示词（不再用 || undefined 把空值吞掉）
     systemPrompt: els.sysPromptInput.value.trim(),
   };
+  if (els.autoCompactSelect) {
+    const threshold = Number(els.autoCompactSelect.value || 0);
+    patch.autoCompact = threshold > 0;
+    patch.autoCompactThreshold = threshold;
+  }
   const key = els.apiKeyInput.value.trim();
   if (key) patch.apiKey = key;
 

@@ -17,6 +17,8 @@ const SQLITE_FKS: Record<string, string[]> = {
   surfaces: ['FOREIGN KEY (sessionId) REFERENCES sessions(id) ON DELETE CASCADE'],
   actions: ['FOREIGN KEY (surfaceId) REFERENCES surfaces(id) ON DELETE CASCADE'],
   surfaceHistory: ['FOREIGN KEY (surfaceId) REFERENCES surfaces(id) ON DELETE CASCADE'],
+  memoryCheckpoints: ['FOREIGN KEY (sessionId) REFERENCES sessions(id) ON DELETE CASCADE'],
+  searchChunks: ['FOREIGN KEY (sessionId) REFERENCES sessions(id) ON DELETE CASCADE'],
 };
 
 export function sqliteCreateStatements() {
@@ -56,6 +58,25 @@ export const MIGRATIONS = [
           if (!/duplicate column/i.test(errorMessage(err))) throw err;
         }
       }
+    },
+  },
+  {
+    version: 3,
+    name: 'usage_memory_and_search',
+    up(engine: Db) {
+      if (engine.kind !== 'sqlite') return;
+      // 1. 建出新表与索引（usageLogs / memoryCheckpoints / searchChunks，均为 IF NOT EXISTS 幂等）
+      for (const sql of sqliteCreateStatements()) engine.exec(sql);
+      // 2. 老库升 v3 幂等补 nodes.usage 列
+      try {
+        engine.exec('ALTER TABLE nodes ADD COLUMN usage TEXT');
+      } catch (err) {
+        if (!/duplicate column/i.test(errorMessage(err))) throw err;
+      }
+      // 3. FTS5 中文分词虚表（unicode61 配合应用层 CJK Bigram+Unigram+ASCII 分词）
+      engine.exec(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(chunk_id UNINDEXED, session_id UNINDEXED, title_tok, content_tok, tokenize='unicode61 remove_diacritics 2')",
+      );
     },
   },
 ];

@@ -96,6 +96,8 @@ export const state = {
   browserPreview: null as null | { assistantId: string; image: string },
   surfaces: new Map<string, any>(),   // surfaceId → 服务端快照（权威状态）
   pendingBriefs: new Map<string, { nodeId: string; title: string; error?: string }>(), // GUI 编译失败待独立重试的 ui-brief
+  contextBudget: null as import('../lib/types.js').ContextBudget | null,
+  sessionUsage: null as any,
   surfaceViews: new Map(),  // surfaceId → 当前挂载的视图
   surfacePolls: new Map(),  // surfaceId → 动作轮询 timer
   surfaceRuns: new Set(),   // 正在流式执行动作的 surfaceId
@@ -155,6 +157,13 @@ export const els = {
   chatTitle: $('#chatTitle'),
   composer: $('#composer'),
   usageText: $('#usageText'),
+  btnContextMeter: $<HTMLButtonElement>('#btnContextMeter'),
+  btnUsage: $<HTMLButtonElement>('#btnUsage'),
+  usageModal: $('#usageModal'),
+  usageRanges: $('#usageRanges'),
+  usageModalBody: $('#usageModalBody'),
+  btnCloseUsage: $<HTMLButtonElement>('#btnCloseUsage'),
+  autoCompactSelect: $<HTMLSelectElement>('#autoCompactSelect'),
   hintText: $('#hintText'),
   settingsModal: $('#settingsModal'),
   apiKeyInput: $<HTMLInputElement>('#apiKeyInput'),

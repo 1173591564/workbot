@@ -4,6 +4,7 @@ import { ARTIFACT_FENCE, formatArtifactResponse } from './artifact-contract.js';
 import { SURFACE_FENCE } from './surface-contract.js';
 import { state, els, LS, el, fmtNum, hooks, ui, type Attachment } from './store.js';
 import { api, authHeaders, showAuthGate, toast } from './http.js';
+import { formatMsgUsageText, renderContextMeter } from './usage-ui.js';
 import { notifyDeepComplete, requestNotifyPermissionOnce } from './notify.js';
 import { capturePhoto, inShell } from './native.js';
 import {
@@ -757,6 +758,11 @@ export async function send(regenNodeId: string | null = null, artifactResponse: 
           if (typeof evt.content === 'string') content = evt.content;
           if (evt.artifactHtml) artifactHtml = evt.artifactHtml;
           if (evt.surface) surfaceSnapshot = evt.surface;
+          if (evt.usage) usage = evt.usage;
+          if (evt.contextBudget) {
+            state.contextBudget = evt.contextBudget;
+            renderContextMeter(evt.contextBudget);
+          }
           handle.setContent(content);
           break;
         default:
@@ -854,9 +860,8 @@ export async function send(regenNodeId: string | null = null, artifactResponse: 
       }
     }
     if (usage) {
-      const bits = [`输入 ${fmtNum(usage.prompt_tokens)}`, `输出 ${fmtNum(usage.completion_tokens)}`];
-      if (usage.reasoning_tokens) bits.push(`思考 ${fmtNum(usage.reasoning_tokens)}`);
-      els.usageText.textContent = `${bits.join(' · ')} tokens`;
+      const txt = formatMsgUsageText(usage);
+      els.usageText.textContent = txt ? `本轮 ${txt}` : '';
     }
     els.hintText.textContent = '内容由 AI 生成，请注意核实';
 
@@ -912,13 +917,18 @@ export async function refreshSession({ minCount = 0 } = {}) {
   const owner = state.streamToken;
   if (!sessionId) return;
   try {
-    const { session, surfaces, pendingBriefs } = await api(`/api/sessions/${sessionId}`);
+    const { session, surfaces, pendingBriefs, contextBudget, sessionUsage } = await api(`/api/sessions/${sessionId}`);
     if (state.sessionId !== sessionId || state.streamToken !== owner) return;
     const msgs = session.messages || [];
     // 服务端还没写完时拉到的可能比本地少，这种情况直接放弃这次重画
     if (msgs.length < minCount) return;
     state.messages = msgs;
     state.branches = session.branches || {};
+    if (contextBudget) {
+      state.contextBudget = contextBudget;
+      renderContextMeter(contextBudget);
+    }
+    if (sessionUsage) state.sessionUsage = sessionUsage;
     syncSessionSurfaces(surfaces);
     syncPendingBriefs(pendingBriefs);
     renderMessages();
