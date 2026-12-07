@@ -17,6 +17,7 @@ interface AndroidBridge {
   setTheme?: (theme: string) => void;
   openUrl?: (url: string) => void;
   copyText?: (text: string) => void;
+  haptic?: (kind?: string) => void;
   getVersionName?: () => string;
   pickFile?: (callbackId: string) => void;
   /** 后续原生实现：把一段文本写成文件（下载目录）。现在没有，页面会退回剪贴板 */
@@ -50,6 +51,15 @@ export function notifyTheme(theme: string) {
     bridge()?.setTheme?.(theme === 'dark' ? 'dark' : 'light');
   } catch {
     /* 桥方法缺失/已销毁：浏览器里本来就没有 */
+  }
+}
+
+/** 轻量触觉反馈：安卓壳走系统原生 HapticFeedback，浏览器静默忽略 */
+export function haptic(kind: 'tap' | 'toggle' | 'confirm' | 'warn' = 'tap') {
+  try {
+    bridge()?.haptic?.(kind);
+  } catch {
+    /* 旧壳或浏览器静默降级 */
   }
 }
 

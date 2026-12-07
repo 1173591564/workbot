@@ -2,6 +2,7 @@
 import { errorMessage } from './errors.js';
 import { state, els, el } from './store.js';
 import { api, toast } from './http.js';
+import { haptic } from './native.js';
 import { fmtTokens, renderContextMeter } from './usage-ui.js';
 import type { MemoryCheckpoint, WorkingMemory } from '../lib/types.js';
 
@@ -80,6 +81,7 @@ export async function triggerManualCompact(opts?: {
     const after = fmtTokens(res.afterTokens || 0);
     // 先释放 compacting 态再触发 onUpdated 重绘，避免按钮卡在「压缩中…」
     compacting = false;
+    haptic('confirm');
     toast(`记忆已压缩：当前上下文 ~${after}（省 ~${saved} tokens）`);
     opts?.onUpdated?.();
     return true;
@@ -112,6 +114,7 @@ async function saveMemoryPatch(
     }
     syncMemoryBtn();
     rerender();
+    haptic('confirm');
     toast('工作记忆已保存');
     return true;
   } catch (err) {
@@ -120,10 +123,24 @@ async function saveMemoryPatch(
   }
 }
 
+const boundMemoryPanes = new WeakSet<HTMLElement>();
+
 export function renderMemoryPane(
   container: HTMLElement,
   opts?: { onAfterCompact?: () => void },
 ) {
+  if (!boundMemoryPanes.has(container)) {
+    boundMemoryPanes.add(container);
+    // 移动端软键盘弹起时把当前聚焦的输入框滚到可视区中部，避免被键盘遮住
+    container.addEventListener('focusin', (e) => {
+      if (!matchMedia('(pointer: coarse)').matches) return;
+      const t = e.target as HTMLElement | null;
+      if (!t || !t.matches('input, textarea')) return;
+      setTimeout(() => {
+        if (document.activeElement === t) t.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      }, 260);
+    });
+  }
   container.innerHTML = '';
   const rerender = () => renderMemoryPane(container, opts);
 

@@ -102,6 +102,7 @@ export async function reindexSearchFromSettings() {
 }
 
 export function openSettings() {
+  els.app?.classList.remove('mobile-open');
   fillSettingsForm();
   // 提示词框按内容自适应，避免内容被裁掉
   requestAnimationFrame(() => {
@@ -110,7 +111,10 @@ export function openSettings() {
     ta.style.height = `${Math.min(ta.scrollHeight + 2, 340)}px`;
   });
   els.settingsModal.hidden = false;
-  setTimeout(() => els.apiKeyInput.focus(), 60);
+  // 手机端不自动聚焦密码框，避免一进设置就弹软键盘把整页开关挡住
+  if (!matchMedia('(pointer: coarse)').matches) {
+    setTimeout(() => els.apiKeyInput.focus(), 60);
+  }
 }
 
 export function closeSettings() {

@@ -6,7 +6,8 @@ import { errorMessage } from './errors.js';
 import { sweepDrafts } from './surface-drafts.js';
 import { state, els, LS, $, hooks, ui } from './store.js';
 import { api, authToken, toast, applyTheme, currentTheme } from './http.js';
-import { copyText as nativeCopyText, flushStorage, inShell, installNativeResolver, openExternal, shellVersion } from './native.js';
+import { copyText as nativeCopyText, flushStorage, haptic, inShell, installNativeResolver, openExternal, shellVersion } from './native.js';
+import { closeConfirmIfOpen } from './confirm-ui.js';
 import { stopAllSurfacePolls, clearSessionInFlight, pollSurface } from './surfaces-client.js';
 import {
   updateSendState,
@@ -30,7 +31,7 @@ import {
 import { addFiles, attachMenuOpen, closeAttach, openAttach, send, stopStreaming, retrySend, refreshSession, takePhoto } from './composer.js';
 import { bindBackup } from './backup.js';
 import { applyRemoteUpdate, markSessionSynced, startSessionWatch, stopSessionWatch } from './session-watch.js';
-import { initPanel, closePanel, openPanel } from './panel.js';
+import { initPanel, closePanel, openPanel, closePlusMenuIfOpen } from './panel.js';
 import { bindUsageUi, closeUsageModal, renderContextMeter } from './usage-ui.js';
 import { syncMemoryBtn } from './memory-ui.js';
 import {
@@ -109,21 +110,136 @@ async function loadConfig() {
 }
 
 function bindEvents() {
+  /* 胶囊工具栏动态双侧渐隐：仅在某侧确实还有隐藏胶囊时显示该侧柔和渐隐 */
+  const pillsEl = document.getElementById('composerPills');
+  const syncPillScrollFade = () => {
+    if (!pillsEl) return;
+    const maxScroll = pillsEl.scrollWidth - pillsEl.clientWidth;
+    pillsEl.classList.toggle('has-fade-left', maxScroll > 4 && pillsEl.scrollLeft > 4);
+    pillsEl.classList.toggle('has-fade-right', maxScroll > 4 && pillsEl.scrollLeft < maxScroll - 4);
+  };
+  if (pillsEl) {
+    pillsEl.addEventListener('scroll', syncPillScrollFade, { passive: true });
+    window.addEventListener('resize', syncPillScrollFade);
+    new MutationObserver(() => requestAnimationFrame(syncPillScrollFade)).observe(pillsEl, {
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['hidden'],
+    });
+    requestAnimationFrame(syncPillScrollFade);
+  }
+
+  /* 斜杠快捷命令浮层：键入「/」弹出常用指令，手机端无需手敲英文命令 */
+  let slashMenu: HTMLElement | null = null;
+  const slashCommands = [
+    {
+      cmd: '/compact',
+      title: '压缩当前对话记忆',
+      desc: '提炼结构化工作记忆并释放上下文窗口',
+      run: () => {
+        els.input.value = '/compact';
+        autosize();
+        updateSendState();
+        send();
+      },
+    },
+    {
+      cmd: '/memory',
+      title: '打开工作记忆面板',
+      desc: '查看、编辑置顶永久指令与已核实事实',
+      run: () => {
+        els.input.value = '';
+        autosize();
+        updateSendState();
+        openPanel('memory');
+      },
+    },
+  ];
+  const closeSlashMenu = (): boolean => {
+    if (!slashMenu || slashMenu.hidden) return false;
+    slashMenu.hidden = true;
+    return true;
+  };
+  const syncSlashMenu = () => {
+    const val = els.input.value;
+    if (!/^\/[a-z]*$/i.test(val)) {
+      closeSlashMenu();
+      return;
+    }
+    const q = val.toLowerCase();
+    const matched = slashCommands.filter((c) => c.cmd.startsWith(q));
+    if (!matched.length) {
+      closeSlashMenu();
+      return;
+    }
+    if (!slashMenu && els.composer) {
+      slashMenu = document.createElement('div');
+      slashMenu.className = 'slash-menu';
+      slashMenu.setAttribute('role', 'listbox');
+      slashMenu.setAttribute('aria-label', '快捷指令');
+      els.composer.append(slashMenu);
+    }
+    if (!slashMenu) return;
+    slashMenu.innerHTML = '';
+    for (const item of matched) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'slash-menu-item';
+      btn.setAttribute('role', 'option');
+      const head = document.createElement('span');
+      head.className = 'slash-menu-head';
+      const code = document.createElement('code');
+      code.textContent = item.cmd;
+      const title = document.createElement('strong');
+      title.textContent = item.title;
+      head.append(code, title);
+      const desc = document.createElement('span');
+      desc.className = 'slash-menu-desc';
+      desc.textContent = item.desc;
+      btn.append(head, desc);
+      btn.addEventListener('click', () => {
+        haptic('tap');
+        closeSlashMenu();
+        item.run();
+      });
+      slashMenu.append(btn);
+    }
+    slashMenu.hidden = false;
+  };
+  document.addEventListener('click', (e) => {
+    const t = e.target as Element | null;
+    if (slashMenu && !slashMenu.hidden && !t?.closest('.slash-menu') && t !== els.input) {
+      slashMenu.hidden = true;
+    }
+  });
+
   syncDeepUI();
   els.input.addEventListener('input', () => {
     autosize();
     updateSendState();
+    syncSlashMenu();
   });
   const coarse = matchMedia('(pointer: coarse)').matches;
   els.input.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && closeSlashMenu()) {
+      e.preventDefault();
+      return;
+    }
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !coarse) {
       e.preventDefault();
+      closeSlashMenu();
       if (!state.streaming) send();
     }
   });
   els.btnSend.addEventListener('click', () => {
-    if (state.streaming) stopStreaming();
-    else send();
+    closeSlashMenu();
+    if (state.streaming) {
+      haptic('tap');
+      stopStreaming();
+    } else {
+      haptic('confirm');
+      send();
+    }
   });
 
   /* 附件：按钮 / 选择文件 / 粘贴 */
@@ -213,6 +329,7 @@ function bindEvents() {
   $('#btnNew').addEventListener('click', newSession);
   $('#btnNewTop')?.addEventListener('click', newSession);
   els.btnMemory?.addEventListener('click', () => {
+    haptic('tap');
     if (state.panel?.open && state.panel.tab === 'memory') closePanel();
     else openPanel('memory');
   });
@@ -239,6 +356,7 @@ function bindEvents() {
 
   /* 联网开关 */
   els.btnSearch.addEventListener('click', () => {
+    haptic('toggle');
     state.useSearch = !state.useSearch;
     syncSearchBtn();
     api('/api/config', { method: 'POST', body: JSON.stringify({ webSearch: state.useSearch }) }).catch(
@@ -248,13 +366,16 @@ function bindEvents() {
 
   /* 跨会话召回开关（默认关闭，按需点亮，不写回全局持久化配置） */
   els.btnRecall?.addEventListener('click', () => {
+    haptic('toggle');
     state.recallMode = !state.recallMode;
     els.btnRecall?.setAttribute('aria-pressed', String(state.recallMode));
+    els.btnRecall?.scrollIntoView({ inline: 'nearest', block: 'nearest', behavior: 'smooth' });
     toast(state.recallMode ? '已开启跨会话召回：提问时将自动检索其他历史对话与工作记忆' : '已关闭跨会话召回');
   });
 
   /* 深度思考开关：按轮生效，同时同步全局默认值 */
   els.btnThink.addEventListener('click', () => {
+    haptic('toggle');
     state.thinking = !state.thinking;
     syncThinkBtn();
     api('/api/config', { method: 'POST', body: JSON.stringify({ thinking: state.thinking }) }).catch(
@@ -262,6 +383,7 @@ function bindEvents() {
     );
   });
   els.btnDeep?.addEventListener('click', () => {
+    haptic('toggle');
     if (state.deepLocked) {
       toast('这个会话已经是深度任务线程，线性执行到底');
       return;
@@ -271,10 +393,12 @@ function bindEvents() {
     if (state.deepMode) toast('深度任务模式：agent 在服务器端自主执行，分钟级，可锁屏等待');
   });
   els.btnBrowserPreview.addEventListener('click', () => {
+    haptic('toggle');
     const pressed = els.btnBrowserPreview.getAttribute('aria-pressed') === 'true';
     els.btnBrowserPreview.setAttribute('aria-pressed', String(!pressed));
   });
   els.btnScripts?.addEventListener('click', () => {
+    haptic('toggle');
     state.scriptsMode = !state.scriptsMode;
     localStorage.setItem('ds.scripts', state.scriptsMode ? '1' : '0');
     els.btnScripts.setAttribute('aria-pressed', String(state.scriptsMode));
@@ -283,6 +407,7 @@ function bindEvents() {
 
   /* 明暗切换 */
   $('#btnTheme').addEventListener('click', () => {
+    haptic('toggle');
     applyTheme(currentTheme() === 'dark' ? 'light' : 'dark');
   });
   // 跟随系统（用户未手动选过时）
@@ -356,8 +481,12 @@ function bindEvents() {
       edgeSwipe = { x: t.clientX, id: t.identifier, close: true };
       return;
     }
+    // 弹层或全屏右侧面板打开时禁止向右滑拉出底层侧栏
+    if (state.panel?.open || !els.settingsModal.hidden || (els.usageModal && !els.usageModal.hidden)) return;
     if (t.clientX <= 40 || t.clientX > window.innerWidth * 0.7) return;
-    for (let p = e.target as HTMLElement | null; p && p !== document.body; p = p.parentElement) {
+    const targetEl = e.target as HTMLElement | null;
+    if (targetEl?.closest('.composer-pills, .panel-tabbar, pre, .table-wrap')) return;
+    for (let p = targetEl; p && p !== document.body; p = p.parentElement) {
       if (p.scrollWidth > p.clientWidth + 8 && p.scrollLeft > 4) return;
     }
     edgeSwipe = { x: t.clientX, id: t.identifier };
@@ -400,11 +529,15 @@ function bindEvents() {
      顺序按「离用户最近的浮层先关」排，并且必须覆盖所有会盖住聊天流的层级：
      设置弹层 > 工作台/引用面板 > 浏览器预览 > 手机端抽屉 > 编辑态。 */
   window.__handleBack = function () {
+    if (closeConfirmIfOpen()) return true;
     if (els.usageModal && !els.usageModal.hidden) { closeUsageModal(); return true; }
     if (!els.settingsModal.hidden) { closeSettings(); return true; }
-    // 面板展开时聊天流被整块让位——不关它就等于「返回键把 app 退了，工作台还开着」
+    // 面板内的「+」菜单是最轻浮层，按返回先收菜单而不把整个面板关掉
+    if (closePlusMenuIfOpen()) return true;
+    // 面板展开时聊天流被整块让位——不关它就等于「返回键把 app 退了，工作台/记忆还开着」
     if (state.panel?.open) { closePanel(); return true; }
-    // 「+」的菜单是最轻的浮层，先关它——别一按返回就把整个抽屉收了
+    if (closeSlashMenu()) return true;
+    // 「+」的附件菜单优先于抽屉与编辑态
     if (attachMenuOpen()) { closeAttach(); return true; }
     if (els.app.classList.contains('mobile-open')) { els.app.classList.remove('mobile-open'); return true; }
     if (ui.editSession) { cancelEdit(); return true; }
@@ -453,6 +586,8 @@ function bindEvents() {
   });
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
+      if (closeConfirmIfOpen()) return;
+      if (closeSlashMenu()) return;
       if (ui.editSession) {
         cancelEdit();
         return;
@@ -496,8 +631,13 @@ function bindEvents() {
     if (copyBtn) {
       const code = copyBtn.closest('pre')?.querySelector('code')?.textContent || '';
       await nativeCopyText(code);
-      copyBtn.textContent = '已复制';
-      setTimeout(() => (copyBtn.textContent = '复制'), 1400);
+      haptic('confirm');
+      copyBtn.textContent = '已复制 ✓';
+      copyBtn.classList.add('done');
+      setTimeout(() => {
+        copyBtn.textContent = '复制';
+        copyBtn.classList.remove('done');
+      }, 1400);
       return;
     }
     const actCopy = (e.target as Element).closest('.act-copy');
@@ -505,6 +645,7 @@ function bindEvents() {
       const msg = actCopy.closest<HTMLElement>('.msg');
       const text = msg.querySelector<HTMLElement>('.prose')?.innerText || '';
       await nativeCopyText(text);
+      haptic('confirm');
       const label = actCopy.querySelector('.act-label');
       if (label) label.textContent = '已复制';
       actCopy.classList.add('done');

@@ -4,8 +4,10 @@ import android.app.Activity;
 import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.net.Uri;
+import android.os.Build;
 import android.provider.MediaStore;
 import android.util.Base64;
+import android.view.HapticFeedbackConstants;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebView;
 import android.widget.Toast;
@@ -269,6 +271,26 @@ public class NativeBridge {
         if (activity instanceof MainActivity) {
             ((MainActivity) activity).onThemeChanged(theme);
         }
+    }
+
+    /** 轻量原生触觉反馈：自动遵循系统触感设置，无需额外权限 */
+    @JavascriptInterface
+    public void haptic(String kind) {
+        final int code;
+        if ("toggle".equals(kind)) {
+            code = HapticFeedbackConstants.CLOCK_TICK;
+        } else if ("confirm".equals(kind)) {
+            code = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                    ? HapticFeedbackConstants.CONFIRM
+                    : HapticFeedbackConstants.KEYBOARD_TAP;
+        } else if ("warn".equals(kind)) {
+            code = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                    ? HapticFeedbackConstants.REJECT
+                    : HapticFeedbackConstants.LONG_PRESS;
+        } else {
+            code = HapticFeedbackConstants.KEYBOARD_TAP;
+        }
+        webView.post(() -> webView.performHapticFeedback(code));
     }
 
     @JavascriptInterface

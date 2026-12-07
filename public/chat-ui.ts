@@ -19,6 +19,7 @@ interface UrlCitationLike {
   url_citation?: UrlCitationLike;
 }
 import { api, toast } from './http.js';
+import { confirmDialog } from './confirm-ui.js';
 import { fmtTokens, formatMsgUsageText, renderContextMeter } from './usage-ui.js';
 import { syncMemoryBtn } from './memory-ui.js';
 import {
@@ -140,7 +141,7 @@ export function renderSessionList() {
   if (!state.sessions.length) {
     els.sessionList.append(el('div', 'session-empty',
       state.sessionQuery
-        ? `没有匹配「${state.sessionQuery}」的对话\n换个词试试，或按 Esc 清除`
+        ? `没有匹配「${state.sessionQuery}」的对话\n换个词试试，或点搜索框右侧 × 清除`
         : '还没有对话记录\n点上面「开启新对话」开始'));
     return;
   }
@@ -180,7 +181,13 @@ export function renderSessionList() {
       del.innerHTML = `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M9 7V5h6v2M6 7l1 13h10l1-13"/></svg>`;
       del.addEventListener('click', async (e) => {
         e.stopPropagation();
-        if (!confirm(`删除「${s.title}」？`)) return;
+        const ok = await confirmDialog({
+          title: `删除「${s.title || '新对话'}」？`,
+          message: '删除后该对话消息与工作台将无法恢复（Token 历史账单统计仍保留）。',
+          confirmLabel: '删除',
+          danger: true,
+        });
+        if (!ok) return;
         await api(`/api/sessions/${s.id}`, { method: 'DELETE' });
         state.sessions = state.sessions.filter((x) => x.id !== s.id);
         if (state.sessionId === s.id) {
@@ -555,7 +562,13 @@ export function addUserMessage(text: string, nodeId: string | null, files: Attac
     rewindBtn.hidden = false;
     rewindBtn.addEventListener('click', async (e) => {
       e.stopPropagation();
-      if (!confirm('回退到这里？这条提问及之后的所有内容都会被删掉（原深度线程封存，新线程会带上之前的完整上下文）。')) return;
+      const ok = await confirmDialog({
+        title: '回退到这条提问？',
+        message: '这条提问及之后的内容将被删掉，原文会回填输入框；原深度线程封存，新线程会自动继承此前的上下文与工作记忆。',
+        confirmLabel: '确认回退',
+        danger: true,
+      });
+      if (!ok) return;
       try {
         await api(`/api/sessions/${state.sessionId}/rewind`, {
           method: 'POST',

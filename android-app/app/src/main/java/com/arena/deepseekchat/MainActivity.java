@@ -24,7 +24,9 @@ import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.widget.Toast;
 
+import androidx.activity.OnBackPressedCallback;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
@@ -236,6 +238,13 @@ public class MainActivity extends AppCompatActivity {
         applyInsets(root);
         setLightBars(!night);
 
+        getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+            @Override
+            public void handleOnBackPressed() {
+                handleBackGesture();
+            }
+        });
+
         webView.loadUrl(START_URL);
     }
 
@@ -410,24 +419,49 @@ public class MainActivity extends AppCompatActivity {
     }
 
     /**
-     * 返回键：先问前端「有没有面板/编辑态要关」。
-     * evaluateJavascript 是异步的，手快连按两下时第一次回调还没回来
-     * 就会再排一次，最后两次都判成 false 直接退到桌面——用一个闸门挡住。
+     * 系统返回键 / 边缘侧滑返回：通过现代 OnBackPressedDispatcher 接入。
+     * 先问前端「有没有弹窗/记忆面板/工作台/抽屉/编辑态要关」；只有全关完回到根聊天流时，
+     * 才走「再按一次返回退出」防误触（2 秒内连按两次退出）。
+     * evaluateJavascript 是异步的，手快连按时用 backPending 闸门 + 600ms 看门狗兜底。
      */
     private boolean backPending = false;
+    private long lastBackAt = 0L;
 
-    @Override
-    @SuppressWarnings("deprecation")
-    public void onBackPressed() {
+    private void handleBackGesture() {
         if (backPending) return;
+        if (webView == null) {
+            confirmOrFinish();
+            return;
+        }
         backPending = true;
+        Runnable watchdog = () -> {
+            if (!backPending) return;
+            backPending = false;
+            confirmOrFinish();
+        };
+        webView.postDelayed(watchdog, 600L);
         webView.evaluateJavascript(
-                "(function(){return !!(window.__handleBack && window.__handleBack());})()",
+                "(function(){try{return !!(window.__handleBack && window.__handleBack());}catch(e){return false;}})()",
                 value -> {
+                    webView.removeCallbacks(watchdog);
+                    if (!backPending) return;
                     backPending = false;
-                    // 回调一定在 UI 线程，安全
-                    if (!"true".equals(value)) finish();
+                    if ("true".equals(value)) {
+                        lastBackAt = 0L;
+                        return;
+                    }
+                    confirmOrFinish();
                 });
+    }
+
+    private void confirmOrFinish() {
+        long now = SystemClock.uptimeMillis();
+        if (now - lastBackAt < 2000L) {
+            finish();
+            return;
+        }
+        lastBackAt = now;
+        Toast.makeText(this, "再按一次返回退出", Toast.LENGTH_SHORT).show();
     }
 
     /** 退到后台时让前端立刻落盘（WebView 可能随后被杀） */

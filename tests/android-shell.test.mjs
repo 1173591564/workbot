@@ -161,3 +161,159 @@ test('shell contract: 返回键先关面板、退后台落盘草稿', { skip, ti
 
   assert.deepEqual(errors, []);
 });
+
+test('shell contract: 360px 窄屏新组件零溢出、软键盘避让与逐层返回链', { skip, timeout: 60_000 }, async (t) => {
+  const hermes = await startFakeHermes(t, async (_entry, _i, res) => streamText(res, '收到。'));
+  const bot = await startChatbot(t, { hermesUrl: hermes.url });
+
+  // 通过接口预置会话与工作记忆，这样 360px 页面处于快速模式（4 枚胶囊全亮），直接压测最宽工具栏场景
+  const created = await fetch(`${bot.base}/api/sessions`, {
+    method: 'POST',
+    headers: bot.headers,
+    body: JSON.stringify({ title: '移动端窄屏回归测试' }),
+  }).then((r) => r.json());
+  const sid = created.session?.id || created.id;
+  assert.ok(sid, '应建立会话');
+  // 写入记忆检查点（即使空消息会话也可直接编辑工作记忆）
+  await fetch(`${bot.base}/api/sessions/${sid}/memory`, {
+    method: 'PUT',
+    headers: bot.headers,
+    body: JSON.stringify({
+      memory: {
+        goal: '验证 360px 窄屏无溢出',
+        constraints: ['工具胶囊单行不竖排'],
+        pinnedNotes: ['始终保持清晰可读'],
+      },
+    }),
+  });
+
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const context = await browser.newContext({
+    viewport: { width: 360, height: 800 },
+    deviceScaleFactor: 2,
+    isMobile: true,
+    hasTouch: true,
+    locale: 'zh-CN',
+  });
+  await context.addInitScript(({ token, sessionId }) => {
+    localStorage.setItem('ds.token', token);
+    localStorage.setItem('ds.sessionId', JSON.stringify(sessionId));
+    window.__haptics = [];
+    window.AndroidBridge = {
+      setTheme: () => {},
+      openUrl: () => {},
+      copyText: () => {},
+      haptic: (kind) => window.__haptics.push(kind),
+      getVersionName: () => '1.4.0',
+    };
+  }, { token: TOKEN, sessionId: sid });
+  const page = await context.newPage();
+  const errors = [];
+  page.on('pageerror', (err) => errors.push(String(err)));
+
+  await page.goto(bot.base, { waitUntil: 'domcontentloaded' });
+  await page.waitForSelector('#input');
+  await page.waitForTimeout(300);
+
+  // 1. 输入框工具栏与底栏水位必须单行不竖排、发送键不被挤出
+  const barCheck = await page.evaluate(() => {
+    const vw = window.innerWidth;
+    const tools = document.querySelector('.composer-tools').getBoundingClientRect();
+    const send = document.querySelector('#btnSend').getBoundingClientRect();
+    const pills = [...document.querySelectorAll('.composer-pills .tool-pill')]
+      .filter((el) => !el.hidden && getComputedStyle(el).display !== 'none')
+      .map((el) => ({ txt: el.textContent.trim(), h: Math.round(el.getBoundingClientRect().height) }));
+    const hint = document.querySelector('.composer-hint').getBoundingClientRect();
+    return {
+      docOverflow: document.documentElement.scrollWidth - vw,
+      toolsH: Math.round(tools.height),
+      sendRight: Math.round(send.right),
+      vw,
+      pills,
+      hintH: Math.round(hint.height),
+    };
+  });
+  assert.ok(barCheck.docOverflow <= 1, `不应出现页面横向溢出：+${barCheck.docOverflow}px`);
+  assert.ok(barCheck.toolsH <= 42, `.composer-tools 必须保持单行（实测 ${barCheck.toolsH}px）`);
+  assert.ok(barCheck.sendRight <= barCheck.vw, `发送按钮不能被挤出屏幕（right=${barCheck.sendRight} > ${barCheck.vw}）`);
+  for (const p of barCheck.pills) {
+    assert.ok(p.h <= 40, `胶囊「${p.txt}」不能竖排折行（实测 ${p.h}px）`);
+  }
+  assert.ok(barCheck.hintH <= 30, `.composer-hint 不应折行撞车（实测 ${barCheck.hintH}px）`);
+
+  // 2. 工作记忆面板：触控热区 >= 36px + 软键盘 --safe-bottom 抬升底边 + 逐层返回链（先关 + 菜单再关面板）
+  await page.click('#btnMemory');
+  await page.waitForSelector('#panelMemory:not([hidden])');
+  await page.evaluate(() => {
+    document.documentElement.style.setProperty('--safe-bottom', '260px');
+    window.dispatchEvent(new CustomEvent('safearea'));
+  });
+  const memCheck = await page.evaluate(() => {
+    const panel = document.getElementById('panelMemory');
+    const del = panel.querySelector('.mem-item-del');
+    const inp = panel.querySelector('.mem-add-input');
+    const usageMask = document.getElementById('usageModal');
+    const strip = document.getElementById('panelStrip');
+    return {
+      panelBottom: Math.round(panel.getBoundingClientRect().bottom),
+      vh: window.innerHeight,
+      delW: Math.round(del.getBoundingClientRect().width),
+      delH: Math.round(del.getBoundingClientRect().height),
+      inpFont: parseFloat(getComputedStyle(inp).fontSize),
+      modalZ: Number(getComputedStyle(usageMask).zIndex || 0),
+      stripZ: Number(getComputedStyle(strip).zIndex || 0),
+    };
+  });
+  assert.ok(memCheck.panelBottom <= memCheck.vh - 256, `记忆面板底边应随 --safe-bottom 抬起（bottom=${memCheck.panelBottom}）`);
+  assert.ok(memCheck.delW >= 34 && memCheck.delH >= 34, `记忆删除按钮热区应 >=34px（实测 ${memCheck.delW}x${memCheck.delH}）`);
+  assert.ok(memCheck.inpFont >= 14, `记忆输入框字体应 >=14px（实测 ${memCheck.inpFont}px）`);
+  assert.ok(memCheck.modalZ > memCheck.stripZ, `弹窗 z-index (${memCheck.modalZ}) 必须高于面板标签条 (${memCheck.stripZ})`);
+
+  // 逐层返回：先点面板「+」菜单，再连按两次 __handleBack —— 第一次只关菜单、第二次关面板、第三次返回 false
+  await page.click('.panel-plus');
+  await page.waitForSelector('.panel-plus-menu:not([hidden])');
+  assert.equal(await page.evaluate(() => window.__handleBack?.()), true, '第一次返回应关闭 + 菜单');
+  assert.equal(await page.evaluate(() => document.querySelector('.panel-plus-menu').hidden), true, '+ 菜单应已关闭');
+  assert.equal(await page.evaluate(() => document.getElementById('panelMemory').hidden), false, '仅关 + 菜单时记忆面板应保持打开');
+  assert.equal(await page.evaluate(() => window.__handleBack?.()), true, '第二次返回应关闭工作记忆面板');
+  assert.equal(await page.evaluate(() => document.getElementById('panelMemory').hidden), true, '工作记忆面板应已关闭');
+  assert.equal(await page.evaluate(() => window.__handleBack?.()), false, '所有浮层关完后应返回 false');
+
+  // 3. 胶囊工具栏动态渐隐 + 斜杠快捷指令浮层 + 原生触觉回调
+  const fadeStart = await page.evaluate(() => {
+    const p = document.getElementById('composerPills');
+    return {
+      overflows: p.scrollWidth > p.clientWidth + 4,
+      left: p.classList.contains('has-fade-left'),
+      right: p.classList.contains('has-fade-right'),
+    };
+  });
+  if (fadeStart.overflows) {
+    assert.equal(fadeStart.left, false, '未向右滚动时不应出现左侧渐隐');
+    assert.equal(fadeStart.right, true, '右侧尚有隐藏胶囊时应出现右侧渐隐');
+  }
+  await page.click('#btnRecall');
+  const hapticsAfterToggle = await page.evaluate(() => window.__haptics);
+  assert.ok(hapticsAfterToggle.includes('toggle'), '切换功能胶囊应触发原生 toggle 触觉反馈');
+
+  // 键入 / 唤出快捷指令浮层，按返回键应优先收起浮层
+  await page.fill('#input', '/');
+  await page.waitForSelector('.slash-menu:not([hidden])');
+  assert.equal(await page.evaluate(() => window.__handleBack?.()), true, '返回键应优先关闭斜杠快捷指令浮层');
+  assert.equal(await page.evaluate(() => document.querySelector('.slash-menu')?.hidden), true, '斜杠浮层应已关闭');
+
+  // 4. 自研纸墨确认弹窗（删除会话不走原生 window.confirm，且支持返回键取消）
+  let nativeDialogFired = false;
+  page.on('dialog', () => { nativeDialogFired = true; });
+  await page.click('#btnMenu');
+  await page.waitForSelector('.session-item .s-del');
+  await page.click('.session-item .s-del');
+  await page.waitForSelector('.confirm-mask .confirm-card');
+  assert.equal(nativeDialogFired, false, '删除会话不应弹出丑陋的原生 window.confirm');
+  assert.equal(await page.evaluate(() => window.__handleBack?.()), true, '返回键应优先取消确认弹窗');
+  assert.equal(await page.evaluate(() => !!document.querySelector('.confirm-mask')), false, '确认弹窗应已移除');
+  assert.equal(await page.evaluate(() => window.__handleBack?.()), true, '再按一次返回应关闭侧栏抽屉');
+
+  assert.deepEqual(errors, []);
+});

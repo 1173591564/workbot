@@ -342,6 +342,12 @@ function isFocusInPanel() {
   return !!strip?.contains(active) || !!refsBox?.contains(active) || !!memoryBox?.contains(active);
 }
 
+export function closePlusMenuIfOpen(): boolean {
+  if (!plusMenu || plusMenu.hidden) return false;
+  plusMenu.hidden = true;
+  return true;
+}
+
 export function closePanel() {
   if (!state.panel.open) return;
   // 判定要抢在隐藏之前：hidden 一落地，面板里的焦点已经被浏览器丢给 body
