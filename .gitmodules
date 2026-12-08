@@ -1,0 +1,4 @@
+[submodule "packages/memory-manage"]
+	path = packages/memory-manage
+	url = https://github.com/1173591564/memory-manage.git
+	branch = mvp-3

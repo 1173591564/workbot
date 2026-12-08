@@ -11,6 +11,7 @@ public/app-debug.apk
 *.js.map
 /server.js
 /lib/**/*.js
+/lib/memory-engine/
 /lib/build-meta.json
 /public/**/*.js
 !public/temml.js

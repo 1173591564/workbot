@@ -6,5 +6,5 @@
     "noImplicitAny": false
   },
   "include": ["server.ts", "lib/**/*.ts", "public/**/*.ts"],
-  "exclude": ["public/temml.js", "node_modules", "data", "android-app", "shots"]
+  "exclude": ["public/temml.js", "node_modules", "data", "android-app", "shots", "lib/memory-engine", "packages"]
 }
