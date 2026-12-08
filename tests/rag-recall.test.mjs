@@ -56,7 +56,7 @@ async function startFakeDeepSeek(t) {
   return { baseUrl: `http://127.0.0.1:${server.address().port}`, requests };
 }
 
-test('M4 HTTP E2E：跨会话召回默认关闭；点亮后在快速与深度模式均召回他话并排除本话', async (t) => {
+test('M4 HTTP E2E：跨会话召回默认常开；显式 recall=false 可关闭；快速与深度模式均召回他话并排除本话', async (t) => {
   const ds = await startFakeDeepSeek(t);
   const hermes = await startFakeHermes(t, (_entry, _idx, res) => streamText(res, '深度模式已结合历史记忆完成调研。'));
 
@@ -82,14 +82,25 @@ test('M4 HTTP E2E：跨会话召回默认关闭；点亮后在快速与深度模
     }),
   });
 
-  // 1. 新会话默认不带 recall：绝不发射 recall 事件，也不注入历史
+  // 1a. 新会话显式传 recall: false：绝不发射 recall 事件，也不注入历史
   const reqIdxOff = ds.requests.length;
   const offEvts = await sseEvents(await bot.chat({
     message: '再帮我查查大理双廊海景民宿的价格',
     model: 'deepseek-flash',
+    recall: false,
   }));
-  assert.equal(offEvts.some((e) => e.type === 'recall'), false, '默认关闭时不应发射 recall 事件');
+  assert.equal(offEvts.some((e) => e.type === 'recall'), false, '显式 recall=false 时不应发射 recall 事件');
   assert.ok(!JSON.stringify(ds.requests[reqIdxOff].body.messages).includes('跨会话历史参考'));
+
+  // 1b. 新会话不传 recall 参数（默认常开）：应自动召回 sidOld 并注入 system prompt
+  const reqIdxDef = ds.requests.length;
+  const defEvts = await sseEvents(await bot.chat({
+    message: '再帮我查查大理双廊海景民宿的价格和折耳根忌口',
+    model: 'deepseek-flash',
+  }));
+  const defRecall = defEvts.find((e) => e.type === 'recall');
+  assert.ok(defRecall && defRecall.items.some((it) => it.sessionId === sidOld), '默认常开时未传 recall 也应自动召回历史');
+  assert.match(JSON.stringify(ds.requests[reqIdxDef].body.messages), /跨会话历史参考/);
 
   // 2. 在老会话自身开启 recall=true：严格排除当前会话自身，不自言自语
   const selfEvts = await sseEvents(await bot.chat({
@@ -110,7 +121,7 @@ test('M4 HTTP E2E：跨会话召回默认关闭；点亮后在快速与深度模
   }));
   const recallEvt = onEvts.find((e) => e.type === 'recall');
   assert.ok(recallEvt && recallEvt.items.length >= 1, '开启跨会话召回后应发射 recall 事件');
-  assert.equal(recallEvt.items[0].sessionId, sidOld);
+  assert.ok(recallEvt.items.some((it) => it.sessionId === sidOld), '应召回原大理行程会话 sidOld');
   const sentStr = JSON.stringify(ds.requests[reqIdxOn].body.messages);
   assert.match(sentStr, /跨会话历史参考/);
   assert.match(sentStr, /不吃折耳根/);
@@ -127,7 +138,7 @@ test('M4 HTTP E2E：跨会话召回默认关闭；点亮后在快速与深度模
   assert.match(hermes.requests[0].text, /5000/);
 });
 
-test('M4 浏览器 E2E：默认关闭 → 点亮「跨会话召回」→ 展示可折叠历史记忆条并点击跳回原会话', async (t) => {
+test('M4 浏览器 E2E：默认常开无需点击 → 自动展示可折叠历史记忆条并跳回原会话 → 点击可关闭并持久化', async (t) => {
   const pw = loadPlaywright();
   if (!pw) {
     t.skip('未安装 playwright（请设置 PLAYWRIGHT_MODULE）');
@@ -163,12 +174,9 @@ test('M4 浏览器 E2E：默认关闭 → 点亮「跨会话召回」→ 展示�
   await page.goto(bot.base, { waitUntil: 'domcontentloaded' });
   await page.waitForSelector('#btnRecall', { timeout: 10_000 });
 
-  // 默认应为关闭态
-  assert.equal(await page.getAttribute('#btnRecall', 'aria-pressed'), 'false', '跨会话召回默认必须关闭');
+  // 默认应为常开态，无需手动点击即可直接提问触发召回
+  assert.equal(await page.getAttribute('#btnRecall', 'aria-pressed'), 'true', '跨会话召回默认必须开启');
 
-  // 点亮「跨会话召回」并提问
-  await page.click('#btnRecall');
-  assert.equal(await page.getAttribute('#btnRecall', 'aria-pressed'), 'true');
   await page.fill('#input', '按之前定好的大理双廊预算帮我推荐民宿');
   await page.click('#btnSend');
 
@@ -182,5 +190,10 @@ test('M4 浏览器 E2E：默认关闭 → 点亮「跨会话召回」→ 展示�
   // 点击召回项，应跳回历史会话「云南大理五日游」
   await page.click('.recall-box .recall-item');
   await page.waitForFunction(() => (document.getElementById('chatTitle')?.textContent || '').includes('云南大理五日游'), { timeout: 5_000 });
+
+  // 点击按钮可关闭并持久化到 localStorage
+  await page.click('#btnRecall');
+  assert.equal(await page.getAttribute('#btnRecall', 'aria-pressed'), 'false', '点击后应切换为关闭态');
+  assert.equal(await page.evaluate(() => localStorage.getItem('ds.recall')), '0');
   assert.deepEqual(pageErrors, [], `页面不应有 JS 异常：${pageErrors.join(' | ')}`);
 });

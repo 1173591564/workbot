@@ -465,7 +465,7 @@ export async function handleChat(req: Req, res: Res, { pathname, method }: Route
       const rec = await orchestrateCrossSessionRecall({
         query: userDisplayText,
         sessionId: session.id,
-        recall: body.recall === true,
+        recall: body.recall !== false,
         forceAgentic: body.agenticRecall === true,
         allowCurrentSessionNodeIds: preWatermarkNodeIds,
         signal: deep ? undefined : abort.signal,

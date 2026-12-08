@@ -1587,10 +1587,12 @@ function archiveHermesMessagesToDetails(opts: {
       if (m?.role !== 'tool') continue;
       const output = String(m.content || '').trim();
       if (!output) continue;
-      toolSeq += 1;
       const callId = String(m.tool_call_id || '').trim();
       const metaCall = callId ? argsByCallId.get(callId) : undefined;
       const toolName = String(m.tool_name || metaCall?.name || 'tool').trim() || 'tool';
+      // 跳过只读记忆逃生工具，避免把历史 Block/细节二次归档进 Tier 3 造成递归膨胀
+      if (toolName === 'memory_read_block' || toolName === 'memory_read_detail') continue;
+      toolSeq += 1;
       const isMcp = /^mcp[_:-]/i.test(toolName) || toolName.includes('__');
       const preview = output.replace(/\s+/g, ' ').slice(0, 80);
       const title = `${toolName}：${preview}`.slice(0, 140);

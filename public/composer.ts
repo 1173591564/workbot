@@ -621,7 +621,7 @@ export async function send(regenNodeId: string | null = null, artifactResponse: 
         model: state.model,
         useSearch: state.useSearch,
         thinking: state.thinking,
-        ...(state.recallMode ? { recall: true } : {}),
+        recall: state.recallMode,
         ...(useDeep ? { deep: true, scripts: state.scriptsMode, ...(state.sessionId && !optimisticLock ? { hermesGen: state.hermesGen } : {}) } : {}),
         ...(wantsBrowserPreview ? { browserPreview: true } : {}),
         ...(editing ? { parentId } : {}),

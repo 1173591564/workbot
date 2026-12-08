@@ -395,7 +395,7 @@ test('R3 浏览器 E2E：设置页 Reranker 卡片、复用 Key 徽章、侧栏/
       await page.click('#sessionSearchClear');
 
       await page.click('#btnNew');
-      await page.click('#btnRecall');
+      assert.equal(await page.getAttribute('#btnRecall', 'aria-pressed'), 'true', '跨会话召回默认应开启');
       await page.fill('#input', '之前为什么拒绝 Kubernetes 来着');
       await page.click('#btnSend');
       await page.waitForSelector('.recall-box .recall-head', { timeout: 10_000 });

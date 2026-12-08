@@ -94,7 +94,7 @@ export const state = {
   abortCtrl: null as AbortController | null,
   useSearch: true,
   thinking: false,
-  recallMode: false,   // 跨会话主动 RAG 召回：默认关闭，按需点亮
+  recallMode: localStorage.getItem('ds.recall') !== '0',   // 跨会话主动 RAG 召回：默认常开自动工作，可按需点击关闭
   branches: {} as Record<string, { index: number; count: number; ids: string[] }>,   // nodeId → { index, count, ids }
   editing: null as null | { nodeId: string; parentId: string | null },   // 正在编辑的旧提问
   attachments: [] as Attachment[],   // 待发送的附件（已上传到官方 Files API）

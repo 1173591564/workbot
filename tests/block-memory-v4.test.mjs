@@ -11,6 +11,7 @@
  *   5. L1 画像 sourceBlockId 精确指针下钻 + SQLite / ORM_ENGINE=file 双引擎同构。
  */
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import fs from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -18,7 +19,7 @@ import http from 'node:http';
 import os from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { sseEvents, startChatbot, streamText } from './helpers.mjs';
+import { sseEvents, startChatbot, streamText, TOKEN } from './helpers.mjs';
 
 async function startV4FakeDeepSeek(t) {
   const state = {
@@ -698,4 +699,212 @@ test('V4 收敛回归：noEvidence 禁降级双跑、归档工作台不复活、
   assert.match(recJson, /RECOVER_MCP_TOKEN_42/, '崩溃恢复归档的冷细节 JSON 应包含完整 MCP 工具返回');
   const recSearch = await (await fetch(`${bot3.base}/api/search?q=${encodeURIComponent('RECOVER_MCP_TOKEN_42')}`, { headers: bot3.headers })).json();
   assert.ok(recSearch.hits.some((h) => h.sessionId === recSid), '崩溃恢复写入的 detail_meta 回执切片应可被搜索命中');
+});
+
+test('V4 逃生口回归：超长 Q↔A 截断提示 + /api/memory 分页无损读全 + 防递归归档 + Hermes Python 插件直通', async (t) => {
+  const longTailMarker = 'LONG_PLAN_TAIL_MARKER_8848';
+  const longAnswerText = `完整规划正文开始：\n${'方案细则第X项数据记录_0123456789。'.repeat(420)}\n最终附录：${longTailMarker}`;
+  let capturedPrompts = [];
+
+  const dsServer = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    const msgs = Array.isArray(body.messages) ? body.messages : [];
+    const lastUser = [...msgs].reverse().find((m) => m.role === 'user')?.content || '';
+    capturedPrompts.push(msgs.map((m) => `${m.role}:${typeof m.content === 'string' ? m.content : ''}`).join('\n'));
+
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    const reply = String(lastUser).includes('ESC_SEED_MARKER')
+      ? longAnswerText
+      : '已收到查询。';
+    res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: reply } }] })}\n\n`);
+    res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 100, completion_tokens: 50 } })}\n\n`);
+    res.end('data: [DONE]\n\n');
+  });
+  dsServer.listen(0, '127.0.0.1');
+  await once(dsServer, 'listening');
+  t.after(() => {
+    dsServer.close();
+    dsServer.closeAllConnections();
+  });
+
+  // Fake Hermes：本轮调用了只读记忆逃生工具 memory_read_block + 真实 MCP 工具 mcp_erp__check
+  const hermesServer = http.createServer(async (req, res) => {
+    if (req.method === 'GET' && req.url.includes('/api/sessions/') && req.url.includes('/messages')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        object: 'list',
+        data: [
+          { id: 1, role: 'user', content: '核对一下历史长方案并查 ERP' },
+          {
+            id: 2,
+            role: 'assistant',
+            content: '',
+            tool_calls: [
+              { id: 'c_mem', function: { name: 'memory_read_block', arguments: '{"blockId":"fake","offset":0}' } },
+              { id: 'c_erp', function: { name: 'mcp_erp__check', arguments: '{"k":"v"}' } },
+            ],
+          },
+          { id: 3, role: 'tool', tool_call_id: 'c_mem', tool_name: 'memory_read_block', content: '{"ok":true,"text":"SHOULD_NOT_REARCHIVE_999"}' },
+          { id: 4, role: 'tool', tool_call_id: 'c_erp', tool_name: 'mcp_erp__check', content: `ERP_LONG_RESULT_${'A'.repeat(1800)}_END_MARKER_77` },
+          { id: 5, role: 'assistant', content: '已完成核对。', finish_reason: 'stop' },
+        ],
+      }));
+      return;
+    }
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    res.write(`data: ${JSON.stringify({ tool: 'memory_read_block', toolCallId: 'c_mem', label: '读取历史块', status: 'running' })}\n\n`);
+    res.write(`data: ${JSON.stringify({ tool: 'memory_read_block', toolCallId: 'c_mem', status: 'completed' })}\n\n`);
+    res.write(`data: ${JSON.stringify({ tool: 'mcp_erp__check', toolCallId: 'c_erp', label: '查询 ERP', status: 'running' })}\n\n`);
+    res.write(`data: ${JSON.stringify({ tool: 'mcp_erp__check', toolCallId: 'c_erp', status: 'completed' })}\n\n`);
+    res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: '已完成核对。' } }] })}\n\n`);
+    res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`);
+    res.end('data: [DONE]\n\n');
+  });
+  hermesServer.listen(0, '127.0.0.1');
+  await once(hermesServer, 'listening');
+  t.after(() => {
+    hermesServer.close();
+    hermesServer.closeAllConnections();
+  });
+
+  const bot = await startChatbot(t, {
+    hermesUrl: `http://127.0.0.1:${hermesServer.address().port}`,
+    env: {
+      DEEPSEEK_BASE_URL: `http://127.0.0.1:${dsServer.address().port}`,
+      DEEPSEEK_API_KEY: 'sk-v4-esc',
+      PROFILE_AUTO_EXTRACT: '0',
+      AGENTIC_RECALL: '0',
+    },
+  });
+
+  // 1. 写入包含超长 10,000+ 字回复的历史会话
+  const seedEvts = await sseEvents(await bot.chat({
+    message: 'ESC_SEED_MARKER 请输出完整的跨城迁徙方案细则',
+    model: 'deepseek-flash',
+    recall: false,
+  }));
+  const sidLong = seedEvts.find((e) => e.type === 'session').sessionId;
+  const aidLong = seedEvts.find((e) => e.type === 'end').assistantId;
+  assert.ok(sidLong && aidLong);
+
+  // 2. 新会话默认不传 recall 参数（自动常开）追问 → Stage 0 发生截断并输出 [截断提示: blockId=<aidLong>]
+  capturedPrompts = [];
+  const qEvts = await sseEvents(await bot.chat({
+    message: 'ESC_SEED_MARKER 跨城迁徙方案细则里最终附录写了什么',
+    model: 'deepseek-flash',
+  }));
+  const qRecall = qEvts.find((e) => e.type === 'recall');
+  assert.ok(qRecall && qRecall.items.some((x) => x.sessionId === sidLong), '默认常开应自动命中历史会话');
+  const sentPrompt = capturedPrompts[capturedPrompts.length - 1] || '';
+  assert.match(sentPrompt, /截断提示/, '超长 Q↔A 被截断时应输出截断提示');
+  assert.match(sentPrompt, new RegExp(`blockId=${aidLong}`), '截断提示必须附带准确 blockId');
+  assert.match(sentPrompt, /memory_read_block/);
+
+  // 3. 鉴权校验 + /api/memory/sessions/:sid/blocks 目录 + /api/memory/blocks/:blockId 分页无损拼回 100% 原文
+  const unauth = await fetch(`${bot.base}/api/memory/blocks/${aidLong}`);
+  assert.equal(unauth.status, 401, '未带令牌访问记忆逃生接口必须 401');
+  const notFound = await fetch(`${bot.base}/api/memory/blocks/no_such_block_id`, { headers: bot.headers });
+  assert.equal(notFound.status, 404);
+
+  const idxRes = await (await fetch(`${bot.base}/api/memory/sessions/${sidLong}/blocks`, { headers: bot.headers })).json();
+  assert.equal(idxRes.ok, true);
+  assert.equal(idxRes.blocks.length, 1);
+  assert.equal(idxRes.blocks[0].blockId, aidLong);
+
+  let fullAssistant = '';
+  let off = 0;
+  let pageCount = 0;
+  for (;;) {
+    const page = await (await fetch(
+      `${bot.base}/api/memory/blocks/${aidLong}?part=assistant&offset=${off}&limit=3500`,
+      { headers: bot.headers },
+    )).json();
+    assert.equal(page.ok, true);
+    fullAssistant += page.text.slice(page.text.indexOf('\n') + 1);
+    pageCount += 1;
+    if (!page.hasMore) break;
+    assert.ok(typeof page.nextOffset === 'number' && page.nextOffset > off);
+    off = page.nextOffset;
+    assert.ok(pageCount < 10);
+  }
+  assert.ok(pageCount >= 3, `应分页多次拉取，实际 ${pageCount} 页`);
+  assert.equal(fullAssistant, longAnswerText, '分页读取拼接后必须与完整 10K+ 原文 100% 逐字一致');
+
+  // 4. 深度模式防递归归档：memory_read_block 不得入 Tier 3，真实 MCP 工具应正常归档且支持分页读全
+  const deepEvts = await sseEvents(await bot.chat({
+    message: '核对一下历史长方案并查 ERP',
+    model: 'deepseek-flash',
+    deep: true,
+    recall: false,
+  }));
+  const sidDeep = deepEvts.find((e) => e.type === 'session').sessionId;
+  const aidDeep = deepEvts.find((e) => e.type === 'end').assistantId;
+  const deepDetDir = join(bot.home, 'data', 'details', sidDeep);
+  const deadline = Date.now() + 4000;
+  let detFiles = [];
+  while (Date.now() < deadline) {
+    if (fs.existsSync(deepDetDir)) {
+      detFiles = fs.readdirSync(deepDetDir).filter((f) => f.endsWith('.json'));
+      if (detFiles.length) break;
+    }
+    await new Promise((r) => setTimeout(r, 60));
+  }
+  assert.equal(detFiles.length, 1, `仅真实 MCP 工具应归档（跳过 memory_read_block），实际文件：${detFiles.join(',')}`);
+  const detContent = fs.readFileSync(join(deepDetDir, detFiles[0]), 'utf8');
+  assert.ok(!detContent.includes('SHOULD_NOT_REARCHIVE_999'), 'memory_read_block 输出严禁二次归档进 Tier 3');
+  assert.match(detContent, /ERP_LONG_RESULT_/);
+
+  const deepIdx = await (await fetch(`${bot.base}/api/memory/sessions/${sidDeep}/blocks`, { headers: bot.headers })).json();
+  const detailId = deepIdx.blocks.find((b) => b.blockId === aidDeep)?.detailIds?.[0];
+  assert.ok(detailId, '会话 Block 目录应暴露关联 detailId');
+
+  // 分页读取 Tier 3 冷细节
+  let fullDet = '';
+  let dOff = 0;
+  let dPages = 0;
+  for (;;) {
+    const dp = await (await fetch(
+      `${bot.base}/api/memory/details/${detailId}?offset=${dOff}&limit=600`,
+      { headers: bot.headers },
+    )).json();
+    assert.equal(dp.ok, true);
+    fullDet += dp.text.slice(dp.text.indexOf('\n') + 1);
+    dPages += 1;
+    if (!dp.hasMore) break;
+    dOff = dp.nextOffset;
+    assert.ok(dPages < 10);
+  }
+  assert.ok(dPages >= 3);
+  assert.match(fullDet, /ERP_LONG_RESULT_/);
+  assert.match(fullDet, /_END_MARKER_77/);
+
+  // 5. Python 插件直连验证（如本机有 python/python3）
+  const pyBin = spawnSync('python', ['--version'], { encoding: 'utf8' }).status === 0
+    ? 'python'
+    : (spawnSync('python3', ['--version'], { encoding: 'utf8' }).status === 0 ? 'python3' : null);
+  if (pyBin) {
+    const pyCode = [
+      'import importlib.util, json, os, sys',
+      'spec = importlib.util.spec_from_file_location("workbot_memory", sys.argv[1])',
+      'mod = importlib.util.module_from_spec(spec)',
+      'spec.loader.exec_module(mod)',
+      'assert mod._check_available() is True',
+      'r1 = json.loads(mod.handle_read_block({"blockId": sys.argv[2], "offset": 0, "limit": 3500, "part": "assistant"}))',
+      'assert r1["ok"] is True and r1["hasMore"] is True and r1["nextOffset"] == 3500',
+      'r2 = json.loads(mod.handle_read_detail({"detailId": sys.argv[3], "offset": 0, "limit": 600}))',
+      'assert r2["ok"] is True and r2["hasMore"] is True',
+      'print("PY_PLUGIN_OK")',
+    ].join('\n');
+    const pluginPath = join(process.cwd(), 'plugins', 'workbot-memory', '__init__.py');
+    const pyRes = spawnSync(pyBin, ['-c', pyCode, pluginPath, aidLong, detailId], {
+      encoding: 'utf8',
+      env: { ...process.env, WORKBOT_URL: bot.base, WORKBOT_TOKEN: TOKEN },
+    });
+    assert.equal(pyRes.status, 0, `Python 插件冒烟失败：${pyRes.stderr || pyRes.stdout}`);
+    assert.match(pyRes.stdout, /PY_PLUGIN_OK/);
+  }
 });

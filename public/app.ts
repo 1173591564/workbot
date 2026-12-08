@@ -367,10 +367,12 @@ function bindEvents() {
     );
   });
 
-  /* 跨会话召回开关（默认关闭，按需点亮，不写回全局持久化配置） */
+  /* 跨会话召回开关（默认常开自动工作，点击可临时关闭并记入本地偏好） */
+  els.btnRecall?.setAttribute('aria-pressed', String(state.recallMode));
   els.btnRecall?.addEventListener('click', () => {
     haptic('toggle');
     state.recallMode = !state.recallMode;
+    localStorage.setItem('ds.recall', state.recallMode ? '1' : '0');
     els.btnRecall?.setAttribute('aria-pressed', String(state.recallMode));
     els.btnRecall?.scrollIntoView({ inline: 'nearest', block: 'nearest', behavior: 'smooth' });
     toast(state.recallMode ? '已开启跨会话召回：提问时将自动检索其他历史对话与工作记忆' : '已关闭跨会话召回');

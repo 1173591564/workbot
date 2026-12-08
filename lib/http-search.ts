@@ -5,6 +5,9 @@ import { testRerankConnection } from './reranker.js';
 import { sameOriginUrl } from './config.js';
 import { backfillSearchIndex, getSearchIndexStatus, runVectorBackfillPass } from './search-index.js';
 import { hybridSearchChunks } from './search.js';
+import { listSessionBlockIndex, readBlockDetail, readBlockFull } from './block-store.js';
+import { getSession } from './sessions.js';
+import { formatDateYmd } from './tokenizer.js';
 import {
   deleteProfileFact,
   extractProfileFromRecentSessions,
@@ -153,6 +156,89 @@ export async function handleSearch(req: Req, res: Res, { pathname, method }: Rou
       return true;
     }
     json(res, 200, { ok: true });
+    return true;
+  }
+
+  // 记忆截断逃生口：按 blockId / detailId 无损分页读取完整原文，以及会话 Block 轻量目录
+  const blockReadMatch = pathname.match(/^\/api\/memory\/blocks\/([\w-]+)$/);
+  if (blockReadMatch && method === 'GET') {
+    const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+    const offsetRaw = url.searchParams.get('offset');
+    const limitRaw = url.searchParams.get('limit');
+    const partRaw = (url.searchParams.get('part') || 'all').trim().toLowerCase();
+    const part: 'all' | 'user' | 'assistant' =
+      partRaw === 'user' || partRaw === 'assistant' ? partRaw : 'all';
+    const neighborsRaw = (url.searchParams.get('neighbors') || '').trim().toLowerCase();
+    const includeNeighbors = neighborsRaw === '1' || neighborsRaw === 'true';
+    const excludeSessionId = (url.searchParams.get('excludeSessionId') || '').trim() || null;
+
+    const result = readBlockFull(blockReadMatch[1], {
+      part,
+      offset: offsetRaw !== null && offsetRaw !== '' ? Number(offsetRaw) : undefined,
+      limit: limitRaw !== null && limitRaw !== '' ? Number(limitRaw) : undefined,
+      includeNeighbors,
+      excludeSessionId,
+    });
+    if (!result) {
+      json(res, 404, { error: '历史问答 Block 不存在' });
+      return true;
+    }
+    json(res, 200, { ok: true, ...result });
+    return true;
+  }
+
+  const detailReadMatch = pathname.match(/^\/api\/memory\/details\/([\w-]+)$/);
+  if (detailReadMatch && method === 'GET') {
+    const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+    const offsetRaw = url.searchParams.get('offset');
+    const limitRaw = url.searchParams.get('limit');
+    const focus = (url.searchParams.get('focus') || '').trim() || undefined;
+    const excludeSessionId = (url.searchParams.get('excludeSessionId') || '').trim() || null;
+
+    const resDetail = readBlockDetail(detailReadMatch[1], {
+      offset: offsetRaw !== null && offsetRaw !== '' ? Number(offsetRaw) : undefined,
+      limit: limitRaw !== null && limitRaw !== '' ? Number(limitRaw) : 8000,
+      focus,
+      excludeSessionId,
+    });
+    if (!resDetail) {
+      json(res, 404, { error: '外部细节快照不存在' });
+      return true;
+    }
+    json(res, 200, {
+      ok: true,
+      detailId: resDetail.meta.id,
+      sessionId: resDetail.meta.sessionId,
+      blockId: resDetail.meta.blockId,
+      kind: resDetail.meta.kind,
+      toolName: resDetail.meta.toolName,
+      title: resDetail.meta.title,
+      bytes: resDetail.meta.bytes,
+      sourceDate: formatDateYmd(resDetail.meta.sourceCreatedAt || resDetail.meta.createdAt) || '',
+      totalChars: resDetail.totalChars,
+      shownStart: resDetail.shownStart,
+      shownEnd: resDetail.shownEnd,
+      hasMore: resDetail.hasMore,
+      nextOffset: resDetail.nextOffset,
+      text: resDetail.text,
+    });
+    return true;
+  }
+
+  const sessBlocksMatch = pathname.match(/^\/api\/memory\/sessions\/([\w-]+)\/blocks$/);
+  if (sessBlocksMatch && method === 'GET') {
+    const sid = sessBlocksMatch[1];
+    const sess = getSession(sid);
+    if (!sess) {
+      json(res, 404, { error: '会话不存在' });
+      return true;
+    }
+    json(res, 200, {
+      ok: true,
+      sessionId: sid,
+      sessionTitle: sess.title || '新对话',
+      blocks: listSessionBlockIndex(sid),
+    });
     return true;
   }
 

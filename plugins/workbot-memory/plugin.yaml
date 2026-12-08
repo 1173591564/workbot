@@ -1,0 +1,8 @@
+name: workbot-memory
+version: 1.0.0
+description: "按需分页读取 Workbot 历史问答 Block（Q↔A 完整原文）与 Tier 3 外部细节冷快照（MCP/工具输出、附件、工作台），打破流前召回截断上限。"
+author: user
+kind: standalone
+provides_tools:
+  - memory_read_block
+  - memory_read_detail

@@ -707,10 +707,10 @@ test('V3 浏览器 E2E：设置页长期画像管理、深度回忆折叠条与�
     await page.screenshot({ path: join(shotDir, 'v3-settings-mobile360.png') });
   }
 
-  // 2. 回到桌面端关闭设置，点亮「跨会话召回」发聚合问句，校验「深度回忆」+「用户画像」+ 轨迹展示
+  // 2. 回到桌面端关闭设置，默认已开启「跨会话召回」，直接发聚合问句校验「深度回忆」+「用户画像」+ 轨迹展示
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.click('#btnCloseSettings');
-  await page.click('#btnRecall');
+  assert.equal(await page.getAttribute('#btnRecall', 'aria-pressed'), 'true', '跨会话召回默认应开启');
   await page.fill('#input', '我最近一共买了几盆植物？');
   await page.click('#btnSend');
   await page.waitForSelector('.recall-box .is-agentic', { timeout: 10_000 });
