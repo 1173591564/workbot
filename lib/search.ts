@@ -60,6 +60,9 @@ interface HydratedChunk {
   id: string;
   sessionId: string;
   nodeId: string | null;
+  blockId: string | null;
+  turnIndex: number | null;
+  sliceType: string | null;
   kind: 'message' | 'memory' | 'surface';
   role: string | null;
   title: string;
@@ -82,7 +85,7 @@ function hydrateChunksByIds(ids: string[], fileChunkMap?: Map<string, StoredSear
       const slice = ids.slice(i, i + batch);
       const ph = slice.map(() => '?').join(', ');
       const rows = db.queryRaw(
-        `SELECT id, sessionId, nodeId, kind, role, title, section, chunkIndex, sourceCreatedAt, content, updatedAt
+        `SELECT id, sessionId, nodeId, blockId, turnIndex, sliceType, kind, role, title, section, chunkIndex, sourceCreatedAt, content, updatedAt
          FROM searchChunks
          WHERE id IN (${ph}) AND (isActive IS NULL OR isActive != 0)`,
         ...slice,
@@ -94,6 +97,9 @@ function hydrateChunksByIds(ids: string[], fileChunkMap?: Map<string, StoredSear
           id,
           sessionId: String(r.sessionId || ''),
           nodeId: r.nodeId ? String(r.nodeId) : null,
+          blockId: r.blockId ? String(r.blockId) : null,
+          turnIndex: typeof r.turnIndex === 'number' && Number.isFinite(r.turnIndex) ? r.turnIndex : null,
+          sliceType: r.sliceType ? String(r.sliceType) : null,
           kind: (String(r.kind || 'message') as HydratedChunk['kind']),
           role: r.role ? String(r.role) : null,
           title: String(r.title || ''),
@@ -115,6 +121,9 @@ function hydrateChunksByIds(ids: string[], fileChunkMap?: Map<string, StoredSear
       id: r.id,
       sessionId: r.sessionId,
       nodeId: r.nodeId,
+      blockId: r.blockId ? String(r.blockId) : null,
+      turnIndex: typeof r.turnIndex === 'number' && Number.isFinite(r.turnIndex) ? r.turnIndex : null,
+      sliceType: r.sliceType ? String(r.sliceType) : null,
       kind: r.kind,
       role: r.role,
       title: r.title,
@@ -147,6 +156,7 @@ function runSqliteFts(
   dateFromTs?: number | null,
   dateToTs?: number | null,
   allowedSessionIds?: ReadonlySet<string> | null,
+  allowCurrentSessionNodeIds?: ReadonlySet<string> | null,
 ): Array<{ chunkId: string; sessionId: string; score: number; strict: boolean }> {
   const db = getDb();
   if (db.kind !== 'sqlite' || !db.queryRaw) return [];
@@ -155,6 +165,9 @@ function runSqliteFts(
   const perSession = new Map<string, number>();
   const allowedList = allowedSessionIds && allowedSessionIds.size > 0 && allowedSessionIds.size <= 200
     ? [...allowedSessionIds]
+    : null;
+  const allowCurNodes = allowCurrentSessionNodeIds && allowCurrentSessionNodeIds.size
+    ? allowCurrentSessionNodeIds
     : null;
 
   const runOne = (expr: string, weight: number, isStrict: boolean) => {
@@ -165,7 +178,7 @@ function runSqliteFts(
       const rawLimit = Math.min(480, Math.max(240, limit * 3));
       const ftsConds = ['search_fts MATCH ?'];
       const ftsParams: unknown[] = [expr];
-      if (excludeSessionId) {
+      if (excludeSessionId && !allowCurNodes) {
         ftsConds.push('session_id != ?');
         ftsParams.push(excludeSessionId);
       }
@@ -181,7 +194,7 @@ function runSqliteFts(
       if (!rows.length) return;
 
       const rawIds = rows.map((r) => r.chunk_id).filter(Boolean);
-      const validMetaById = new Map<string, { sessionId: string; kind: string }>();
+      const validMetaById = new Map<string, { sessionId: string; kind: string; nodeId: string | null }>();
       const batch = 200;
       for (let off = 0; off < rawIds.length; off += batch) {
         const slice = rawIds.slice(off, off + batch);
@@ -207,10 +220,16 @@ function runSqliteFts(
           metaParams.push(dateToTs);
         }
         const validRows = db.queryRaw(
-          `SELECT id, sessionId, kind FROM searchChunks WHERE ${metaConds.join(' AND ')}`,
+          `SELECT id, sessionId, kind, nodeId FROM searchChunks WHERE ${metaConds.join(' AND ')}`,
           ...metaParams,
-        ) as Array<{ id: string; sessionId: string; kind: string }>;
-        for (const v of validRows) validMetaById.set(v.id, { sessionId: v.sessionId, kind: v.kind || 'message' });
+        ) as Array<{ id: string; sessionId: string; kind: string; nodeId?: string | null }>;
+        for (const v of validRows) {
+          validMetaById.set(v.id, {
+            sessionId: v.sessionId,
+            kind: v.kind || 'message',
+            nodeId: v.nodeId ? String(v.nodeId) : null,
+          });
+        }
       }
 
       for (const r of rows) {
@@ -218,6 +237,9 @@ function runSqliteFts(
         const meta = validMetaById.get(r.chunk_id);
         if (!meta) continue;
         const sid = meta.sessionId;
+        if (excludeSessionId && sid === excludeSessionId) {
+          if (!allowCurNodes || meta.kind !== 'message' || !meta.nodeId || !allowCurNodes.has(meta.nodeId)) continue;
+        }
         if (allowedSessionIds && allowedSessionIds.size > 0 && !allowedSessionIds.has(sid)) continue;
         // 工作记忆每会话至多 1 块且密度最高，豁免普通消息块配额防止被同会话闲聊挤出粗排
         const isMemory = meta.kind === 'memory';
@@ -318,14 +340,18 @@ function runBoundedFuzzyFallback(
   allowedKinds?: Set<string> | null,
   fileVisibleChunks?: StoredSearchChunk[],
   allowedSessionIds?: ReadonlySet<string> | null,
+  allowCurrentSessionNodeIds?: ReadonlySet<string> | null,
 ): Array<{ chunkId: string; sim: number }> {
   const db = getDb();
   let sample: Array<{ id: string; title: string; content: string }> = [];
+  const allowCurNodes = allowCurrentSessionNodeIds && allowCurrentSessionNodeIds.size
+    ? allowCurrentSessionNodeIds
+    : null;
 
   if (db.kind === 'sqlite' && db.queryRaw) {
     const conds = ['(isActive IS NULL OR isActive != 0)'];
     const params: unknown[] = [];
-    if (excludeSessionId) {
+    if (excludeSessionId && !allowCurNodes) {
       conds.push('sessionId != ?');
       params.push(excludeSessionId);
     }
@@ -340,10 +366,16 @@ function runBoundedFuzzyFallback(
       params.push(...list);
     }
     params.push(400);
-    sample = db.queryRaw(
-      `SELECT id, title, content FROM searchChunks WHERE ${conds.join(' AND ')} ORDER BY rowid DESC LIMIT ?`,
+    const rawSample = db.queryRaw(
+      `SELECT id, sessionId, kind, nodeId, title, content FROM searchChunks WHERE ${conds.join(' AND ')} ORDER BY rowid DESC LIMIT ?`,
       ...params,
-    ) as Array<{ id: string; title: string; content: string }>;
+    ) as Array<{ id: string; sessionId: string; kind: string; nodeId?: string | null; title: string; content: string }>;
+    sample = rawSample.filter((r) => {
+      if (excludeSessionId && r.sessionId === excludeSessionId) {
+        return Boolean(allowCurNodes && r.kind === 'message' && r.nodeId && allowCurNodes.has(String(r.nodeId)));
+      }
+      return true;
+    });
   } else if (fileVisibleChunks) {
     sample = [...fileVisibleChunks]
       .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
@@ -377,6 +409,9 @@ export interface SearchChunkHit {
   sessionId: string;
   sessionTitle: string;
   nodeId: string | null;
+  blockId?: string | null;
+  turnIndex?: number | null;
+  sliceType?: string | null;
   kind: 'message' | 'memory' | 'surface';
   role: string | null;
   section: string;
@@ -454,6 +489,7 @@ export async function hybridSearchChunks(
     limit?: number;
     excludeSessionId?: string | null;
     allowedSessionIds?: ReadonlySet<string> | null;
+    allowCurrentSessionNodeIds?: ReadonlySet<string> | null;
     kinds?: Array<'message' | 'memory' | 'surface'>;
     role?: 'user' | 'assistant' | null;
     dateFrom?: string | null;
@@ -476,6 +512,9 @@ export async function hybridSearchChunks(
   const parsed = parseSearchQuery(q);
   const db = getDb();
   const allowedSessions = opts?.allowedSessionIds && opts.allowedSessionIds.size ? opts.allowedSessionIds : null;
+  const allowCurNodes = opts?.allowCurrentSessionNodeIds && opts.allowCurrentSessionNodeIds.size
+    ? opts.allowCurrentSessionNodeIds
+    : null;
   const allowedKinds = opts?.kinds?.length ? new Set<string>(opts.kinds) : null;
   const roleFilter = opts?.role || null;
   const dateFromTs = parseDateBoundTs(opts?.dateFrom, false);
@@ -490,7 +529,9 @@ export async function hybridSearchChunks(
       activeBySession.set(s.id, new Set(pathOf(s).map((n) => n.id)));
     }
     fileVisible = (db.all('searchChunks') as StoredSearchChunk[]).filter((c) => {
-      if (opts?.excludeSessionId && c.sessionId === opts.excludeSessionId) return false;
+      if (opts?.excludeSessionId && c.sessionId === opts.excludeSessionId) {
+        if (!allowCurNodes || c.kind !== 'message' || !c.nodeId || !allowCurNodes.has(c.nodeId)) return false;
+      }
       if (allowedSessions && !allowedSessions.has(c.sessionId)) return false;
       if (allowedKinds && !allowedKinds.has(c.kind)) return false;
       if (roleFilter && c.role !== roleFilter) return false;
@@ -513,7 +554,7 @@ export async function hybridSearchChunks(
 
   // 1. 词法路（SQLite FTS5 或 File 内存 BM25，单会话 ≤ 3 块配额 + 150 槽粗排覆盖 50+ 会话）
   const rawLexical = db.kind === 'sqlite'
-    ? runSqliteFts(parsed.strictFts, parsed.relaxedFts, COARSE_TOP_K, opts?.excludeSessionId, allowedKinds, roleFilter, dateFromTs, dateToTs, allowedSessions)
+    ? runSqliteFts(parsed.strictFts, parsed.relaxedFts, COARSE_TOP_K, opts?.excludeSessionId, allowedKinds, roleFilter, dateFromTs, dateToTs, allowedSessions, allowCurNodes)
     : runMemoryBm25(fileVisible || [], parsed.bm25Terms, COARSE_TOP_K);
 
   const ftsRank = new Map<string, number>();
@@ -540,6 +581,7 @@ export async function hybridSearchChunks(
       minSim,
       excludeSessionId: opts?.excludeSessionId,
       allowedSessionIds: allowedSessions,
+      allowCurrentSessionNodeIds: allowCurNodes,
       allowedKinds,
       role: roleFilter,
       dateFromTs,
@@ -555,7 +597,7 @@ export async function hybridSearchChunks(
     }
   } else if (ftsRank.size === 0) {
     // 零配置模式且精确词法 0 命中时才跑有界 400 块模糊补位，彻底消除全表扫描卡顿
-    const fuzzy = runBoundedFuzzyFallback(q, opts?.excludeSessionId, allowedKinds, fileVisible, allowedSessions);
+    const fuzzy = runBoundedFuzzyFallback(q, opts?.excludeSessionId, allowedKinds, fileVisible, allowedSessions, allowCurNodes);
     fuzzy.forEach((item, idx) => {
       vecRank.set(item.chunkId, idx + 1);
       vecSimMap.set(item.chunkId, item.sim);
@@ -618,6 +660,9 @@ export async function hybridSearchChunks(
       sessionId: c.sessionId,
       sessionTitle: sess.title || c.title || '新对话',
       nodeId: c.nodeId,
+      blockId: c.blockId || null,
+      turnIndex: c.turnIndex,
+      sliceType: c.sliceType || null,
       kind: c.kind,
       role: c.role,
       section: c.section,
@@ -639,8 +684,34 @@ export async function hybridSearchChunks(
     });
   }
 
-  // 粗排按 RRF 排序（时间中立，仅同分偏新）
+  // 粗排按 RRF 排序（时间中立，仅同分偏新），并对同一 blockId 下的多切片命中做确定性归并微加权
   merged.sort((a, b) => (b.score - a.score) || (b.updatedAt - a.updatedAt));
+  const dedupedByBlock: SearchChunkHit[] = [];
+  const blockWinner = new Map<string, { hit: SearchChunkHit; sliceHits: number }>();
+  for (const h of merged) {
+    if (!h.blockId || h.kind !== 'message') {
+      dedupedByBlock.push(h);
+      continue;
+    }
+    const key = `${h.sessionId}::${h.blockId}`;
+    const prev = blockWinner.get(key);
+    if (!prev) {
+      blockWinner.set(key, { hit: h, sliceHits: 1 });
+      dedupedByBlock.push(h);
+    } else {
+      prev.sliceHits += 1;
+      // 同一 Block 多个切片同时命中（如 Q 切片 + A 切片），按确定性归属给该 Block 微加成而不重复占位
+      if (prev.sliceHits <= 3) {
+        prev.hit.score = Number((prev.hit.score + 0.0015).toFixed(6));
+      }
+      prev.hit.vecSim = Math.max(prev.hit.vecSim, h.vecSim);
+      prev.hit.lexCoverage = Math.max(prev.hit.lexCoverage, h.lexCoverage);
+      if (h.strictHit) prev.hit.strictHit = true;
+    }
+  }
+  dedupedByBlock.sort((a, b) => (b.score - a.score) || (b.updatedAt - a.updatedAt));
+  merged.length = 0;
+  merged.push(...dedupedByBlock);
 
   // 4. 可选 Cross-Encoder Reranker 精排（侧栏搜索 + 跨会话 RAG 共用；8s 超时自动降级 RRF）
   let usedRerank = false;

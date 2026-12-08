@@ -19,11 +19,15 @@ const SQLITE_FKS: Record<string, string[]> = {
   surfaceHistory: ['FOREIGN KEY (surfaceId) REFERENCES surfaces(id) ON DELETE CASCADE'],
   memoryCheckpoints: ['FOREIGN KEY (sessionId) REFERENCES sessions(id) ON DELETE CASCADE'],
   searchChunks: ['FOREIGN KEY (sessionId) REFERENCES sessions(id) ON DELETE CASCADE'],
+  blocks: ['FOREIGN KEY (sessionId) REFERENCES sessions(id) ON DELETE CASCADE'],
+  blockDetails: ['FOREIGN KEY (sessionId) REFERENCES sessions(id) ON DELETE CASCADE'],
 };
 
-export function sqliteCreateStatements() {
+export function sqliteCreateStatements(onlyTables?: string[]) {
   const stmts: string[] = [];
+  const filter = onlyTables ? new Set(onlyTables) : null;
   for (const [table, def] of Object.entries(TABLES)) {
+    if (filter && !filter.has(table)) continue;
     const cols = Object.entries(def.columns)
       .map(([name, type]) => `${ident(name)} ${sqlType(type)}${name === def.pk ? ' PRIMARY KEY' : ''}`);
     const fks = SQLITE_FKS[table] || [];
@@ -65,8 +69,8 @@ export const MIGRATIONS = [
     name: 'usage_memory_and_search',
     up(engine: Db) {
       if (engine.kind !== 'sqlite') return;
-      // 1. 建出新表与索引（usageLogs / memoryCheckpoints / searchChunks，均为 IF NOT EXISTS 幂等）
-      for (const sql of sqliteCreateStatements()) engine.exec(sql);
+      // 1. 建出 v3 新表与索引（仅限新引入表，避免在老库补列前对已有表建新索引）
+      for (const sql of sqliteCreateStatements(['usageLogs', 'memoryCheckpoints', 'searchChunks'])) engine.exec(sql);
       // 2. 老库升 v3 幂等补 nodes.usage 列
       try {
         engine.exec('ALTER TABLE nodes ADD COLUMN usage TEXT');
@@ -110,8 +114,37 @@ export const MIGRATIONS = [
     name: 'user_profile_facts',
     up(engine: Db) {
       if (engine.kind !== 'sqlite') return;
-      // 幂等建出跨会话用户画像/偏好记忆独立表与索引（老库从 v4 升级自动补齐）
-      for (const sql of sqliteCreateStatements()) engine.exec(sql);
+      // 幂等建出跨会话用户画像/偏好记忆独立表与索引（仅建新表，避免在 v6 补列前触碰老库 searchChunks）
+      for (const sql of sqliteCreateStatements(['userProfileFacts'])) engine.exec(sql);
+    },
+  },
+  {
+    version: 6,
+    name: 'retrieval_v4_blocks_and_details',
+    up(engine: Db) {
+      if (engine.kind !== 'sqlite') return;
+      // 1. 老库升 v6 先幂等补齐 searchChunks(blockId/turnIndex/sliceType) 与 userProfileFacts(sourceBlockId)，再建索引
+      const chunkCols: Array<[string, string]> = [
+        ['blockId', 'TEXT'],
+        ['turnIndex', 'INTEGER'],
+        ['sliceType', 'TEXT'],
+      ];
+      for (const [col, defSql] of chunkCols) {
+        try {
+          engine.exec(`ALTER TABLE searchChunks ADD COLUMN ${ident(col)} ${defSql}`);
+        } catch (err) {
+          if (!/duplicate column/i.test(errorMessage(err))) throw err;
+        }
+      }
+      engine.exec('CREATE INDEX IF NOT EXISTS searchChunks_blockId ON searchChunks (blockId)');
+      try {
+        engine.exec('ALTER TABLE userProfileFacts ADD COLUMN sourceBlockId TEXT');
+      } catch (err) {
+        if (!/duplicate column/i.test(errorMessage(err))) throw err;
+      }
+      engine.exec('CREATE INDEX IF NOT EXISTS userProfileFacts_sourceBlockId ON userProfileFacts (sourceBlockId)');
+      // 2. 幂等建出 blocks 与 blockDetails 新表及索引
+      for (const sql of sqliteCreateStatements(['blocks', 'blockDetails'])) engine.exec(sql);
     },
   },
 ];

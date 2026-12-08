@@ -107,6 +107,8 @@ export interface RecallItem {
   sessionId: string;
   sessionTitle: string;
   nodeId: string | null;
+  blockId?: string | null;
+  turnIndex?: number | null;
   kind: 'message' | 'memory' | 'surface';
   snippet: string;
   score: number;
@@ -119,6 +121,35 @@ export interface RecallItem {
   reranked?: boolean;
   /** Reranker 校准相关性分数（0~1） */
   rerankScore?: number;
+}
+
+export type BlockDetailKind = 'web_search' | 'tool_call' | 'mcp_tool' | 'attachment' | 'surface' | 'reasoning';
+
+export interface BlockRecord {
+  id: string;
+  sessionId: string;
+  userNodeId: string | null;
+  assistantNodeId: string | null;
+  turnIndex: number;
+  isActive: boolean;
+  hasDetails: boolean;
+  detailSummary: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface BlockDetailMeta {
+  id: string;
+  sessionId: string;
+  blockId: string;
+  nodeId: string | null;
+  kind: BlockDetailKind;
+  toolName: string;
+  title: string;
+  filePath: string;
+  bytes: number;
+  sourceCreatedAt: number;
+  createdAt: number;
 }
 
 export interface SseMemoryCompactStartEvt {
@@ -147,6 +178,7 @@ export interface UserProfileFact {
   category: UserProfileCategory;
   fact: string;
   sourceSessionId: string | null;
+  sourceBlockId?: string | null;
   pinned: boolean;
   confidence: number;
   createdAt: number;
@@ -157,17 +189,21 @@ export interface ProfileRecallItem {
   id: string;
   category: UserProfileCategory;
   fact: string;
+  sourceSessionId?: string | null;
+  sourceBlockId?: string | null;
   pinned?: boolean;
   score?: number;
 }
 
 export interface RecallTraceStep {
   round: number;
-  tool: 'search_history' | 'read_session';
+  tool: 'search_history' | 'read_session' | 'read_detail';
   query?: string;
   dateFrom?: string;
   dateTo?: string;
   sessionId?: string;
+  blockId?: string;
+  detailId?: string;
   hitCount: number;
 }
 

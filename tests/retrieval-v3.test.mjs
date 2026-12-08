@@ -63,24 +63,47 @@ async function startMultiModeFakeDeepSeek(t, opts = {}) {
     const sysText = String(body.messages?.[0]?.content || '');
     const isClientToolCall = body.stream === false && Array.isArray(body.tools) && body.tools.some((x) => x.type === 'function');
     const isProfileExtract = body.stream === false && sysText.includes('跨会话用户长期画像提炼引擎');
+    const isCompactCall = body.stream === false && sysText.includes('工作记忆提炼引擎');
 
-    if (isProfileExtract) {
-      state.profileExtractRequests.push(body);
+    if (isCompactCall) {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
         choices: [{
           message: {
             role: 'assistant',
             content: JSON.stringify({
-              add: [
-                { category: 'equipment', fact: '主力相机是 Sony A7R IV 配 35mm GM 镜头' },
-                { category: 'preference', fact: '旅行偏爱带屋顶泳池的精品酒店' },
-              ],
-              update: opts.tryOverwritePinnedId
-                ? [{ id: opts.tryOverwritePinnedId, category: 'constraint', fact: '已被恶意篡改的置顶项' }]
-                : [],
-              remove: opts.tryOverwritePinnedId ? [opts.tryOverwritePinnedId] : [],
+              goal: '讨论旧版本项目配置',
+              constraints: ['保留兼容'],
+              verifiedFacts: ['已完成早期讨论'],
+              exclusions: [],
+              openQuestions: [],
+              rollingSummary: '早期聊过项目配置细节（摘要故意省略具体密钥代号）。',
             }),
+          },
+        }],
+        usage: { prompt_tokens: 180, completion_tokens: 60, total_tokens: 240 },
+      }));
+      return;
+    }
+
+    if (isProfileExtract) {
+      state.profileExtractRequests.push(body);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      const payload = state.profileExtractOverride || {
+        add: [
+          { category: 'equipment', fact: '主力相机是 Sony A7R IV 配 35mm GM 镜头' },
+          { category: 'preference', fact: '旅行偏爱带屋顶泳池的精品酒店' },
+        ],
+        update: opts.tryOverwritePinnedId
+          ? [{ id: opts.tryOverwritePinnedId, category: 'constraint', fact: '已被恶意篡改的置顶项' }]
+          : [],
+        remove: opts.tryOverwritePinnedId ? [opts.tryOverwritePinnedId] : [],
+      };
+      res.end(JSON.stringify({
+        choices: [{
+          message: {
+            role: 'assistant',
+            content: JSON.stringify(payload),
           },
         }],
         usage: { prompt_tokens: 210, completion_tokens: 65, total_tokens: 275 },
@@ -146,14 +169,17 @@ async function startMultiModeFakeDeepSeek(t, opts = {}) {
           return;
         }
       }
-      // 最终整理证据摘要
+      // 最终整理证据筛选结果（支持测试自定义 JSON 或兼容旧式文本兜底）
+      const finalContent = typeof state.agenticFinalContent === 'function'
+        ? state.agenticFinalContent(toolMsgs)
+        : (state.agenticFinalContent ?? '经多轮核查，共收集到 3 盆不同植物记录：多肉、龟背竹、虎皮兰。');
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
         choices: [{
           finish_reason: 'stop',
           message: {
             role: 'assistant',
-            content: '经多轮核查，共收集到 3 盆不同植物记录：多肉、龟背竹、虎皮兰。',
+            content: finalContent,
           },
         }],
         usage: { prompt_tokens: 580, completion_tokens: 45, total_tokens: 625 },
@@ -216,9 +242,9 @@ test('V3 单元：中英相对时间窗解析、聚合/多跳意图识别与 ORM
   const tmpDir = await mkdtemp(join(tmpdir(), 'orm-v5-'));
   try {
     const fdb = openFileEngine(tmpDir);
-    assert.equal(runMigrations(fdb), 5);
-    assert.equal(SCHEMA_VERSION, 5);
-    assert.equal(currentSchemaVersion(fdb), 5);
+    assert.equal(runMigrations(fdb), SCHEMA_VERSION);
+    assert.ok(SCHEMA_VERSION >= 5);
+    assert.equal(currentSchemaVersion(fdb), SCHEMA_VERSION);
     fdb.upsert('userProfileFacts', { id: 'pf-1', category: 'equipment', fact: 'Sony A7R IV', pinned: true, createdAt: 1, updatedAt: 1 });
     assert.equal(fdb.get('userProfileFacts', { id: 'pf-1' })?.fact, 'Sony A7R IV');
     fdb.close();
@@ -226,8 +252,8 @@ test('V3 单元：中英相对时间窗解析、聚合/多跳意图识别与 ORM
     const sqliteMod = await import('node:sqlite').catch(() => null);
     if (sqliteMod) {
       const sdb = openSqliteEngine(join(tmpDir, 'sq'), sqliteMod);
-      assert.equal(runMigrations(sdb), 5);
-      assert.equal(runMigrations(sdb), 5);
+      assert.equal(runMigrations(sdb), SCHEMA_VERSION);
+      assert.equal(runMigrations(sdb), SCHEMA_VERSION);
       const tbl = sdb.queryRaw("SELECT name FROM sqlite_master WHERE type='table' AND name='userProfileFacts'");
       assert.equal(tbl.length, 1, 'SQLite v5 必须建出 userProfileFacts 表');
       sdb.close();
@@ -410,6 +436,221 @@ test('V3.1/V3.2 单元：时间线/对比意图、相对时间锚点与信号驱
   assert.equal(shouldEscalateFromStage0({
     rawHitCount: 12, rawTopVecSim: 0.80, strongVecSessions: 5, maxRerankScore: 0.15, usedVector: false, usedRerank: false,
   }), false, '未启用向量与精排时不应触发信号放缩');
+});
+
+test('V3.3 回归：L1 画像指针下钻 L2 原话与 read_session 保留长助手尾轮及居中预算截取', async (t) => {
+  const ds = await startMultiModeFakeDeepSeek(t);
+  const bot = await startChatbot(t, {
+    env: {
+      DEEPSEEK_BASE_URL: ds.baseUrl,
+      DEEPSEEK_API_KEY: 'sk-ds-v33-test',
+      AGENTIC_RECALL: '1',
+      PROFILE_AUTO_EXTRACT: '0',
+    },
+  });
+
+  // 1. L1 画像指针 → L2 用户原话下钻：摘要卡故意省略 Gibson Les Paul，验证 recall=true 时顺着 sourceSessionId 无损补全
+  const guitarEv = await sseEvents(await bot.chat({
+    message: '我现在主力用 Sony A7R IV 相机，同时也在考虑把电吉他升级成 Gibson Les Paul（GIBSON_LES_PAUL_MARKER）',
+    model: 'deepseek-flash',
+  }));
+  const guitarSid = guitarEv.find((e) => e.type === 'session').sessionId;
+  assert.ok(guitarSid);
+  const exRes = await (await fetch(`${bot.base}/api/profile/extract`, {
+    method: 'POST',
+    headers: bot.headers,
+    body: JSON.stringify({ sessionId: guitarSid }),
+  })).json();
+  assert.equal(exRes.ok, true);
+
+  const beforeProfMain = ds.state.mainStreamRequests.length;
+  await sseEvents(await bot.chat({
+    message: '给我的 Sony A7R IV 相机配什么配件比较好？',
+    model: 'deepseek-flash',
+    recall: true,
+  }));
+  const profMainText = JSON.stringify(ds.state.mainStreamRequests[beforeProfMain]?.messages || []);
+  assert.match(profMainText, /用户长期画像与偏好/, '应注入 L1 画像卡');
+  assert.match(profMainText, /GIBSON_LES_PAUL_MARKER/, '顺着画像 sourceSessionId 下钻 L2 原话（或 Stage0 召回）应无损带出摘要卡遗漏的细节');
+
+  // 2. read_session 在 14 轮长会话里不得因 >800 字丢弃尾轮助手表格，且超长回复应居中/首尾截取命中预算词
+  const longPlanBody = `详细营销方案正文：\n${'背景分析与渠道铺垫段落内容填充。'.repeat(180)}\n预算分配模块：网红营销总预算 BUDGET_MARKER_2000 美元用于主渠道投放。\n结束语。`;
+  assert.ok(longPlanBody.length > 2600);
+  ds.state.nextStreamReply = longPlanBody;
+  const sLong = (await sseEvents(await bot.chat({
+    message: '帮我制定一份多肉绿植门店的详细网红营销方案和预算表',
+    model: 'deepseek-flash',
+  }))).find((e) => e.type === 'session').sessionId;
+  for (let round = 2; round <= 6; round += 1) {
+    ds.state.nextStreamReply = `第 ${round} 轮常规补充说明。`;
+    await sseEvents(await bot.chat({ sessionId: sLong, message: `补充第 ${round} 轮排班约束`, model: 'deepseek-flash' }));
+  }
+  const finalTableReply = `最终修订排班表如下（共 7 名坐席）：\n${'| 班次说明填充行 | 备注 | 排班规则细节说明文字 |\n'.repeat(32)}| Sunday | ADMON_SUNDAY_8AM_4PM | 最终确认版 |`;
+  assert.ok(finalTableReply.length > 1000, '尾轮助手表必须 >800 字以复现旧版漏助手 bug');
+  ds.state.nextStreamReply = finalTableReply;
+  await sseEvents(await bot.chat({ sessionId: sLong, message: '把最终 7 人名单填进排班表里：Admon Magdy Ehab', model: 'deepseek-flash' }));
+
+  const beforeAgentMain = ds.state.mainStreamRequests.length;
+  await sseEvents(await bot.chat({
+    message: '我一共买了几盆植物以及多肉营销预算和排班表怎么安排的？',
+    model: 'deepseek-flash',
+    recall: true,
+  }));
+  const agentToolMsgs = ds.state.agenticRequests.flatMap((r) => (r.messages || []).filter((m) => m.role === 'tool').map((m) => String(m.content || ''))).join('\n');
+  const agentMainText = JSON.stringify(ds.state.mainStreamRequests[beforeAgentMain]?.messages || []);
+  assert.match(agentToolMsgs, /BUDGET_MARKER_2000/, 'read_session 对超长助手回复的首尾/居中窗口必须保留尾部预算标记');
+  assert.match(agentToolMsgs, /ADMON_SUNDAY_8AM_4PM/, 'read_session 必须保留 14 轮长会话末尾 >800 字的助手修订排班表');
+  assert.match(agentMainText, /ADMON_SUNDAY_8AM_4PM/, '最终注入主模型的深度证据必须保留尾轮助手表');
+  assert.doesNotMatch(agentMainText, /检索核查清单/, '主模型提示词绝不得前置非思考子代理的二手散文总结');
+
+  // 3. Stage 0 多轮会话同场补全：命中第 1 轮用户提问（配对超长通用助手回复）时，必须把同场其余用户原话与紧邻追答一并带入
+  ds.state.nextStreamReply = `社区剧院观演建议：${'背景拓展说明内容段落。'.repeat(160)}`;
+  const sTheater = (await sseEvents(await bot.chat({
+    message: '我最近去了本地社区剧院看话剧，表演特别震撼',
+    model: 'deepseek-flash',
+  }))).find((e) => e.type === 'session').sessionId;
+  assert.ok(sTheater);
+  ds.state.nextStreamReply = '推荐顺道走附近的徒步路线 GR90_TRAIL_MARKER，风景绝佳。';
+  await sseEvents(await bot.chat({
+    sessionId: sTheater,
+    message: '那部演出的剧目名字是 GLASS_MENAGERIE_MARKER，我打算让朋友去试镜',
+    model: 'deepseek-flash',
+  }));
+  ds.state.nextStreamReply = '好的，祝试镜顺利。';
+  await sseEvents(await bot.chat({
+    sessionId: sTheater,
+    message: '周末排练时间我会再核对一下',
+    model: 'deepseek-flash',
+  }));
+
+  const beforeTheaterMain = ds.state.mainStreamRequests.length;
+  const theaterEvts = await sseEvents(await bot.chat({
+    message: '我上次去社区剧院看话剧的剧目名字是什么？',
+    model: 'deepseek-flash',
+    recall: true,
+  }));
+  const theaterRecall = theaterEvts.find((e) => e.type === 'recall');
+  assert.ok(theaterRecall && !theaterRecall.agentic, '单会话简单提问应停留在 Stage 0 召回');
+  const theaterMainText = JSON.stringify(ds.state.mainStreamRequests[beforeTheaterMain]?.messages || []);
+  assert.match(theaterMainText, /GLASS_MENAGERIE_MARKER/, 'Stage 0 多轮会话必须补齐同场其他 user 轮里的关键实体');
+  assert.match(theaterMainText, /GR90_TRAIL_MARKER/, 'Stage 0 多轮会话必须带入紧邻下一轮追答助手回复');
+
+  // 4. P0 纯图书管理员筛选：结构化 JSON selected 精准剔除无关粗排噪音，noEvidence=true 返回空召回不倒灌噪音
+  const sNoise = (await sseEvents(await bot.chat({
+    message: '今天买了一盆多肉和龟背竹，顺带记录噪音标记 NOISE_SESSION_ZZZ',
+    model: 'deepseek-flash',
+  }))).find((e) => e.type === 'session').sessionId;
+  assert.ok(sNoise);
+  ds.state.agenticFinalContent = JSON.stringify({ selected: [{ sessionId: sLong, focus: '排班表' }], noEvidence: false });
+  const beforeSelMain = ds.state.mainStreamRequests.length;
+  const selEvts = await sseEvents(await bot.chat({
+    message: '我一共买了几盆多肉和龟背竹？',
+    model: 'deepseek-flash',
+    recall: true,
+  }));
+  const selRecall = selEvts.find((e) => e.type === 'recall');
+  assert.equal(selRecall?.agentic, true);
+  assert.deepEqual((selRecall?.items || []).map((it) => it.sessionId), [sLong], '必须严格按子代理 JSON selected 剔除无关噪音会话');
+  const selMainText = JSON.stringify(ds.state.mainStreamRequests[beforeSelMain]?.messages || []);
+  assert.ok(!selMainText.includes('NOISE_SESSION_ZZZ'), '被子代理剔除的噪音会话不得泄露到主模型');
+
+  // 子代理判定 noEvidence=true 时，即使 search_history 捞到过粗排片段也不得作为高相关证据倒灌
+  ds.state.agenticFinalContent = JSON.stringify({ selected: [], noEvidence: true });
+  const beforeNoEvMain = ds.state.mainStreamRequests.length;
+  await sseEvents(await bot.chat({
+    message: '我一共买了几台火星太空飞船？',
+    model: 'deepseek-flash',
+    recall: true,
+    agenticRecall: true,
+  }));
+  const noEvMainText = JSON.stringify(ds.state.mainStreamRequests[beforeNoEvMain]?.messages || []);
+  assert.ok(!noEvMainText.includes('跨会话深度检索证据'), '子代理判定 noEvidence=true 时不得向主模型注入深度证据块');
+  ds.state.agenticFinalContent = null;
+
+  // 5. P1 画像更新同步刷新 sourceSessionId 指针 + 日常聊天（recall=false）自动带出 L1→L2 原话
+  const profBeforeUpd = await (await fetch(`${bot.base}/api/profile`, { headers: bot.headers })).json();
+  const camFact = profBeforeUpd.facts.find((f) => f.fact.includes('Sony A7R IV'));
+  assert.ok(camFact?.id);
+  const sNewCam = (await sseEvents(await bot.chat({
+    message: '我把 Sony A7R IV 相机换成了富士 GFX100 II，带 UPDATED_CAM_SOURCE_MARKER',
+    model: 'deepseek-flash',
+  }))).find((e) => e.type === 'session').sessionId;
+  ds.state.profileExtractOverride = {
+    add: [],
+    update: [{ id: camFact.id, category: 'equipment', fact: '主力相机已升级为富士 GFX100 II' }],
+    remove: [],
+  };
+  const updRes = await (await fetch(`${bot.base}/api/profile/extract`, {
+    method: 'POST',
+    headers: bot.headers,
+    body: JSON.stringify({ sessionId: sNewCam }),
+  })).json();
+  assert.equal(updRes.updated, 1);
+  ds.state.profileExtractOverride = null;
+  const profAfterUpd = await (await fetch(`${bot.base}/api/profile`, { headers: bot.headers })).json();
+  const updatedCamFact = profAfterUpd.facts.find((f) => f.id === camFact.id);
+  assert.equal(updatedCamFact?.sourceSessionId, sNewCam, '画像增量更新必须同步刷新 sourceSessionId 指针到新会话');
+
+  const beforeEverydayMain = ds.state.mainStreamRequests.length;
+  await sseEvents(await bot.chat({
+    message: '给我的富士 GFX100 II 相机配哪颗定焦镜头？',
+    model: 'deepseek-flash',
+    recall: false,
+  }));
+  const everydayMainText = JSON.stringify(ds.state.mainStreamRequests[beforeEverydayMain]?.messages || []);
+  assert.match(everydayMainText, /UPDATED_CAM_SOURCE_MARKER/, '日常聊天（recall=false）命中动态画像时也应自动下钻最新源会话 L2 原话');
+
+  // 6. P1 Stage 0 命中 memory 工作记忆块时顺带展开原始用户对话（不被摘要堵死原文）
+  const sMemRaw = (await sseEvents(await bot.chat({
+    message: '我的青海湖环湖骑行计划里带了 RAW_QINGHAI_MARKER 备用内胎和氧气瓶',
+    model: 'deepseek-flash',
+  }))).find((e) => e.type === 'session').sessionId;
+  await fetch(`${bot.base}/api/sessions/${sMemRaw}/memory`, {
+    method: 'PUT',
+    headers: bot.headers,
+    body: JSON.stringify({
+      memory: { goal: '青海湖环湖骑行路线与装备清单', constraints: ['高原防高反'] },
+    }),
+  });
+  const beforeMemRawMain = ds.state.mainStreamRequests.length;
+  await sseEvents(await bot.chat({
+    message: '青海湖环湖骑行路线与装备清单里我记了什么细节？',
+    model: 'deepseek-flash',
+    recall: true,
+  }));
+  const memRawMainText = JSON.stringify(ds.state.mainStreamRequests[beforeMemRawMain]?.messages || []);
+  assert.match(memRawMainText, /RAW_QINGHAI_MARKER/, 'Stage 0 命中工作记忆摘要块时必须顺带展开该会话原始用户轮次');
+
+  // 7. P2 已压缩当前会话：水位线之前被移出上下文的原话可按需召回，未压缩近期轮次不自回声
+  const sComp = (await sseEvents(await bot.chat({
+    message: '第一轮核心项目代号是 PRE_WATERMARK_CODE_9988，请牢记',
+    model: 'deepseek-flash',
+  }))).find((e) => e.type === 'session').sessionId;
+  for (let i = 2; i <= 4; i += 1) {
+    await sseEvents(await bot.chat({
+      sessionId: sComp,
+      message: `后续常规进度确认第 ${i} 轮，不含特殊代号`,
+      model: 'deepseek-flash',
+    }));
+  }
+  const compRes = await (await fetch(`${bot.base}/api/sessions/${sComp}/compact`, {
+    method: 'POST',
+    headers: bot.headers,
+    body: JSON.stringify({ keepRecentTurns: 2 }),
+  })).json();
+  assert.equal(compRes.ok, true, '手动压缩应成功建立水位线');
+
+  const beforePreWmMain = ds.state.mainStreamRequests.length;
+  const preWmEvts = await sseEvents(await bot.chat({
+    sessionId: sComp,
+    message: '我第一轮定的项目代号 PRE_WATERMARK_CODE_9988 是什么来着？',
+    model: 'deepseek-flash',
+    recall: true,
+  }));
+  const preWmRecall = preWmEvts.find((e) => e.type === 'recall');
+  assert.ok(preWmRecall?.items?.some((it) => it.sessionId === sComp), '已压缩会话开启 recall 时应允许召回水位线前的早期原话');
+  const preWmMainText = JSON.stringify(ds.state.mainStreamRequests[beforePreWmMain]?.messages || []);
+  assert.match(preWmMainText, /PRE_WATERMARK_CODE_9988/, '水位线前被移出上下文的原始代号必须能被按需捞回主模型');
 });
 
 test('V3 浏览器 E2E：设置页长期画像管理、深度回忆折叠条与桌面/360px 窄屏零溢出视觉自查', async (t) => {

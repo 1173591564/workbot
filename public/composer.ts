@@ -750,7 +750,9 @@ export async function send(regenNodeId: string | null = null, artifactResponse: 
           if (st) {
             els.hintText.textContent = st.tool === 'search_history'
               ? `深度回忆第 ${st.round} 轮：检索「${(st.query || '').slice(0, 22)}」（命中 ${st.hitCount} 条）…`
-              : `深度回忆第 ${st.round} 轮：核对历史会话原文…`;
+              : st.tool === 'read_detail'
+                ? `深度回忆第 ${st.round} 轮：查阅历史外部细节快照…`
+                : `深度回忆第 ${st.round} 轮：核对历史会话原文…`;
           }
           break;
         }

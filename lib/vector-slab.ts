@@ -18,6 +18,7 @@ import type { StoredSearchChunk } from './search-index.js';
 interface SlabRawRow {
   id: string;
   sessionId: string;
+  blockId?: string | null;
   kind: string;
   role: string | null;
   sourceCreatedAt: number | null;
@@ -43,6 +44,7 @@ class ResidentVectorSlab {
   private createdAts = new Float64Array(0);
   private chunkIds: string[] = [];
   private sessionIds: string[] = [];
+  private blockIds: string[] = [];
   private kinds: string[] = [];
   private roles: string[] = [];
   private idToSlot = new Map<string, number>();
@@ -85,6 +87,7 @@ class ResidentVectorSlab {
     this.createdAts = new Float64Array(0);
     this.chunkIds = [];
     this.sessionIds = [];
+    this.blockIds = [];
     this.kinds = [];
     this.roles = [];
     this.idToSlot.clear();
@@ -106,7 +109,7 @@ class ResidentVectorSlab {
     let rows: SlabRawRow[] = [];
     if (db.kind === 'sqlite' && db.queryRaw) {
       rows = db.queryRaw(
-        'SELECT id, sessionId, kind, role, sourceCreatedAt, updatedAt, isActive, vecDim, vecCodec, vecScale, vec FROM searchChunks WHERE vecModel = ? AND vec IS NOT NULL',
+        'SELECT id, sessionId, blockId, kind, role, sourceCreatedAt, updatedAt, isActive, vecDim, vecCodec, vecScale, vec FROM searchChunks WHERE vecModel = ? AND vec IS NOT NULL',
         modelKey,
       ) as SlabRawRow[];
     } else {
@@ -116,6 +119,7 @@ class ResidentVectorSlab {
         .map((r) => ({
           id: r.id,
           sessionId: r.sessionId,
+          blockId: r.blockId || null,
           kind: r.kind,
           role: r.role || null,
           sourceCreatedAt: r.sourceCreatedAt ?? null,
@@ -136,6 +140,7 @@ class ResidentVectorSlab {
       this.writeSlotInternal(
         r.id,
         r.sessionId,
+        String(r.blockId || ''),
         r.kind || 'message',
         String(r.role || ''),
         Number(r.sourceCreatedAt || r.updatedAt || 0) || 0,
@@ -149,6 +154,7 @@ class ResidentVectorSlab {
   private writeSlotInternal(
     chunkId: string,
     sessionId: string,
+    blockId: string,
     kind: string,
     role: string,
     sourceCreatedAt: number,
@@ -163,6 +169,7 @@ class ResidentVectorSlab {
       this.active[existing] = isActiveFlag;
       this.createdAts[existing] = sourceCreatedAt;
       this.sessionIds[existing] = sessionId;
+      this.blockIds[existing] = blockId;
       this.kinds[existing] = kind;
       this.roles[existing] = role;
       return;
@@ -176,6 +183,7 @@ class ResidentVectorSlab {
     this.createdAts[slot] = sourceCreatedAt;
     this.chunkIds[slot] = chunkId;
     this.sessionIds[slot] = sessionId;
+    this.blockIds[slot] = blockId;
     this.kinds[slot] = kind;
     this.roles[slot] = role;
     this.idToSlot.set(chunkId, slot);
@@ -185,6 +193,7 @@ class ResidentVectorSlab {
   upsertSlot(rec: {
     chunkId: string;
     sessionId: string;
+    blockId?: string | null;
     kind: string;
     role?: string | null;
     sourceCreatedAt?: number | null;
@@ -201,6 +210,7 @@ class ResidentVectorSlab {
     this.writeSlotInternal(
       rec.chunkId,
       rec.sessionId,
+      String(rec.blockId || ''),
       rec.kind,
       String(rec.role || ''),
       Number(rec.sourceCreatedAt || 0) || 0,
@@ -224,12 +234,14 @@ class ResidentVectorSlab {
       this.createdAts[slot] = this.createdAts[last];
       this.chunkIds[slot] = movedId;
       this.sessionIds[slot] = this.sessionIds[last];
+      this.blockIds[slot] = this.blockIds[last];
       this.kinds[slot] = this.kinds[last];
       this.roles[slot] = this.roles[last];
       this.idToSlot.set(movedId, slot);
     }
     this.chunkIds.pop();
     this.sessionIds.pop();
+    this.blockIds.pop();
     this.kinds.pop();
     this.roles.pop();
     this.count = last;
@@ -244,23 +256,40 @@ class ResidentVectorSlab {
     }
   }
 
-  /** 分支切换时原地刷新该会话所有槽位的活跃标记 */
-  setSessionActiveNodes(sessionId: string, activeNodeIds: Set<string>): void {
+  /** 分支切换或回答落盘时原地刷新该会话所有槽位的活跃标记与确定性 blockId */
+  setSessionActiveNodes(
+    sessionId: string,
+    activeNodeIds: Set<string>,
+    nodeToBlockId?: Map<string, string> | null,
+  ): void {
     if (!this.loaded || this.count === 0) return;
     const prefix = `${sessionId}:`;
     for (let i = 0; i < this.count; i += 1) {
       if (this.sessionIds[i] !== sessionId) continue;
-      if (this.kinds[i] !== 'message') {
+      if (this.kinds[i] === 'memory') {
         this.active[i] = 1;
         continue;
       }
-      // message chunkId 格式为 `${sessionId}:${nodeId}:${chunkIndex}`
+      if (this.kinds[i] === 'surface') {
+        continue;
+      }
+      // message chunkId 格式为 `${sessionId}:${nodeId}:${chunkIndex}` 或 `${sessionId}:detail:${blockId}`
       const cid = this.chunkIds[i];
       if (!cid.startsWith(prefix)) continue;
       const rest = cid.slice(prefix.length);
+      if (rest.startsWith('detail:')) {
+        const bid = rest.slice('detail:'.length);
+        const mappedBid = (nodeToBlockId && nodeToBlockId.get(bid)) || bid;
+        this.blockIds[i] = mappedBid;
+        this.active[i] = (activeNodeIds.has(bid) || activeNodeIds.has(mappedBid)) ? 1 : 0;
+        continue;
+      }
       const lastColon = rest.lastIndexOf(':');
       const nodeId = lastColon > 0 ? rest.slice(0, lastColon) : rest;
       this.active[i] = activeNodeIds.has(nodeId) ? 1 : 0;
+      if (nodeToBlockId && nodeToBlockId.has(nodeId)) {
+        this.blockIds[i] = nodeToBlockId.get(nodeId) || '';
+      }
     }
   }
 
@@ -273,6 +302,7 @@ class ResidentVectorSlab {
       minSim: number;
       excludeSessionId?: string | null;
       allowedSessionIds?: ReadonlySet<string> | null;
+      allowCurrentSessionNodeIds?: ReadonlySet<string> | null;
       allowedKinds?: Set<string> | null;
       role?: 'user' | 'assistant' | null;
       dateFromTs?: number | null;
@@ -297,6 +327,9 @@ class ResidentVectorSlab {
     const chunkIds = this.chunkIds;
     const exclude = opts.excludeSessionId || '';
     const allowedSessions = opts.allowedSessionIds && opts.allowedSessionIds.size ? opts.allowedSessionIds : null;
+    const allowCurrentNodes = opts.allowCurrentSessionNodeIds && opts.allowCurrentSessionNodeIds.size
+      ? opts.allowCurrentSessionNodeIds
+      : null;
     const allowedKinds = opts.allowedKinds || null;
     const roleFilter = opts.role || '';
     const dateFromTs = opts.dateFromTs && opts.dateFromTs > 0 ? opts.dateFromTs : 0;
@@ -306,7 +339,14 @@ class ResidentVectorSlab {
     const candidates: Array<{ chunkId: string; sessionId: string; kind: string; sim: number }> = [];
     for (let i = 0; i < this.count; i += 1) {
       if (active[i] === 0) continue;
-      if (exclude && sessionIds[i] === exclude) continue;
+      if (exclude && sessionIds[i] === exclude) {
+        if (!allowCurrentNodes || kinds[i] !== 'message') continue;
+        const cid = chunkIds[i];
+        const rest = cid.slice(exclude.length + 1);
+        const lastColon = rest.lastIndexOf(':');
+        const nodeId = lastColon > 0 ? rest.slice(0, lastColon) : rest;
+        if (!allowCurrentNodes.has(nodeId)) continue;
+      }
       if (allowedSessions && !allowedSessions.has(sessionIds[i])) continue;
       if (allowedKinds && !allowedKinds.has(kinds[i])) continue;
       if (roleFilter && roles[i] !== roleFilter) continue;

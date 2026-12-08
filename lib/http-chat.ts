@@ -47,9 +47,10 @@ import { computeSessionContextBudget, normalizeUsage } from './token-budget.js';
 import { recordUsage } from './usage.js';
 import { activeCheckpointForPath, formatWorkingMemoryForPrompt, hasMemoryContent, toBudgetCheckpointHint } from './memory.js';
 import { compactSessionMemory } from './memory-compactor.js';
-import { recallCrossSessionMemory, shouldEscalateFromStage0 } from './rag-recall.js';
-import { matchProfileFacts, scheduleProfileExtraction } from './user-profile.js';
-import { runAgenticRecall, shouldUseAgenticRecall } from './agentic-recall.js';
+import { scheduleProfileExtraction } from './user-profile.js';
+import { orchestrateCrossSessionRecall } from './agentic-recall.js';
+import { saveBlockDetail } from './block-store.js';
+import { indexDetailMetaSlice } from './search-index.js';
 import {
   json,
   readJsonBody,
@@ -371,6 +372,36 @@ export async function handleChat(req: Req, res: Res, { pathname, method }: Route
     if (!regenFrom) send({ type: 'user', id: userNode?.id || null, parentId: userNode?.parentId || null });
     else send({ type: 'user', id: userNode.id, parentId: userNode.parentId || null });
 
+    // Tier 3 冷细节归档：深度模式文本/代码附件不再用完即丢，落盘到 data/details/ 并写入极短回执切片（答完自动重绑至 assistant Block）
+    if (!regenFrom && userNode && deepTextFiles.length > 0) {
+      try {
+        const metaParts: string[] = [];
+        for (const tf of deepTextFiles) {
+          saveBlockDetail({
+            sessionId: session.id,
+            blockId: userNode.id,
+            nodeId: userNode.id,
+            kind: 'attachment',
+            toolName: 'attachment',
+            title: tf.name,
+            payload: { name: tf.name, text: tf.text },
+            sourceCreatedAt: userNode.createdAt,
+          });
+          metaParts.push(`${tf.name}：${tf.text.replace(/\s+/g, ' ').trim().slice(0, 90)}`);
+        }
+        indexDetailMetaSlice({
+          sessionId: session.id,
+          blockId: userNode.id,
+          nodeId: userNode.id,
+          title: session.title,
+          sourceCreatedAt: userNode.createdAt,
+          content: `[附件] ${metaParts.join('；')}`,
+        });
+      } catch (err) {
+        console.warn(`[block-store] 深度附件归档跳过（${session.id}）：${errorMessage(err)}`);
+      }
+    }
+
     // 自动记忆压缩前置钩子：上下文触达阈值且有足够未压缩历史时，先在后台提炼结构化工作记忆；
     // 故障严格隔离——压缩超时或失败绝不阻断本轮正常对话。
     if (!regenFrom && userNode && cfg.autoCompact && cfg.autoCompactThreshold > 0) {
@@ -417,84 +448,36 @@ export async function handleChat(req: Req, res: Res, { pathname, method }: Route
       }
     }
 
-    // 跨会话主动 RAG 召回 + 独立用户长期画像注入（Retrieval v3）
+    // 计算当前活跃记忆检查点：若本会话存在已压缩水位线，允许跨会话召回按需下钻「水位线之前已被移出上下文」的早期原话
+    const activeCp = activeCheckpointForPath(session, userNode.parentId || null);
+    let preWatermarkNodeIds: Set<string> | null = null;
+    if (activeCp?.watermarkNodeId) {
+      const curPath = pathOf(session, userNode.parentId || null);
+      const wmIdx = curPath.findIndex((n) => n.id === activeCp.watermarkNodeId);
+      if (wmIdx >= 0) {
+        preWatermarkNodeIds = new Set(curPath.slice(0, wmIdx + 1).map((n) => n.id));
+      }
+    }
+
+    // 跨会话主动 RAG 召回 + 独立用户长期画像注入（统一编排器，唯一事实源）
     let recallBlock = '';
     if (userDisplayText) {
-      const blocks: string[] = [];
-      let profileFacts: import('./types.js').ProfileRecallItem[] = [];
-      let recallItems: import('./types.js').RecallItem[] = [];
-      let usedAgentic = false;
-      let recallTrace: import('./types.js').RecallTraceStep[] | undefined;
-
-      // 1. 独立用户画像/偏好层：有画像数据时自动低延迟匹配（置顶保送 + Int8 阈值 0.55，绝不过 QA Rerank 0.20）
-      try {
-        const prof = await matchProfileFacts(userDisplayText, { limit: 5 });
-        if (prof.items.length && prof.promptBlock) {
-          profileFacts = prof.items;
-          blocks.push(prof.promptBlock);
-        }
-      } catch (err) {
-        console.warn(`[profile] 长期画像匹配跳过（${session.id}）：${errorMessage(err)}`);
-      }
-
-      // 2. 跨会话历史片段召回（默认关闭，仅在用户显式点亮「跨会话召回」开关时触发）
-      if (body.recall === true) {
-        try {
-          const forceAgentic = body.agenticRecall === true;
-          if (shouldUseAgenticRecall(userDisplayText, { excludeSessionId: session.id, forceAgentic })) {
-            const ag = await runAgenticRecall({
-              query: userDisplayText,
-              excludeSessionId: session.id,
-              signal: deep ? undefined : abort.signal,
-              onTrace: (step) => trySend({ type: 'recall_trace', step }),
-            });
-            if (ag && ag.items.length && ag.promptBlock) {
-              recallItems = ag.items;
-              usedAgentic = true;
-              recallTrace = ag.trace;
-              blocks.push(ag.promptBlock);
-            }
-          }
-          if (!recallItems.length) {
-            const recalled = await recallCrossSessionMemory({
-              query: userDisplayText,
-              excludeSessionId: session.id,
-            });
-            if (recalled.items.length && recalled.promptBlock) {
-              recallItems = recalled.items;
-              blocks.push(recalled.promptBlock);
-            } else if (
-              cfg.agenticRecall !== false &&
-              shouldEscalateFromStage0(recalled.stats, userDisplayText) &&
-              shouldUseAgenticRecall(userDisplayText, { excludeSessionId: session.id, forceAgentic: true })
-            ) {
-              // 信号驱动自适应放缩：单轮 Stage 0 被 0.20 绝对分挡空但粗排呈现强语义/多会话分散信号时自动下钻 Agentic 核查
-              const ag = await runAgenticRecall({
-                query: userDisplayText,
-                excludeSessionId: session.id,
-                signal: deep ? undefined : abort.signal,
-                onTrace: (step) => trySend({ type: 'recall_trace', step }),
-              });
-              if (ag && ag.items.length && ag.promptBlock) {
-                recallItems = ag.items;
-                usedAgentic = true;
-                recallTrace = ag.trace;
-                blocks.push(ag.promptBlock);
-              }
-            }
-          }
-        } catch (err) {
-          console.warn(`[recall] 跨会话召回跳过（${session.id}）：${errorMessage(err)}`);
-        }
-      }
-
-      if (blocks.length) {
-        recallBlock = blocks.join('\n\n');
+      const rec = await orchestrateCrossSessionRecall({
+        query: userDisplayText,
+        sessionId: session.id,
+        recall: body.recall === true,
+        forceAgentic: body.agenticRecall === true,
+        allowCurrentSessionNodeIds: preWatermarkNodeIds,
+        signal: deep ? undefined : abort.signal,
+        onTrace: (step) => trySend({ type: 'recall_trace', step }),
+      });
+      if (rec.recallBlock) {
+        recallBlock = rec.recallBlock;
         trySend({
           type: 'recall',
-          items: recallItems,
-          ...(profileFacts.length ? { profileFacts } : {}),
-          ...(usedAgentic ? { agentic: true, trace: recallTrace } : {}),
+          items: rec.recallItems,
+          ...(rec.profileFacts.length ? { profileFacts: rec.profileFacts } : {}),
+          ...(rec.usedAgentic ? { agentic: true, trace: rec.recallTrace } : {}),
         });
       }
     }
@@ -532,7 +515,6 @@ export async function handleChat(req: Req, res: Res, { pathname, method }: Route
       return res.end();
     }
 
-    const activeCp = activeCheckpointForPath(session, userNode.parentId || null);
     const memoryBlock = activeCp && hasMemoryContent(activeCp.memory)
       ? formatWorkingMemoryForPrompt(activeCp.memory)
       : '';
@@ -560,8 +542,8 @@ export async function handleChat(req: Req, res: Res, { pathname, method }: Route
       page?: { url?: string; title?: string; chars: number; truncated: boolean };
       error?: string;
     }[] = [];   // 前端工具卡的持久化摘要
-    let annotations = null;
-    let serverCalls = null;
+    let annotations: import('./types.js').UrlCitation[] | null = null;
+    let serverCalls: object[] | null = null;
     let streamError: { message?: string; aborted?: boolean } | null = null;
     let normalizedUsage: import('./types.js').Usage | null = null;
 
@@ -716,6 +698,47 @@ export async function handleChat(req: Req, res: Res, { pathname, method }: Route
           : undefined,
       });
       setLeaf(session.id, assistantNode?.id || userNode.id);
+      // Tier 3 冷细节归档：快速模式联网搜索/读页结果与引用来源落入 blockDetails（绝不进原始 HTML 到向量池，只补 1 条极短回执切片）
+      const annList = Array.isArray(annotations) ? (annotations as import('./types.js').UrlCitation[]) : [];
+      const scList = Array.isArray(serverCalls) ? (serverCalls as object[]) : [];
+      if (assistantNode && (toolLog.length || annList.length || scList.length)) {
+        try {
+          const searchLabels = toolLog.map((t) => t.label).filter(Boolean).slice(0, 3);
+          const sourceTitles: string[] = [];
+          for (const t of toolLog) {
+            for (const it of t.items || []) {
+              if (it.title) sourceTitles.push(String(it.title).slice(0, 50));
+              if (sourceTitles.length >= 4) break;
+            }
+          }
+          const summaryTitle = searchLabels.join('、').slice(0, 120) || '联网检索与来源引用';
+          saveBlockDetail({
+            sessionId: session.id,
+            blockId: assistantNode.id,
+            nodeId: assistantNode.id,
+            kind: 'web_search',
+            toolName: toolLog[0]?.tool || 'deepseek_web_search',
+            title: summaryTitle,
+            payload: {
+              tools: toolLog,
+              annotations: annList,
+              serverCalls: scList,
+            },
+            sourceCreatedAt: assistantNode.createdAt,
+          });
+          const metaLine = `[工具回执] ${summaryTitle}${sourceTitles.length ? `（来源：${sourceTitles.join('；')}）` : ''}`;
+          indexDetailMetaSlice({
+            sessionId: session.id,
+            blockId: assistantNode.id,
+            nodeId: assistantNode.id,
+            title: session.title,
+            sourceCreatedAt: assistantNode.createdAt,
+            content: metaLine,
+          });
+        } catch (err) {
+          console.warn(`[block-store] 快速模式工具细节归档跳过（${session.id}）：${errorMessage(err)}`);
+        }
+      }
       if (normalizedUsage) {
         recordUsage({
           sessionId: session.id,

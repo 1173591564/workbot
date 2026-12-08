@@ -17,9 +17,14 @@ export const TOKEN = 'surface-test';
 export async function startFakeHermes(t, respond) {
   const requests = [];
   const server = http.createServer(async (req, res) => {
+    if (req.method === 'GET' && req.url?.includes('/api/sessions/') && req.url?.includes('/messages')) {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ detail: 'not found' }));
+      return;
+    }
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
-    const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
     const entry = {
       session: req.headers['x-hermes-session-id'],
       body,

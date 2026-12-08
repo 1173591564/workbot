@@ -1095,7 +1095,9 @@ function renderRecallBar(slot: HTMLElement, payload: import('./store.js').NodeRe
     for (const st of trace) {
       const desc = st.tool === 'search_history'
         ? `第 ${st.round} 轮 · 搜「${st.query || ''}」${st.dateFrom ? ` (${st.dateFrom}~)` : ''} → 命中 ${st.hitCount} 条`
-        : `第 ${st.round} 轮 · 核对会话原文 (${st.hitCount} 轮)`;
+        : st.tool === 'read_detail'
+          ? `第 ${st.round} 轮 · 查阅外部细节快照 (${st.detailId || ''})`
+          : `第 ${st.round} 轮 · 核对会话原文 (${st.hitCount} 轮)`;
       tWrap.append(el('div', 'recall-trace-line', desc));
     }
     list.append(tWrap);

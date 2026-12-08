@@ -317,6 +317,8 @@ export interface HermesStoredMessage {
   reasoning?: string | null;
   reasoning_content?: string | null;
   tool_calls?: unknown[] | null;
+  tool_call_id?: string | null;
+  tool_name?: string | null;
   finish_reason?: string | null;
   timestamp?: number | string | null;
 }

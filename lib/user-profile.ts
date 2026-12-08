@@ -5,7 +5,7 @@
  *   1. 独立小表、独立检索：绝不混入原始聊天 `searchChunks` 大池（实测混入后 74 字短卡片会被
  *      长口语问句余弦挤掉，R@5 从 83% 跌回 40%）；
  *   2. 严禁走 QA Cross-Encoder `0.20` 硬门控：开放推荐问句在 QA Reranker 下会将用户偏好卡片
- *      压死（实测放行率从 80% 跌至 13%）；改用独立 Int8 向量余弦阈值 `>= 0.55`（实测 80%~87% 拒答安全）；
+ *      压死（实测放行率从 80% 跌至 13%）；改用独立 Int8 向量余弦阈值 `>= 0.50`（兼顾跨语种余弦衰减与拒答安全）；
  *   3. 写时仅喂 `role === 'user'` 发言：避开 93% 冗长助手文本，单会话提炼仅 ~255 tokens，且增量合并/覆写旧偏好；
  *   4. 置顶保护与透明可控：用户手动置顶（`pinned=true`）的画像卡片永远保送、绝不被自动提炼覆盖或删除。
  */
@@ -16,7 +16,8 @@ import { errorMessage, isAbortError } from './errors.js';
 import { getDb } from './orm/index.js';
 import { getQueryVector } from './search.js';
 import { getSession, listSessionHeads, pathOf } from './sessions.js';
-import { normalizeText, parseSearchQuery } from './tokenizer.js';
+import { getBlock, getSessionActiveBlocks } from './block-store.js';
+import { formatDateYmd, normalizeText, parseSearchQuery } from './tokenizer.js';
 import { recordUsage } from './usage.js';
 import type { ProfileRecallItem, UserProfileCategory, UserProfileFact } from './types.js';
 
@@ -40,7 +41,7 @@ export const PROFILE_CATEGORY_LABELS: Record<UserProfileCategory, string> = {
 
 const MAX_PROFILE_FACTS = 200;
 const MAX_FACT_CHARS = 240;
-const PROFILE_VEC_THRESHOLD = 0.55;
+const PROFILE_VEC_THRESHOLD = 0.50;
 const EXTRACT_TIMEOUT_MS = 22_000;
 
 interface StoredProfileRow {
@@ -48,6 +49,7 @@ interface StoredProfileRow {
   category: string;
   fact: string;
   sourceSessionId: string | null;
+  sourceBlockId?: string | null;
   pinned: boolean | number | null;
   confidence: number | null;
   vecModel: string | null;
@@ -71,6 +73,7 @@ function rowToFact(r: StoredProfileRow): UserProfileFact {
     category: normalizeProfileCategory(r.category),
     fact: String(r.fact || '').trim(),
     sourceSessionId: r.sourceSessionId || null,
+    sourceBlockId: r.sourceBlockId || null,
     pinned: r.pinned === true || r.pinned === 1,
     confidence: Number(r.confidence ?? 0.85) || 0.85,
     createdAt: Number(r.createdAt || 0) || Date.now(),
@@ -157,6 +160,7 @@ export async function upsertProfileFact(input: {
   category?: UserProfileCategory | string;
   fact: string;
   sourceSessionId?: string | null;
+  sourceBlockId?: string | null;
   pinned?: boolean;
   confidence?: number;
   syncVector?: boolean;
@@ -190,6 +194,7 @@ export async function upsertProfileFact(input: {
     category,
     fact,
     sourceSessionId: input.sourceSessionId !== undefined ? (input.sourceSessionId || null) : (existing?.sourceSessionId || null),
+    sourceBlockId: input.sourceBlockId !== undefined ? (input.sourceBlockId || null) : (existing?.sourceBlockId || null),
     pinned: nextPinned,
     confidence: nextConf,
     vecModel: textChanged ? null : (existing?.vecModel || null),
@@ -217,6 +222,7 @@ export async function upsertProfileFact(input: {
     category,
     fact,
     sourceSessionId: input.sourceSessionId || null,
+    sourceBlockId: input.sourceBlockId || null,
     pinned: nextPinned,
     confidence: nextConf,
     createdAt: now,
@@ -226,7 +232,14 @@ export async function upsertProfileFact(input: {
 
 export async function updateProfileFact(
   id: string,
-  patch: { fact?: string; category?: UserProfileCategory | string; pinned?: boolean; syncVector?: boolean },
+  patch: {
+    fact?: string;
+    category?: UserProfileCategory | string;
+    pinned?: boolean;
+    sourceSessionId?: string | null;
+    sourceBlockId?: string | null;
+    syncVector?: boolean;
+  },
 ): Promise<UserProfileFact | null> {
   const db = getDb();
   const existing = db.get('userProfileFacts', { id }) as StoredProfileRow | null;
@@ -243,6 +256,8 @@ export async function updateProfileFact(
     fact: nextFact,
     category: nextCat,
     pinned: nextPinned,
+    ...(patch.sourceSessionId !== undefined ? { sourceSessionId: patch.sourceSessionId || null } : {}),
+    ...(patch.sourceBlockId !== undefined ? { sourceBlockId: patch.sourceBlockId || null } : {}),
     ...(textChanged ? { vecModel: null, vecDim: null, vecCodec: null, vecScale: null, vec: null } : {}),
     updatedAt: Date.now(),
   });
@@ -281,10 +296,114 @@ export function formatProfileFactsForPrompt(items: ProfileRecallItem[], maxChars
 }
 
 /**
+ * L1 画像指针 → L2 原始用户发言下钻（HORMA 风格无损补全）：
+ * 当用户画像卡片命中高相关偏好/设备/习惯时，顺着 sourceSessionId 指针懒加载对应会话的
+ * 精简 role='user' 原话，避免 40 字压缩摘要或跨语种翻译丢失专有名词与限定语境。
+ */
+export function buildProfileSourceGroundings(
+  items: ProfileRecallItem[],
+  opts?: {
+    excludeSessionIds?: ReadonlySet<string> | null;
+    maxSessions?: number;
+    maxPerSessionChars?: number;
+    maxTotalChars?: number;
+  },
+): string {
+  if (!items.length) return '';
+  const exclude = opts?.excludeSessionIds || null;
+  const maxSessions = Math.max(1, Math.min(8, opts?.maxSessions ?? 4));
+  const maxPerSession = Math.max(240, Math.min(2800, opts?.maxPerSessionChars ?? 1800));
+  const maxTotal = Math.max(400, Math.min(9000, opts?.maxTotalChars ?? 5600));
+
+  // 按命中分降序去重 sourceSessionId，并收集精确 sourceBlockId 指针（仅扩展非置顶动态命中卡）
+  const orderedSids: Array<{ sid: string; facts: string[]; priorityUserNodeIds: Set<string> }> = [];
+  const bySid = new Map<string, { sid: string; facts: string[]; priorityUserNodeIds: Set<string> }>();
+  for (const it of items) {
+    if (it.pinned) continue;
+    const sid = String(it.sourceSessionId || '').trim();
+    if (!sid || (exclude && exclude.has(sid))) continue;
+    let entry = bySid.get(sid);
+    if (!entry) {
+      if (orderedSids.length >= maxSessions) continue;
+      entry = { sid, facts: [], priorityUserNodeIds: new Set<string>() };
+      bySid.set(sid, entry);
+      orderedSids.push(entry);
+    }
+    if (it.fact) entry.facts.push(it.fact);
+    if (it.sourceBlockId) {
+      const blk = getBlock(it.sourceBlockId);
+      if (blk && blk.userNodeId) entry.priorityUserNodeIds.add(blk.userNodeId);
+    }
+  }
+  if (!orderedSids.length) return '';
+
+  const header = '【画像关联历史原话】以下是上述命中的长期画像卡片对应的原始用户发言片段（保留完整品牌/型号/语言/项目细节，便于给出精准个性化建议）：';
+  const sections: string[] = [header];
+  let budget = maxTotal - header.length;
+
+  for (let si = 0; si < orderedSids.length; si += 1) {
+    if (budget < 120) break;
+    const { sid, facts, priorityUserNodeIds } = orderedSids[si];
+    const sess = getSession(sid);
+    if (!sess) continue;
+    const userNodes = pathOf(sess).filter((n) => n.role === 'user' && String(n.content || '').trim());
+    if (!userNodes.length) continue;
+
+    const dateTag = formatDateYmd(userNodes[0]?.createdAt || sess.updatedAt);
+    const secHead = `\n[画像溯源${si + 1} · ${dateTag ? `[${dateTag}] ` : ''}《${sess.title || '新对话'}》]\n`;
+    const room = Math.min(maxPerSession, budget - secHead.length);
+    if (room < 80) break;
+
+    const factTerms = new Set<string>();
+    for (const f of facts) {
+      for (const t of parseSearchQuery(f).bm25Terms) {
+        if (t.length >= 2) factTerms.add(t);
+      }
+    }
+
+    const formatted = userNodes.map((n, idx) => {
+      const txt = String(n.content || '').replace(/\s+/g, ' ').trim();
+      const norm = normalizeText(txt);
+      let hits = priorityUserNodeIds.has(n.id) ? 100 : 0;
+      for (const t of factTerms) if (norm.includes(t)) hits += 1;
+      return { idx, txt, hits };
+    });
+
+    const totalLen = formatted.reduce((s, x) => s + x.txt.length + 8, 0);
+    let body = '';
+    if (totalLen <= room) {
+      body = formatted.map((x) => `[#${x.idx + 1}] ${x.txt}`).join('\n');
+    } else {
+      // 超预算时优先保留命中画像关键词的轮次及首轮，再按原对话顺序输出
+      const ranked = [...formatted].sort((a, b) => (b.hits - a.hits) || (a.idx - b.idx));
+      const chosen: Array<{ idx: number; line: string }> = [];
+      let used = 0;
+      const perTurnCap = Math.max(180, Math.floor(room / Math.min(formatted.length, 6)));
+      for (const x of ranked) {
+        const clipped = x.txt.length > perTurnCap ? `${x.txt.slice(0, perTurnCap - 1)}…` : x.txt;
+        const line = `[#${x.idx + 1}] ${clipped}`;
+        if (used + line.length + 1 > room && chosen.length > 0) continue;
+        chosen.push({ idx: x.idx, line });
+        used += line.length + 1;
+        if (used >= room - 40) break;
+      }
+      chosen.sort((a, b) => a.idx - b.idx);
+      body = chosen.map((c) => c.line).join('\n').slice(0, room);
+    }
+
+    if (!body) continue;
+    sections.push(secHead + body);
+    budget -= secHead.length + body.length;
+  }
+
+  return sections.length > 1 ? sections.join('') : '';
+}
+
+/**
  * 独立检索用户长期画像（绝不混入原始聊天池，绝不过 QA Reranker 0.20 门控）：
  *   1. 置顶卡片无条件保送（最多 6 条）；
- *   2. 已配 Embedding 时：复用 `getQueryVector(query)` 零额外 API 开销做 Int8 点积扫描，卡 `sim >= 0.55`；
- *   3. 零配置时：用实词覆盖率（>= 0.40 或精确实体命中）匹配，零误报污染。
+ *   2. 已配 Embedding 时：复用 `getQueryVector(query)` 零额外 API 开销做 Int8 点积扫描，卡 `sim >= 0.50`；
+ *   3. 零配置时：用实词覆盖率（>= 0.35 或命中 ≥2 实词）匹配，零误报污染。
  */
 export async function matchProfileFacts(
   query: string,
@@ -319,6 +438,8 @@ export async function matchProfileFacts(
         id: r.id,
         category: normalizeProfileCategory(r.category),
         fact: r.fact,
+        sourceSessionId: r.sourceSessionId || null,
+        sourceBlockId: r.sourceBlockId || null,
         pinned: true,
         score: 1,
       });
@@ -374,6 +495,8 @@ export async function matchProfileFacts(
             id: s.row.id,
             category: normalizeProfileCategory(s.row.category),
             fact: s.row.fact,
+            sourceSessionId: s.row.sourceSessionId || null,
+            sourceBlockId: s.row.sourceBlockId || null,
             pinned: false,
             score: Number(s.score.toFixed(4)),
           });
@@ -403,6 +526,8 @@ export async function matchProfileFacts(
           id: s.row.id,
           category: normalizeProfileCategory(s.row.category),
           fact: s.row.fact,
+          sourceSessionId: s.row.sourceSessionId || null,
+          sourceBlockId: s.row.sourceBlockId || null,
           pinned: false,
           score: Number(s.cov.toFixed(4)),
         });
@@ -435,7 +560,7 @@ const EXTRACT_PROFILE_SYSTEM_PROMPT = `你是 Workbot 的跨会话用户长期�
    - project：持续推进的个人/工作项目
 2. 严禁提取一次性临时提问、寒暄、或没有体现用户个人特征的泛泛问题；如果本次发言没有任何持久用户信息，直接返回 {"add":[],"update":[],"remove":[]}。
 3. 不要重复添加已有画像里语义相同的条目；单次最多新增 4 条，每条不超过 120 字。
-4. **保持与用户原发言一致的语言**（中文对话用中文提炼，英文对话用英文提炼，中英混杂保留原文专有名词与型号），避免无谓翻译导致跨语种语义失配。
+4. **严格保持与用户原发言一致的语言**：英文发言必须用英文输出 fact，中文发言必须用中文输出 fact（中英混杂保留原文专有名词与型号），严禁将英文原话翻译成中文导致跨语种语义失配与专名失真。
 5. **每条画像必须自包含完整限定语境**：不要把强关联信息拆成互相缺主语的碎卡（例如偏好某类活动/工具/酒店/内容时，应在同一条里一并写明核心实体、目标语言、具体设施或约束条件）。`;
 
 function extractJsonObject(text: string): Record<string, unknown> | null {
@@ -500,7 +625,7 @@ export async function extractProfileFromSession(
 
   const existing = listProfileFacts();
   const pinnedIds = new Set(existing.filter((f) => f.pinned).map((f) => f.id));
-  const existingLines = existing.slice(0, 80).map((f) => `- [${f.id} | ${f.category}${f.pinned ? ' | pinned不可改删' : ''}] ${f.fact}`);
+  const existingLines = existing.slice(0, 120).map((f) => `- [${f.id} | ${f.category}${f.pinned ? ' | pinned不可改删' : ''}] ${f.fact}`);
 
   const userPayload = [
     existingLines.length ? `## 已有用户画像（共 ${existing.length} 条）\n${existingLines.join('\n')}` : '## 已有用户画像\n（暂无）',
@@ -569,6 +694,27 @@ export async function extractProfileFromSession(
         if (deleteProfileFact(rid)) removed += 1;
       }
     }
+    const activeBlocks = getSessionActiveBlocks(sessionId);
+    const nodeById = new Map(pathOf(session).map((n) => [n.id, n]));
+    const resolveBestBlockForFact = (factText: string): string | null => {
+      if (!activeBlocks.length) return null;
+      const terms = parseSearchQuery(factText).bm25Terms.filter((t) => t.length >= 2);
+      let bestId = activeBlocks[activeBlocks.length - 1].id;
+      let bestHits = -1;
+      for (const blk of activeBlocks) {
+        const uNode = blk.userNodeId ? nodeById.get(blk.userNodeId) : null;
+        if (!uNode) continue;
+        const norm = normalizeText(String(uNode.content || ''));
+        let hits = 0;
+        for (const t of terms) if (norm.includes(t)) hits += 1;
+        if (hits > bestHits) {
+          bestHits = hits;
+          bestId = blk.id;
+        }
+      }
+      return bestId;
+    };
+
     if (Array.isArray(parsed.update)) {
       for (const item of parsed.update) {
         if (!item || typeof item !== 'object') continue;
@@ -579,6 +725,8 @@ export async function extractProfileFromSession(
         const ok = await updateProfileFact(uid, {
           fact: factText,
           category: normalizeProfileCategory(rec.category),
+          sourceSessionId: sessionId,
+          sourceBlockId: resolveBestBlockForFact(factText),
           syncVector: false,
         });
         if (ok) {
@@ -598,6 +746,7 @@ export async function extractProfileFromSession(
           category: normalizeProfileCategory(rec.category),
           fact: factText,
           sourceSessionId: sessionId,
+          sourceBlockId: resolveBestBlockForFact(factText),
           syncVector: false,
         });
         touchedIds.push(saved.id);
@@ -648,6 +797,97 @@ export async function extractProfileFromRecentSessions(limit = 5): Promise<{
     }
   }
   return { processedSessions: processed, added, updated, removed, totalFacts: listProfileFacts().length };
+}
+
+/** 导出全部长期用户画像（纯 JSON，不含二进制向量 BLOB） */
+export function exportAllProfileFacts(): UserProfileFact[] {
+  return listProfileFacts();
+}
+
+const SAFE_PROFILE_ID_RE = /^[\w-]+$/;
+
+/**
+ * 同步导入长期用户画像（供 /api/import 事务内调用，幂等去重、防悬空指针）。
+ * 向量由调用方在事务提交后异步补齐（syncProfileFactVectors）。
+ */
+export function importProfileFacts(
+  raw: unknown,
+  validSessionIds?: ReadonlySet<string>,
+): { imported: number; skipped: number } {
+  if (!Array.isArray(raw)) return { imported: 0, skipped: 0 };
+  const db = getDb();
+  const existing = (db.all('userProfileFacts') as StoredProfileRow[]) || [];
+  const existingIds = new Set<string>();
+  const existingNormFacts = new Set<string>();
+  for (const r of existing) {
+    if (r?.id) existingIds.add(r.id);
+    if (r?.fact) existingNormFacts.add(normalizeText(r.fact));
+  }
+
+  let imported = 0;
+  let skipped = 0;
+  const now = Date.now();
+
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object') {
+      skipped += 1;
+      continue;
+    }
+    const obj = entry as Record<string, unknown>;
+    const fact = cleanFactText(obj.fact);
+    if (fact.length < 2) {
+      skipped += 1;
+      continue;
+    }
+    const rawId = typeof obj.id === 'string' && SAFE_PROFILE_ID_RE.test(obj.id.trim())
+      ? obj.id.trim()
+      : '';
+    const normFact = normalizeText(fact);
+    if ((rawId && existingIds.has(rawId)) || existingNormFacts.has(normFact)) {
+      skipped += 1;
+      continue;
+    }
+
+    const id = rawId || `pf-${crypto.randomBytes(6).toString('hex')}`;
+    const category = normalizeProfileCategory(obj.category);
+    const pinned = obj.pinned === true || obj.pinned === 1;
+    const rawConf = Number(obj.confidence);
+    const confidence = Number.isFinite(rawConf) ? Math.max(0.1, Math.min(1, rawConf)) : 0.85;
+    const rawSid = typeof obj.sourceSessionId === 'string' && SAFE_PROFILE_ID_RE.test(obj.sourceSessionId.trim())
+      ? obj.sourceSessionId.trim()
+      : null;
+    const rawBid = typeof obj.sourceBlockId === 'string' && SAFE_PROFILE_ID_RE.test(obj.sourceBlockId.trim())
+      ? obj.sourceBlockId.trim()
+      : null;
+    const sidValid = Boolean(rawSid && (!validSessionIds || validSessionIds.has(rawSid)));
+    const sourceSessionId = sidValid ? rawSid : null;
+    const sourceBlockId = sidValid ? rawBid : null;
+    const createdAt = Number(obj.createdAt) > 0 ? Number(obj.createdAt) : now;
+    const updatedAt = Number(obj.updatedAt) > 0 ? Number(obj.updatedAt) : createdAt;
+
+    db.upsert('userProfileFacts', {
+      id,
+      category,
+      fact,
+      sourceSessionId,
+      sourceBlockId,
+      pinned,
+      confidence,
+      vecModel: null,
+      vecDim: null,
+      vecCodec: null,
+      vecScale: null,
+      vec: null,
+      createdAt,
+      updatedAt,
+    });
+    existingIds.add(id);
+    existingNormFacts.add(normFact);
+    imported += 1;
+  }
+
+  if (imported > 0) pruneExcessProfileFacts();
+  return { imported, skipped };
 }
 
 /* ---------- 后台防抖静默提炼调度器（永不阻断聊天主流程） ---------- */

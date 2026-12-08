@@ -189,8 +189,8 @@ test('R1/R2 单元：560 字中文块尾全保留、2.6 万字章节分块、停
   try {
     const db = openFileEngine(tmpDir);
     assert.equal(runMigrations(db), SCHEMA_VERSION);
-    assert.equal(SCHEMA_VERSION, 5);
-    assert.equal(currentSchemaVersion(db), 5);
+    assert.ok(SCHEMA_VERSION >= 5);
+    assert.equal(currentSchemaVersion(db), SCHEMA_VERSION);
     db.close();
     const sqliteMod = await import('node:sqlite').catch(() => null);
     if (sqliteMod) {

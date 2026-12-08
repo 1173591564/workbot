@@ -9,14 +9,21 @@
  *     彻底消除旧版每 16 块全表扫描的 O(N²) 瓶颈。
  */
 import crypto from 'node:crypto';
-import { getDb } from './orm/index.js';
+import { getDb, loadSurfacesFromDb } from './orm/index.js';
 import { errorMessage } from './errors.js';
 import { buildContextualPrefix, chunkTextWithMeta, tokenizeForIndex } from './tokenizer.js';
 import { activeEmbeddingKey, embeddingConfigured, embedTexts, quantizeInt8 } from './embeddings.js';
 import { getRerankConfig, rerankConfigured } from './reranker.js';
 import { vectorSlab } from './vector-slab.js';
 import { formatWorkingMemoryForPrompt, hasMemoryContent, listSessionCheckpoints, onMemoryChange } from './memory.js';
-import { exportSessions, getSession, onSessionChange, pathOf } from './sessions.js';
+import { exportSessions, getSession, onSessionChange, onSessionDrop, pathOf } from './sessions.js';
+import {
+  removeNodeDetails,
+  removeSessionDetails,
+  saveBlockDetail,
+  syncSessionBlocks,
+} from './block-store.js';
+import { onSurfaceChange, type StoredSurface } from './surfaces.js';
 import type { ChatNode, MemoryCheckpoint, SessionTree } from './types.js';
 
 const INDEX_FORMAT_VERSION = 'v2';
@@ -25,6 +32,9 @@ export interface StoredSearchChunk {
   id: string;
   sessionId: string;
   nodeId: string | null;
+  blockId?: string | null;
+  turnIndex?: number | null;
+  sliceType?: string | null;
   kind: 'message' | 'memory' | 'surface';
   role: string | null;
   title: string;
@@ -133,6 +143,9 @@ function upsertChunk(rec: {
   id: string;
   sessionId: string;
   nodeId: string | null;
+  blockId?: string | null;
+  turnIndex?: number | null;
+  sliceType?: string | null;
   kind: 'message' | 'memory' | 'surface';
   role: string | null;
   title: string;
@@ -149,10 +162,22 @@ function upsertChunk(rec: {
   if (existing && existing.contentHash === contentHash && existing.tokens) {
     const prevActive = existing.isActive !== false && existing.isActive !== 0;
     const prevSourceTs = Number(existing.sourceCreatedAt || 0);
-    if (prevActive !== rec.isActive || (rec.sourceCreatedAt > 0 && prevSourceTs !== rec.sourceCreatedAt)) {
+    const nextBlockId = rec.blockId ?? existing.blockId ?? null;
+    const nextTurnIdx = rec.turnIndex !== undefined ? rec.turnIndex : (existing.turnIndex ?? null);
+    const nextSliceType = rec.sliceType ?? existing.sliceType ?? null;
+    if (
+      prevActive !== rec.isActive
+      || (rec.sourceCreatedAt > 0 && prevSourceTs !== rec.sourceCreatedAt)
+      || (existing.blockId ?? null) !== nextBlockId
+      || (existing.turnIndex ?? null) !== nextTurnIdx
+      || (existing.sliceType ?? null) !== nextSliceType
+    ) {
       db.update('searchChunks', { id: rec.id }, {
         isActive: rec.isActive,
         sourceCreatedAt: rec.sourceCreatedAt,
+        blockId: nextBlockId,
+        turnIndex: nextTurnIdx,
+        sliceType: nextSliceType,
       });
     }
     return false;
@@ -173,6 +198,9 @@ function upsertChunk(rec: {
     id: rec.id,
     sessionId: rec.sessionId,
     nodeId: rec.nodeId,
+    blockId: rec.blockId ?? null,
+    turnIndex: rec.turnIndex ?? null,
+    sliceType: rec.sliceType ?? null,
     kind: rec.kind,
     role: rec.role,
     title: rec.title,
@@ -195,11 +223,33 @@ function upsertChunk(rec: {
   return true;
 }
 
+/** 仅刷新指定节点现有切片的 blockId/turnIndex，不动 contentHash 与向量 */
+function stampNodeChunksBlock(sessionId: string, nodeId: string, blockId: string, turnIndex: number): void {
+  const db = getDb();
+  if (db.kind === 'sqlite' && db.runRaw) {
+    db.runRaw(
+      "UPDATE searchChunks SET blockId = ?, turnIndex = ? WHERE sessionId = ? AND nodeId = ? AND +kind = 'message'",
+      blockId,
+      turnIndex,
+      sessionId,
+      nodeId,
+    );
+  } else {
+    const rows = (db.all('searchChunks', { nodeId }) as StoredSearchChunk[])
+      .filter((r) => r.sessionId === sessionId && r.kind === 'message');
+    for (const r of rows) {
+      if ((r.blockId ?? null) !== blockId || (r.turnIndex ?? null) !== turnIndex) {
+        db.update('searchChunks', { id: r.id }, { blockId, turnIndex });
+      }
+    }
+  }
+}
+
 export function indexNode(
   sessionId: string,
   sessionTitle: string,
   node: ChatNode,
-  opts?: { isActive?: boolean; skipLookup?: boolean },
+  opts?: { isActive?: boolean; skipLookup?: boolean; blockId?: string | null; turnIndex?: number | null },
 ): number {
   const db = getDb();
   const text = String(node.content || '').trim();
@@ -207,6 +257,26 @@ export function indexNode(
   const keepIds = new Set<string>();
   const isActive = opts?.isActive ?? true;
   const sourceCreatedAt = Number(node.createdAt || 0) || Date.now();
+
+  let blockId = opts?.blockId ?? null;
+  let turnIndex = opts?.turnIndex ?? null;
+  let projNodeToBlock: Map<string, string> | null = null;
+  if (blockId === null && !opts?.skipLookup) {
+    const proj = syncSessionBlocks(sessionId);
+    if (proj) {
+      blockId = proj.nodeToBlockId.get(node.id) ?? node.id;
+      turnIndex = proj.nodeToTurnIndex.get(node.id) ?? -1;
+      projNodeToBlock = proj.nodeToBlockId;
+      // 助手回复落盘时，把其父 userNode 已有切片的 blockId 就地指向新 Block（零重嵌）
+      if (node.role === 'assistant' && node.parentId) {
+        const parentBid = proj.nodeToBlockId.get(node.parentId);
+        const parentTurn = proj.nodeToTurnIndex.get(node.parentId) ?? turnIndex;
+        if (parentBid) stampNodeChunksBlock(sessionId, node.parentId, parentBid, parentTurn);
+      }
+    }
+  }
+
+  const sliceType = node.role === 'user' ? 'user_q' : 'assistant_a';
   let changed = 0;
 
   for (let idx = 0; idx < parts.length; idx += 1) {
@@ -217,6 +287,9 @@ export function indexNode(
       id,
       sessionId,
       nodeId: node.id,
+      blockId: blockId || node.id,
+      turnIndex: turnIndex ?? -1,
+      sliceType,
       kind: 'message',
       role: node.role,
       title: sessionTitle || '新对话',
@@ -235,15 +308,138 @@ export function indexNode(
   if (!opts?.skipLookup) {
     const oldRows = db.all('searchChunks', { nodeId: node.id }) as StoredSearchChunk[];
     for (const r of oldRows) {
-      if (r.kind === 'message' && !keepIds.has(r.id)) {
+      if (r.kind === 'message' && r.sliceType !== 'detail_meta' && !keepIds.has(r.id)) {
         deleteFtsByChunkId(r.id);
         db.delete('searchChunks', { id: r.id });
         vectorSlab.removeSlot(r.id);
       }
     }
+    if (projNodeToBlock) {
+      const s = getSession(sessionId);
+      if (s) {
+        vectorSlab.setSessionActiveNodes(sessionId, new Set(pathOf(s).map((n) => n.id)), projNodeToBlock);
+      }
+    }
   }
 
   if (changed > 0 && !opts?.skipLookup) scheduleVectorBackfill();
+  return changed;
+}
+
+/** 为某 Block 写入 1 条极紧凑的外部细节回执切片（≤320 字，避免工具/MCP 原始 JSON 污染向量池） */
+export function indexDetailMetaSlice(input: {
+  sessionId: string;
+  blockId: string;
+  nodeId: string | null;
+  title?: string;
+  turnIndex?: number | null;
+  sourceCreatedAt?: number | null;
+  content: string;
+}): number {
+  const clean = String(input.content || '').replace(/\s+/g, ' ').trim().slice(0, 320);
+  if (clean.length < 4) return 0;
+  const sess = getSession(input.sessionId);
+  const title = input.title || sess?.title || '新对话';
+  const id = `${input.sessionId}:detail:${input.blockId}`;
+  const changed = upsertChunk({
+    id,
+    sessionId: input.sessionId,
+    nodeId: input.nodeId || input.blockId,
+    blockId: input.blockId,
+    turnIndex: input.turnIndex ?? -1,
+    sliceType: 'detail_meta',
+    kind: 'message',
+    role: 'assistant',
+    title,
+    section: '外部细节回执',
+    chunkIndex: 0,
+    sourceCreatedAt: Number(input.sourceCreatedAt || Date.now()) || Date.now(),
+    isActive: true,
+    content: clean,
+  }) ? 1 : 0;
+  if (changed > 0) scheduleVectorBackfill();
+  return changed;
+}
+
+function summarizeSurfaceForSlice(surface: StoredSurface): string {
+  const parts: string[] = [`工作台《${surface.title || '未命名工作台'}》`];
+  if (surface.data && typeof surface.data === 'object') {
+    const entries = Object.entries(surface.data as Record<string, unknown>).slice(0, 8);
+    const kv: string[] = [];
+    for (const [k, v] of entries) {
+      const raw = typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean'
+        ? String(v)
+        : JSON.stringify(v);
+      if (!raw) continue;
+      kv.push(`${k}=${raw.slice(0, 60)}`);
+      if (kv.join('；').length > 220) break;
+    }
+    if (kv.length) parts.push(`数据：${kv.join('；')}`);
+  }
+  const doneActions = (surface.actions || []).filter((a) => a.state === 'done').slice(-3);
+  if (doneActions.length) {
+    const actText = doneActions.map((a) => {
+      const drafts = Array.isArray(a.drafts)
+        ? (a.drafts as Array<{ path?: string; preview?: string }>)
+        : [];
+      const d = drafts.map((x) => `${x.path || ''}:${x.preview || ''}`).join(',');
+      return d ? `${a.name}(${d})` : a.name;
+    }).join('；');
+    parts.push(`动作：${actText}`);
+  }
+  return parts.join(' | ').replace(/\s+/g, ' ').trim().slice(0, 400);
+}
+
+/** 索引工作台终态（激活 kind='surface' 槽位并归档完整快照到 Tier 3 冷细节） */
+export function indexSurfaceSlice(surface: StoredSurface): number {
+  if (!surface || !surface.id || !surface.sessionId) return 0;
+  const sess = getSession(surface.sessionId);
+  const sessionTitle = sess?.title || surface.title || '工作台';
+  const blockId = surface.anchorNodeId || surface.id;
+  const createdMs = Date.parse(surface.updatedAt || surface.createdAt || '') || Date.now();
+  const content = summarizeSurfaceForSlice(surface);
+
+  try {
+    saveBlockDetail({
+      id: `dt-sf-${surface.id}`,
+      sessionId: surface.sessionId,
+      blockId,
+      nodeId: surface.anchorNodeId || null,
+      kind: 'surface',
+      toolName: 'surface',
+      title: surface.title || '工作台',
+      payload: {
+        id: surface.id,
+        title: surface.title,
+        revision: surface.revision,
+        status: surface.status,
+        data: surface.data,
+        computed: surface.computed,
+        actions: (surface.actions || []).slice(-10),
+      },
+      sourceCreatedAt: createdMs,
+    });
+  } catch (err) {
+    console.warn('[search-index] 归档工作台冷细节失败：', errorMessage(err));
+  }
+
+  const changed = upsertChunk({
+    id: `${surface.sessionId}:surface:${surface.id}`,
+    sessionId: surface.sessionId,
+    nodeId: surface.anchorNodeId || null,
+    blockId,
+    turnIndex: -1,
+    sliceType: 'surface',
+    kind: 'surface',
+    role: 'assistant',
+    title: sessionTitle,
+    section: `工作台·${surface.title || ''}`.slice(0, 60),
+    chunkIndex: 0,
+    sourceCreatedAt: createdMs,
+    isActive: surface.status !== 'archived',
+    content,
+  }) ? 1 : 0;
+  if (changed > 0) scheduleVectorBackfill();
   return changed;
 }
 
@@ -262,13 +458,18 @@ export function removeSessionChunks(sessionId: string): void {
   db.delete('searchChunks', { sessionId });
   deleteFtsBySessionId(sessionId);
   vectorSlab.removeSession(sessionId);
+  removeSessionDetails(sessionId);
 }
 
-/** 同步某会话内全部消息分块的 isActive 列及内存向量池活跃掩码（分支切换 / 新分支落叶时触发） */
+/** 同步某会话内全部消息分块的 isActive、blockId、turnIndex 及内存向量池活跃掩码（分支切换 / 新分支落叶时触发） */
 export function syncSessionBranchActive(sessionId: string): void {
   const s = getSession(sessionId);
   if (!s) return;
   const activeNodeIds = new Set(pathOf(s).map((n) => n.id));
+  const proj = syncSessionBlocks(sessionId);
+  const nodeToBlock = proj?.nodeToBlockId || new Map<string, string>();
+  const nodeToTurn = proj?.nodeToTurnIndex || new Map<string, number>();
+
   const db = getDb();
   if (db.kind === 'sqlite' && db.runRaw) {
     db.transaction(() => {
@@ -285,21 +486,49 @@ export function syncSessionBranchActive(sessionId: string): void {
           ...slice,
         );
       }
-      db.runRaw("UPDATE searchChunks SET isActive = 1 WHERE sessionId = ? AND +kind != 'message'", sessionId);
+      for (const [nid, bid] of nodeToBlock.entries()) {
+        const tIdx = nodeToTurn.get(nid) ?? -1;
+        db.runRaw(
+          "UPDATE searchChunks SET blockId = ?, turnIndex = ? WHERE sessionId = ? AND nodeId = ? AND +kind = 'message'",
+          bid,
+          tIdx,
+          sessionId,
+          nid,
+        );
+      }
+      db.runRaw("UPDATE searchChunks SET isActive = 1 WHERE sessionId = ? AND +kind = 'memory'", sessionId);
     });
   } else {
     const rows = db.all('searchChunks', { sessionId }) as StoredSearchChunk[];
     db.transaction(() => {
       for (const r of rows) {
-        const nextActive = r.kind !== 'message' || (!!r.nodeId && activeNodeIds.has(r.nodeId));
+        const nextActive = r.kind === 'memory'
+          ? true
+          : r.kind === 'surface'
+            ? (r.isActive !== false && r.isActive !== 0)
+            : (!!r.nodeId && activeNodeIds.has(r.nodeId));
         const curActive = r.isActive !== false && r.isActive !== 0;
-        if (nextActive !== curActive) {
-          db.update('searchChunks', { id: r.id }, { isActive: nextActive });
+        const nextBlockId = r.kind === 'message' && r.nodeId && nodeToBlock.has(r.nodeId)
+          ? nodeToBlock.get(r.nodeId)!
+          : (r.blockId ?? null);
+        const nextTurn = r.kind === 'message' && r.nodeId && nodeToTurn.has(r.nodeId)
+          ? nodeToTurn.get(r.nodeId)!
+          : (r.turnIndex ?? null);
+        if (
+          nextActive !== curActive
+          || (r.blockId ?? null) !== nextBlockId
+          || (r.turnIndex ?? null) !== nextTurn
+        ) {
+          db.update('searchChunks', { id: r.id }, {
+            isActive: nextActive,
+            blockId: nextBlockId,
+            turnIndex: nextTurn,
+          });
         }
       }
     });
   }
-  vectorSlab.setSessionActiveNodes(sessionId, activeNodeIds);
+  vectorSlab.setSessionActiveNodes(sessionId, activeNodeIds, nodeToBlock);
 }
 
 export function indexMemoryCheckpoint(cp: MemoryCheckpoint, sessionTitle?: string): number {
@@ -326,6 +555,9 @@ export function indexMemoryCheckpoint(cp: MemoryCheckpoint, sessionTitle?: strin
     id: `${cp.sessionId}:memory:${cp.id}`,
     sessionId: cp.sessionId,
     nodeId: cp.watermarkNodeId || null,
+    blockId: cp.watermarkNodeId || null,
+    turnIndex: -1,
+    sliceType: 'memory',
     kind: 'memory',
     role: 'memory',
     title,
@@ -403,14 +635,24 @@ export function backfillSearchIndex({ forceRebuild = false }: { forceRebuild?: b
 
     for (const s of sessions) {
       const activeIds = new Set(pathOf(s).map((n) => n.id));
+      const proj = syncSessionBlocks(s.id);
       for (const n of s.nodes || []) {
         if (!n.content || !n.content.trim()) continue;
-        indexedChunks += indexNode(s.id, s.title || '新对话', n, { isActive: activeIds.has(n.id), skipLookup: forceRebuild });
+        indexedChunks += indexNode(s.id, s.title || '新对话', n, {
+          isActive: activeIds.has(n.id),
+          skipLookup: forceRebuild,
+          blockId: proj?.nodeToBlockId.get(n.id) ?? n.id,
+          turnIndex: proj?.nodeToTurnIndex.get(n.id) ?? -1,
+        });
       }
       const cps = listSessionCheckpoints(s.id);
       if (cps.length) {
         indexedChunks += indexMemoryCheckpoint(cps[0], s.title || '新对话');
       }
+    }
+    for (const sf of loadSurfacesFromDb(db) as StoredSurface[]) {
+      if (!sf || !liveSessionIds.has(sf.sessionId)) continue;
+      indexedChunks += indexSurfaceSlice(sf);
     }
   });
 
@@ -439,6 +681,7 @@ export function scheduleVectorBackfill(delayMs = 120): void {
 interface PendingVecRow {
   id: string;
   sessionId: string;
+  blockId?: string | null;
   kind: string;
   role: string | null;
   isActive: number | boolean | null;
@@ -453,13 +696,13 @@ function fetchPendingVectorBatch(modelKey: string, batchSize = 16): PendingVecRo
   if (db.kind === 'sqlite' && db.queryRaw) {
     // 优先走 vecModel IS NULL 索引路径（新建分块占绝大多数），再兜底切换模型后的旧向量
     const fresh = db.queryRaw(
-      'SELECT id, sessionId, kind, role, isActive, title, section, sourceCreatedAt, content FROM searchChunks WHERE vecModel IS NULL LIMIT ?',
+      'SELECT id, sessionId, blockId, kind, role, isActive, title, section, sourceCreatedAt, content FROM searchChunks WHERE vecModel IS NULL LIMIT ?',
       batchSize,
     ) as PendingVecRow[];
     if (fresh.length >= batchSize) return fresh;
     const remain = batchSize - fresh.length;
     const stale = db.queryRaw(
-      'SELECT id, sessionId, kind, role, isActive, title, section, sourceCreatedAt, content FROM searchChunks WHERE vecModel IS NOT NULL AND (vecModel != ? OR vec IS NULL) LIMIT ?',
+      'SELECT id, sessionId, blockId, kind, role, isActive, title, section, sourceCreatedAt, content FROM searchChunks WHERE vecModel IS NOT NULL AND (vecModel != ? OR vec IS NULL) LIMIT ?',
       modelKey,
       remain,
     ) as PendingVecRow[];
@@ -471,6 +714,7 @@ function fetchPendingVectorBatch(modelKey: string, batchSize = 16): PendingVecRo
     .map((r) => ({
       id: r.id,
       sessionId: r.sessionId,
+      blockId: r.blockId ?? null,
       kind: r.kind,
       role: r.role || null,
       isActive: r.isActive === false ? 0 : 1,
@@ -537,6 +781,7 @@ export async function runVectorBackfillPass({ drainAll = false }: { drainAll?: b
             vectorSlab.upsertSlot({
               chunkId: rows[i].id,
               sessionId: rows[i].sessionId,
+              blockId: rows[i].blockId ?? null,
               kind: rows[i].kind || 'message',
               role: rows[i].role || null,
               sourceCreatedAt: rows[i].sourceCreatedAt ?? null,
@@ -623,6 +868,7 @@ export function initSearchIndex(): void {
           indexNode(evt.sessionId, evt.title, evt.node);
         } else if (evt.type === 'nodes_removed') {
           for (const id of evt.nodeIds) removeNodeChunks(id);
+          removeNodeDetails(evt.sessionId, evt.nodeIds);
         } else if (evt.type === 'session_deleted') {
           removeSessionChunks(evt.sessionId);
         } else if (evt.type === 'title_updated') {
@@ -636,11 +882,34 @@ export function initSearchIndex(): void {
         console.warn('[search-index] 写穿透更新失败：', errorMessage(err));
       }
     });
+    onSessionDrop((sessionId) => {
+      try {
+        removeSessionChunks(sessionId);
+      } catch { /* 淘汰清理尽力而为 */ }
+    });
     onMemoryChange((cp) => {
       try {
         indexMemoryCheckpoint(cp);
       } catch (err) {
         console.warn('[search-index] 工作记忆索引失败：', errorMessage(err));
+      }
+    });
+    onSurfaceChange((evt) => {
+      try {
+        if (evt.type === 'surface_upsert') {
+          indexSurfaceSlice(evt.surface);
+        } else if (evt.type === 'session_removed') {
+          const db = getDb();
+          const rows = (db.all('searchChunks', { sessionId: evt.sessionId }) as StoredSearchChunk[])
+            .filter((r) => r.kind === 'surface');
+          for (const r of rows) {
+            deleteFtsByChunkId(r.id);
+            db.delete('searchChunks', { id: r.id });
+            vectorSlab.removeSlot(r.id);
+          }
+        }
+      } catch (err) {
+        console.warn('[search-index] 工作台索引同步失败：', errorMessage(err));
       }
     });
   }

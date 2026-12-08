@@ -110,6 +110,8 @@ export function dropNodes(db: Db, ids: Iterable<string>): void {
 }
 
 export function dropSessionRows(db: Db, sessionId: string): void {
+  db.delete('blockDetails', { sessionId });
+  db.delete('blocks', { sessionId });
   db.delete('searchChunks', { sessionId });
   db.delete('memoryCheckpoints', { sessionId });
   if (db.kind === 'sqlite' && db.runRaw) {

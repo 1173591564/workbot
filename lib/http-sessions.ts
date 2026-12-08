@@ -36,6 +36,7 @@ import {
   updateManualMemory,
 } from './memory.js';
 import { compactSessionMemory } from './memory-compactor.js';
+import { exportAllProfileFacts, importProfileFacts, syncProfileFactVectors } from './user-profile.js';
 import { searchSessionsHybrid } from './search.js';
 import {
   json,
@@ -68,13 +69,21 @@ export async function handleSessions(req: Req, res: Res, { pathname, method }: R
       sessions: exportSessions(),
       surfaces: surfaces.exportAll(),
       memoryCheckpoints: exportAllCheckpoints(),
+      userProfileFacts: exportAllProfileFacts(),
     });
   }
 
     if (pathname === '/api/import' && method === 'POST') {
     const body = await readJsonBody(req, 30_000_000);  // 迁移是全量历史，默认 2MB 不够
     const r = inTx(() => {
-      const out: { imported: number; skipped: number; surfaces?: unknown } = importSessions(body.sessions);
+      const out: {
+        imported: number;
+        skipped: number;
+        surfaces?: unknown;
+        memoryCheckpoints?: unknown;
+        userProfileFacts?: { imported: number; skipped: number };
+        orphanedSurfaces?: number;
+      } = importSessions(body.sessions);
       // 孤儿工作台预过滤：宿主会话既不在库也不在本次导入里——
       // 外键约束下它根本插不进去,在事务内炸掉只会留下内存/库分叉
       const validIds = new Set(listSessions().map((s) => s.id));
@@ -89,11 +98,17 @@ export async function handleSessions(req: Req, res: Res, { pathname, method }: R
       // 工作台按 id 补回（已存在的跳过）；排队中的动作标成待核实
       out.surfaces = surfaces.importAll(reachable);
       if (Array.isArray(body.memoryCheckpoints)) {
-        (out as { memoryCheckpoints?: unknown }).memoryCheckpoints = importCheckpoints(body.memoryCheckpoints, validIds);
+        out.memoryCheckpoints = importCheckpoints(body.memoryCheckpoints, validIds);
       }
-      if (orphaned) (out as { orphanedSurfaces?: number }).orphanedSurfaces = orphaned;
+      if (Array.isArray(body.userProfileFacts)) {
+        out.userProfileFacts = importProfileFacts(body.userProfileFacts, validIds);
+      }
+      if (orphaned) out.orphanedSurfaces = orphaned;
       return out;
     });
+    if (r.userProfileFacts && r.userProfileFacts.imported > 0) {
+      void syncProfileFactVectors();
+    }
     // 导入文件里若有孤儿工作台（会话没一起导入），当场归档，别等下次重启
     for (const sf of surfaces.all()) {
       if (sf.status === 'active' && !getSession(sf.sessionId)) await surfaces.archive(sf.id, 'session-missing');

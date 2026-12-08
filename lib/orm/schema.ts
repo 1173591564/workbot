@@ -3,7 +3,7 @@
  * （那是文档，不是整库），会话树拆成 sessions + nodes 行。
  */
 
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 6;
 
 export const TABLES: Record<string, { pk: string; columns: Record<string, string>; indexes?: string[][] }> = {
   meta: {
@@ -145,6 +145,9 @@ export const TABLES: Record<string, { pk: string; columns: Record<string, string
       id: 'text',
       sessionId: 'text',
       nodeId: 'text',
+      blockId: 'text',
+      turnIndex: 'int',
+      sliceType: 'text',
       kind: 'text',
       role: 'text',
       title: 'text',
@@ -162,7 +165,40 @@ export const TABLES: Record<string, { pk: string; columns: Record<string, string
       vec: 'blob',
       updatedAt: 'int',
     },
-    indexes: [['sessionId'], ['nodeId'], ['kind'], ['isActive', 'sessionId'], ['vecModel']],
+    indexes: [['sessionId'], ['nodeId'], ['blockId'], ['kind'], ['isActive', 'sessionId'], ['vecModel']],
+  },
+  blocks: {
+    pk: 'id',
+    columns: {
+      id: 'text',
+      sessionId: 'text',
+      userNodeId: 'text',
+      assistantNodeId: 'text',
+      turnIndex: 'int',
+      isActive: 'bool',
+      hasDetails: 'bool',
+      detailSummary: 'text',
+      createdAt: 'int',
+      updatedAt: 'int',
+    },
+    indexes: [['sessionId'], ['userNodeId'], ['assistantNodeId'], ['isActive', 'sessionId']],
+  },
+  blockDetails: {
+    pk: 'id',
+    columns: {
+      id: 'text',
+      sessionId: 'text',
+      blockId: 'text',
+      nodeId: 'text',
+      kind: 'text',
+      toolName: 'text',
+      title: 'text',
+      filePath: 'text',
+      bytes: 'int',
+      sourceCreatedAt: 'int',
+      createdAt: 'int',
+    },
+    indexes: [['sessionId'], ['blockId'], ['nodeId']],
   },
   userProfileFacts: {
     pk: 'id',
@@ -171,6 +207,7 @@ export const TABLES: Record<string, { pk: string; columns: Record<string, string
       category: 'text',
       fact: 'text',
       sourceSessionId: 'text',
+      sourceBlockId: 'text',
       pinned: 'bool',
       confidence: 'real',
       vecModel: 'text',
@@ -181,7 +218,7 @@ export const TABLES: Record<string, { pk: string; columns: Record<string, string
       createdAt: 'int',
       updatedAt: 'int',
     },
-    indexes: [['category'], ['pinned'], ['sourceSessionId'], ['updatedAt']],
+    indexes: [['category'], ['pinned'], ['sourceSessionId'], ['sourceBlockId'], ['updatedAt']],
   },
 };
 

@@ -18,6 +18,8 @@ import { extractUiBrief, guiAgentModel, synthesizeSurfaceStream } from './gui-ag
 import { computeSessionContextBudget, normalizeUsage } from './token-budget.js';
 import { recordUsage } from './usage.js';
 import { activeCheckpointForPath, formatWorkingMemoryForPrompt, hasMemoryContent, toBudgetCheckpointHint } from './memory.js';
+import { rebindPendingUserDetails, saveBlockDetail } from './block-store.js';
+import { indexDetailMetaSlice } from './search-index.js';
 
 // 深度任务运行登记表: sessionId -> { startedAt, surfaceId?, actionId? }
 // 关键语义: 深度执行与客户端连接解耦——手机锁屏/断网只是观众离席,
@@ -143,17 +145,29 @@ export function buildDeepPrompt(session: SessionTree, userNode: ChatNode | null,
     }
   }
 
-  const recentLimit = hasStructured ? 4 : 8;
-  const charCap = hasStructured ? 800 : 400;
-  const recentLines = recentSource.slice(-recentLimit).map((n) => {
+  const recentLimit = hasStructured ? 6 : 10;
+  const charCap = hasStructured ? 1800 : 1200;
+  const SEED_TOTAL_CAP = 12_000;
+  const recentLines: string[] = [];
+  let seedChars = 0;
+  for (const n of recentSource.slice(-recentLimit)) {
     const who = n.role === 'user' ? '用户' : '助手';
-    const bodyText = String(n.content || '').replace(/\s+/g, ' ').slice(0, charCap);
+    const rawBody = String(n.content || '').replace(/\s+/g, ' ').trim();
+    let bodyText = rawBody;
+    if (rawBody.length > charCap) {
+      const headLen = Math.floor(charCap * 0.6);
+      const tailLen = Math.max(80, Math.floor(charCap * 0.35));
+      bodyText = `${rawBody.slice(0, headLen)} … ${rawBody.slice(-tailLen)}`;
+    }
     const fileNames = Array.isArray(n.files)
       ? (n.files as { name?: string }[]).map((f) => f?.name).filter(Boolean)
       : [];
     const suffix = fileNames.length ? `（附：${fileNames.slice(0, 4).join('、')}）` : '';
-    return `${who}: ${bodyText}${suffix}`;
-  });
+    const line = `${who}: ${bodyText}${suffix}`;
+    if (seedChars + line.length > SEED_TOTAL_CAP && recentLines.length > 0) break;
+    recentLines.push(line);
+    seedChars += line.length + 1;
+  }
   if (recentLines.length) {
     sections.push(
       hasStructured
@@ -747,6 +761,24 @@ export async function runDeepTurn({ session, userNode, prompt, rawUserPrompt, im
         : undefined,
     });
     setLeaf(sessionId, assistantNode?.id || userNode.id);
+    if (assistantNode) {
+      // 1. 将 t0 阶段挂在 userNode 上的深度文本附件等冷细节确定性重绑至新落盘的 assistant Block
+      try {
+        rebindPendingUserDetails(sessionId, userNode.id, assistantNode.id);
+      } catch { /* ignore */ }
+      // 2. 异步归档 Hermes 服务端本轮 MCP/Shell/Browser 工具原始输出到 Tier 3 冷库（+0ms 主回复延迟；无工具调用的纯问答轮跳过网络往返）
+      if (hermesIdForRun && (toolLog.length > 0 || browserPreview)) {
+        void archiveHermesTurnDetails({
+          sessionId,
+          sessionTitle: liveSession.title || session.title || '新对话',
+          hermesSessionId: hermesIdForRun,
+          blockId: assistantNode.id,
+          nodeId: assistantNode.id,
+          toolLog: toolLog.map((t) => ({ tool: t.tool, label: t.label, status: t.status, ms: t.ms })),
+          sourceCreatedAt: assistantNode.createdAt,
+        });
+      }
+    }
     if (deepUsage) {
       recordUsage({
         sessionId,
@@ -1315,7 +1347,12 @@ export function extractRecoveredReply(
   return { done: true, content, reasoning };
 }
 
-async function persistRecoveredAssistant(rec: InflightDeepRecord, content: string, reasoning: string): Promise<boolean> {
+async function persistRecoveredAssistant(
+  rec: InflightDeepRecord,
+  content: string,
+  reasoning: string,
+  fetchedMessages?: HermesStoredMessage[],
+): Promise<boolean> {
   const session = getSession(rec.sessionId);
   if (!session || (session.hermesGen || 0) !== rec.hermesGen || session.leafId !== rec.userNodeId) {
     return false;
@@ -1370,6 +1407,20 @@ async function persistRecoveredAssistant(rec: InflightDeepRecord, content: strin
     model: session.model,
   });
   setLeaf(rec.sessionId, assistantNode?.id || userNode.id);
+  if (assistantNode && fetchedMessages?.length) {
+    try {
+      archiveHermesMessagesToDetails({
+        sessionId: rec.sessionId,
+        sessionTitle: session.title || '新对话',
+        blockId: assistantNode.id,
+        nodeId: assistantNode.id,
+        messages: fetchedMessages,
+        sourceCreatedAt: assistantNode.createdAt,
+      });
+    } catch (err) {
+      console.warn(`[deep-recover] 归档恢复轮次工具细节跳过（${rec.sessionId}）：`, errorMessage(err));
+    }
+  }
 
   let surfaceHandled = false;
   let surfaceAttempted = parsed !== undefined || !!briefExtracted;
@@ -1472,7 +1523,7 @@ export function recoverOrphanDeepRuns(): number {
             miss404 = 0;
             const reply = extractRecoveredReply(fetched.messages, rec.startedAt);
             if (reply.done) {
-              const saved = await persistRecoveredAssistant(rec, reply.content, reply.reasoning);
+              const saved = await persistRecoveredAssistant(rec, reply.content, reply.reasoning, fetched.messages);
               if (saved) console.log(`[deep-recover] 已从 Hermes 补回会话 ${rec.sessionId} 的中断回答`);
               return;
             }
@@ -1489,5 +1540,137 @@ export function recoverOrphanDeepRuns(): number {
     })();
   }
   return started;
+}
+
+/**
+ * 将已拉回的 Hermes 消息数组中的本轮工具调用（MCP / Shell / Browser）归档至 Tier 3 冷库。
+ * 聊天主链路与崩溃恢复链路共用此实现，避免双份解析逻辑分叉。
+ */
+function archiveHermesMessagesToDetails(opts: {
+  sessionId: string;
+  sessionTitle: string;
+  blockId: string;
+  nodeId: string;
+  messages: HermesStoredMessage[];
+  toolLog?: Array<{ tool: string; label: string; status: string; ms?: number }>;
+  sourceCreatedAt: number;
+}): number {
+  if (!getSession(opts.sessionId)) return 0;
+  const archivedTitles: string[] = [];
+
+  if (opts.messages.length) {
+    // 截取本轮（最近一条 user 消息之后）产生的工具调用与工具原始输出
+    let lastUserIdx = -1;
+    for (let i = opts.messages.length - 1; i >= 0; i -= 1) {
+      if (opts.messages[i]?.role === 'user') {
+        lastUserIdx = i;
+        break;
+      }
+    }
+    const turnMsgs = lastUserIdx >= 0 ? opts.messages.slice(lastUserIdx + 1) : opts.messages.slice(-16);
+    const argsByCallId = new Map<string, { name: string; args: unknown }>();
+    for (const m of turnMsgs) {
+      const tcs = Array.isArray(m?.tool_calls) ? m.tool_calls : [];
+      for (const rawTc of tcs) {
+        if (!rawTc || typeof rawTc !== 'object') continue;
+        const tc = rawTc as Record<string, unknown>;
+        const fn = tc.function && typeof tc.function === 'object' ? (tc.function as Record<string, unknown>) : null;
+        const callId = String(tc.id || '').trim();
+        const name = String(fn?.name || tc.name || '').trim();
+        const args = fn?.arguments ?? tc.arguments ?? null;
+        if (callId) argsByCallId.set(callId, { name, args });
+      }
+    }
+
+    let toolSeq = 0;
+    for (const m of turnMsgs) {
+      if (m?.role !== 'tool') continue;
+      const output = String(m.content || '').trim();
+      if (!output) continue;
+      toolSeq += 1;
+      const callId = String(m.tool_call_id || '').trim();
+      const metaCall = callId ? argsByCallId.get(callId) : undefined;
+      const toolName = String(m.tool_name || metaCall?.name || 'tool').trim() || 'tool';
+      const isMcp = /^mcp[_:-]/i.test(toolName) || toolName.includes('__');
+      const preview = output.replace(/\s+/g, ' ').slice(0, 80);
+      const title = `${toolName}：${preview}`.slice(0, 140);
+      saveBlockDetail({
+        id: `dt-ht-${opts.blockId.slice(0, 12)}-${toolSeq}`,
+        sessionId: opts.sessionId,
+        blockId: opts.blockId,
+        nodeId: opts.nodeId,
+        kind: isMcp ? 'mcp_tool' : 'tool_call',
+        toolName,
+        title,
+        payload: {
+          toolName,
+          toolCallId: callId || null,
+          args: metaCall?.args ?? null,
+          output,
+        },
+        sourceCreatedAt: opts.sourceCreatedAt,
+      });
+      archivedTitles.push(`${toolName}(${preview.slice(0, 36)})`);
+      if (toolSeq >= 12) break;
+    }
+  }
+
+  if (!archivedTitles.length && opts.toolLog?.length) {
+    const summary = opts.toolLog.map((t) => `${t.tool}:${t.label}`).slice(0, 6).join('；');
+    saveBlockDetail({
+      id: `dt-tl-${opts.blockId.slice(0, 14)}`,
+      sessionId: opts.sessionId,
+      blockId: opts.blockId,
+      nodeId: opts.nodeId,
+      kind: 'tool_call',
+      toolName: opts.toolLog[0]?.tool || 'deep_tool',
+      title: summary.slice(0, 140) || '深度工具调用日志',
+      payload: { tools: opts.toolLog },
+      sourceCreatedAt: opts.sourceCreatedAt,
+    });
+    archivedTitles.push(summary.slice(0, 120));
+  }
+
+  if (archivedTitles.length && getSession(opts.sessionId)) {
+    indexDetailMetaSlice({
+      sessionId: opts.sessionId,
+      blockId: opts.blockId,
+      nodeId: opts.nodeId,
+      title: opts.sessionTitle,
+      sourceCreatedAt: opts.sourceCreatedAt,
+      content: `[深度工具回执] ${archivedTitles.join('；')}`,
+    });
+  }
+  return archivedTitles.length;
+}
+
+/**
+ * 异步归档 Hermes 深度轮次的 MCP / Shell / Browser 原始工具输出至 Tier 3 外部细节冷库。
+ * 绝不阻塞主对话完成，绝不将原始工具输出塞进 sessions 内存或 searchChunks 向量池（只落 1 条 ≤320 字回执切片）。
+ */
+async function archiveHermesTurnDetails(opts: {
+  sessionId: string;
+  sessionTitle: string;
+  hermesSessionId: string;
+  blockId: string;
+  nodeId: string;
+  toolLog: Array<{ tool: string; label: string; status: string; ms?: number }>;
+  sourceCreatedAt: number;
+}): Promise<void> {
+  try {
+    if (!getSession(opts.sessionId)) return;
+    const fetched = await fetchHermesMessages(opts.hermesSessionId, 40);
+    archiveHermesMessagesToDetails({
+      sessionId: opts.sessionId,
+      sessionTitle: opts.sessionTitle,
+      blockId: opts.blockId,
+      nodeId: opts.nodeId,
+      messages: fetched.ok ? fetched.messages : [],
+      toolLog: opts.toolLog,
+      sourceCreatedAt: opts.sourceCreatedAt,
+    });
+  } catch (err) {
+    console.warn(`[block-store] Hermes 工具细节归档跳过（${opts.sessionId}）：`, errorMessage(err));
+  }
 }
 

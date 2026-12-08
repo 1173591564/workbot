@@ -29,6 +29,20 @@ import type { Surface, SurfaceAction } from './types.js';
 /** 库里那一份工作台：比对外形状多动作历史与版本轨迹 */
 export type StoredSurface = Surface & { hermesGen?: number | null; actions: SurfaceAction[]; history: object[] };
 
+export type SurfaceChangeEvent =
+  | { type: 'surface_upsert'; surface: StoredSurface }
+  | { type: 'session_removed'; sessionId: string };
+
+const surfaceChangeHooks: Array<(evt: SurfaceChangeEvent) => void> = [];
+export function onSurfaceChange(fn: (evt: SurfaceChangeEvent) => void): void {
+  surfaceChangeHooks.push(fn);
+}
+function emitSurfaceChange(evt: SurfaceChangeEvent): void {
+  for (const fn of surfaceChangeHooks) {
+    try { fn(evt); } catch { /* 索引同步尽力而为 */ }
+  }
+}
+
 const REVISIONS_KEPT = 50;
 const ACTION_STATES = new Set(['queued', 'running', 'done', 'failed', 'unverified']);
 
@@ -95,6 +109,7 @@ export class SurfaceStore {
   #save(surface: StoredSurface): void {
     surface.updatedAt = nowIso();
     putSurface(getDb(), surface);
+    emitSurfaceChange({ type: 'surface_upsert', surface });
   }
 
   #must(id: string): StoredSurface {
@@ -343,6 +358,7 @@ export class SurfaceStore {
       db.delete('surfaceHistory', { surfaceId: s.id });
       db.delete('surfaces', { id: s.id });
     }
+    emitSurfaceChange({ type: 'session_removed', sessionId });
   }
 
   /** 写入会话导出文件时附带工作台（含动作历史），导入时恢复 */
