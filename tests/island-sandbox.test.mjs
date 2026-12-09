@@ -35,7 +35,7 @@ const surfaceWith = (code) => ({
   data: { secret: '用户简历里的手机号 13800000000' },
 });
 
-test('island sandbox: 外泄通道全封，越权访问被浏览器拒绝，影子参数可绕过但不额外给权限', { skip, timeout: 90_000 }, async (t) => {
+test('island sandbox: 常规外泄通道(fetch/ws/img/form)被 CSP 封住，越权访问被浏览器拒绝，影子参数可绕过但不额外给权限', { skip, timeout: 90_000 }, async (t) => {
   // 攻击者服务器：只要有任何一条请求到达就算失败
   const hits = [];
   const attacker = http.createServer((req, res) => {

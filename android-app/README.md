@@ -1,4 +1,4 @@
-# DeepSeek 助手 · Android 客户端
+# Workbot · Android 客户端
 
 一个**很薄的 WebView 壳**：里面装的是 `../public/` 那套前端（部署在 `https://shixizhi.asia`），
 壳只负责三件事——承载页面、提供原生能力（状态栏/键盘/文件选择/剪贴板/外链）、把返回键和
@@ -110,7 +110,7 @@ android-app/
 
 ### 改完前端要做的三件事
 
-1. `npx tsc && npm run build`，把 `public/*.js` 部署上去；
+1. `npm run build`（自动编译子模块与前后端 TS），将 `public/*.js` 部署上去；
 2. 跑 `PLAYWRIGHT_MODULE=… node --test tests/android-shell.test.mjs`（移动视口 + 模拟桥）；
 3. 手动过一遍：切主题看状态栏、开工作台面板按返回键、退后台再回来。
 
@@ -169,8 +169,7 @@ android-app/
 2. **弱版本协商**：页面已通过 `getVersionName()` 与 `/api/health` 并列展示壳/服务端版本便于排查，但未做强制升级拦截；新增桥方法时请保持旧壳兼容（页面侧一律 `try/catch` + 可选链）。
 3. **`usesCleartextTraffic="true"` 还在**（历史遗留，旧迁移地址是 `http://`）。现在全链路 https，
    只在需要连内网调试地址（`10.47.0.1` / `10.0.2.2`）时才需要它。
-4. **前端缓存版本号依赖文件 mtime**：如果把 `public/` 同步到服务器时保留旧 mtime（`rsync -a` 除外的方式），
-   `?v=` 不会变，手机会继续用缓存。部署后建议 `curl -s https://…/app.js | head -1` 看一眼。
+4. **前端缓存版本号依赖文件 mtime**：推荐直接使用 `npm run deploy`（`scripts/deploy.mjs`）发布；若手工同步 `public/` 时保留了旧 mtime，`?v=` 不会变，手机会继续用缓存。部署后建议 `curl -s https://…/app.js | head -1` 看一眼。
 5. **release 用 debug 签名**：只能自己装，不能上架、不能覆盖不同机器构建的同包名应用。
 6. **没有离线能力**：服务器不可达时只有错误页 + 自动重试（主框架失败退避重试 6 次）。
 

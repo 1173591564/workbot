@@ -137,6 +137,10 @@ MEMORY_READ_BLOCK_SCHEMA = _schema(
             "enum": ["all", "user", "assistant"],
             "description": "读取范围：all（完整 Q↔A，默认）、user（仅用户提问）、assistant（仅助手回复）。",
         },
+        "match": {
+            "type": "string",
+            "description": "可选：对原件 100% 全文精确核验关键词（大小写不敏感，支持用 | 分隔多词）；命中返回行上下文，0 命中明确证明全文不存在。",
+        },
         "includeNeighbors": {
             "type": "boolean",
             "description": "是否顺带返回同会话上一轮/下一轮 Block 的简短预览与 blockId（默认 false）。",
@@ -147,10 +151,10 @@ MEMORY_READ_BLOCK_SCHEMA = _schema(
 
 MEMORY_READ_DETAIL_SCHEMA = _schema(
     "memory_read_detail",
-    "按 detailId 无损分页读取某轮历史问答挂载的 Tier 3 外部细节冷快照"
+    "按 detailId 无损分页或全文核验读取某轮历史问答挂载的 Tier 3 外部细节冷快照"
     "（MCP/工具原始返回、历史长附件、联网搜索来源或工作台数据）。"
     "仅当上下文提示 detailId=... 且你需要核对原始外部数据时调用；"
-    "若返回 hasMore=true，继续传 offset=nextOffset 翻页续读。",
+    "传 match 可对 100% 原件全文一次性核验关键词是否存在；若分页返回 hasMore=true，继续传 offset=nextOffset 续读。",
     {
         "detailId": {
             "type": "string",
@@ -169,10 +173,51 @@ MEMORY_READ_DETAIL_SCHEMA = _schema(
         },
         "focus": {
             "type": "string",
-            "description": "可选关注关键词（仅在未传 offset 时用于居中定位关键片段）。",
+            "description": "可选关注关键词（仅在未传 offset/match 时用于居中定位关键片段）。",
+        },
+        "match": {
+            "type": "string",
+            "description": "可选：对冷快照 100% 原文按行精确核验关键词（支持 | 分隔多词）；返回全部命中数与上下文，0 命中即严格证明原件不存在。",
         },
     },
     required=["detailId"],
+)
+
+MEMORY_LIST_SESSION_BLOCKS_SCHEMA = _schema(
+    "memory_list_session_blocks",
+    "按 sessionId 列出该历史会话活跃路径上的全部问答 Block 轻量目录（含 blockId、简短预览及挂载的 detailId 列表）。"
+    "当证据链接给出了 sessionId 且需要查看同会话其他轮次或冷细节指针时调用。",
+    {
+        "sessionId": {
+            "type": "string",
+            "description": "证据链接给出的 sessionId（必填）。",
+        },
+    },
+    required=["sessionId"],
+)
+
+MEMORY_SEARCH_DETAILS_SCHEMA = _schema(
+    "memory_search_details",
+    "按关键词直接全库检索全部已归档的 Tier 3 外部细节冷快照（工具输出、网页快照状态变化、长附件、工作台数据）。"
+    "状态变化（新展开菜单/弹窗/值翻转）权重最高；当流前召回遗漏目标页面/冷箱或需全库排查某控件/报错时调用，随后用 memory_read_detail 精读核验。",
+    {
+        "query": {
+            "type": "string",
+            "description": "聚焦实体的搜索关键词（如控件名、报错短语、附件词，必填）。",
+        },
+        "kind": {
+            "type": "string",
+            "enum": ["web_search", "tool_call", "mcp_tool", "attachment", "surface", "reasoning"],
+            "description": "可选：限定细节类型过滤。",
+        },
+        "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 15,
+            "description": "最多返回命中条数（默认 8，上限 15）。",
+        },
+    },
+    required=["query"],
 )
 
 
@@ -195,6 +240,9 @@ def handle_read_block(args: Dict[str, Any], **_kw: Any) -> str:
     part = str(args.get("part") or "all").strip().lower()
     if part in ("all", "user", "assistant"):
         params["part"] = part
+    match = str(args.get("match") or "").strip()
+    if match:
+        params["match"] = match[:160]
     if args.get("includeNeighbors") is True:
         params["neighbors"] = "1"
 
@@ -221,8 +269,39 @@ def handle_read_detail(args: Dict[str, Any], **_kw: Any) -> str:
     focus = str(args.get("focus") or "").strip()
     if focus:
         params["focus"] = focus[:160]
+    match = str(args.get("match") or "").strip()
+    if match:
+        params["match"] = match[:160]
 
     data = _http_get_json(f"/api/memory/details/{detail_id}", params)
+    return _json_dumps(data)
+
+
+def handle_list_session_blocks(args: Dict[str, Any], **_kw: Any) -> str:
+    session_id = str(args.get("sessionId") or "").strip()
+    if not session_id or not _SAFE_ID_RE.match(session_id):
+        return _err("无效的 sessionId（仅允许字母、数字、下划线与连字符）")
+
+    data = _http_get_json(f"/api/memory/sessions/{session_id}/blocks", {})
+    return _json_dumps(data)
+
+
+def handle_search_details(args: Dict[str, Any], **_kw: Any) -> str:
+    query = str(args.get("query") or "").strip()
+    if not query:
+        return _err("无效的 query：请提供非空搜索关键词")
+
+    params: Dict[str, Any] = {"q": query[:160]}
+    kind = str(args.get("kind") or "").strip()
+    if kind in ("web_search", "tool_call", "mcp_tool", "attachment", "surface", "reasoning"):
+        params["kind"] = kind
+    if args.get("limit") is not None:
+        try:
+            params["limit"] = max(1, min(15, int(args["limit"])))
+        except (TypeError, ValueError):
+            params["limit"] = 8
+
+    data = _http_get_json("/api/memory/details/search", params)
     return _json_dumps(data)
 
 
@@ -243,4 +322,20 @@ def register(ctx: Any) -> None:
         handler=handle_read_detail,
         check_fn=_check_available,
         emoji="🔎",
+    )
+    ctx.register_tool(
+        name="memory_list_session_blocks",
+        toolset="workbot_memory",
+        schema=MEMORY_LIST_SESSION_BLOCKS_SCHEMA,
+        handler=handle_list_session_blocks,
+        check_fn=_check_available,
+        emoji="🗂️",
+    )
+    ctx.register_tool(
+        name="memory_search_details",
+        toolset="workbot_memory",
+        schema=MEMORY_SEARCH_DETAILS_SCHEMA,
+        handler=handle_search_details,
+        check_fn=_check_available,
+        emoji="🔦",
     )

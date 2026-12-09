@@ -23,8 +23,11 @@ try {
 }
 const skip = chromium ? false : '需要 Playwright（设置 PLAYWRIGHT_MODULE 指向 node_modules/playwright）';
 
-const search = (bot, q) => fetch(`${bot.base}/api/sessions?q=${encodeURIComponent(q)}`, { headers: bot.headers })
-  .then((res) => res.json());
+const search = async (bot, q) => {
+  const res = await fetch(`${bot.base}/api/sessions?q=${encodeURIComponent(q)}`, { headers: bot.headers });
+  assert.equal(res.status, 200, `搜索接口应返回 200，实际 ${res.status}`);
+  return res.json();
+};
 
 /**
  * 起一个只回纯文本的假 hermes。每轮回答都带自己的序号（回答 0 / 回答 1…），
@@ -32,7 +35,7 @@ const search = (bot, q) => fetch(`${bot.base}/api/sessions?q=${encodeURIComponen
  */
 async function setup(t, lines = null) {
   const hermes = await startFakeHermes(t, async (entry, i, res) => {
-    const text = lines?.[i] ?? `回答 ${i}：这里有独一无二的关键词 橙色海豚 和别的内容。`;
+    const text = lines?.[i] ?? `回答 ${i}：这里有独一无二的关键词 橙色海豚 AlphaBeta 和别的内容。`;
     streamText(res, text);
   });
   const bot = await startChatbot(t, { hermesUrl: hermes.url });
@@ -72,11 +75,12 @@ test('会话搜索：标题与正文都能命中，正文带上下文片段', { 
   const none = await search(bot, '绿色企鹅');
   assert.deepEqual(none.sessions, []);
 
-  // 大小写不敏感 + 超长查询不炸
-  const upper = await search(bot, '橙色海豚'.toUpperCase());
+  // 大小写不敏感（拉丁字母）+ 超长查询不炸
+  const lower = await search(bot, 'alphabeta');
+  assert.equal(lower.sessions.length, 2);
+  const upper = await search(bot, 'ALPHABETA');
   assert.equal(upper.sessions.length, 2);
   const long = await search(bot, 'x'.repeat(5000));
-  assert.deepEqual(long.ok ?? true, true);
   assert.deepEqual(long.sessions, []);
 });
 
@@ -89,7 +93,7 @@ test('会话搜索：只搜当前分支，别的分支上的内容不出来', { 
 
   // 回到这条提问开一个分支，问点别的
   const rewind = await bot.rewind(sessionId, userNodeId);
-  assert.equal(rewind.status ?? 200, 200);
+  assert.equal(rewind.status, 200);
   await sseEvents(await bot.chat({ sessionId, message: '换个问法', deep: true }));
 
   const current = await bot.session(sessionId);

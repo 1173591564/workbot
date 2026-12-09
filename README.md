@@ -75,14 +75,17 @@ flowchart LR
 - **默认安全边界**：默认按 `Script.reads ∪ edits` 最小路径切片下发数据，脚本自触发动作需经用户确认条点选「允许执行」后转发（设计详见 [docs/architecture/WORKBENCH-SANDBOX.md](docs/architecture/WORKBENCH-SANDBOX.md)）；设置 `WORKBENCH=0` 可整体降级为一次性 `html-form`。
 - **移动端与无障碍打磨**：小屏与横屏自适应断点、单行横向滑动工具胶囊（动态双侧渐隐）、工作台/记忆抽屉软键盘避让、纸墨自研轻确认弹窗与 `/` 斜杠快捷指令浮层，以及动作锁释放后的控件/选项焦点自动还原。
 
-### 4. 长期记忆、SQLite 混合检索与 Token 治理（[docs/features/MEMORY-RAG.md](docs/features/MEMORY-RAG.md)）
-- **Token 用量账本与 1M 上下文水位计**（`lib/usage.ts`、`lib/token-budget.ts`）：全通道采集快速、深度、工作台编译、动作与压缩消耗，精确统计 DeepSeek 前缀缓存命中率与参考费用；底栏常驻上下文水位条，点击展开「Token 用量与上下文」统计面板。
-- **结构化工作记忆与非破坏性压缩**（`lib/memory.ts`、`lib/memory-compactor.ts`）：将较早历史提炼为 7 维结构化状态（目标 / 约束 / 事实 / 排除项 / 待决 / 脉络 / 用户置顶永久指令），原消息完整保留；右侧面板「工作记忆」支持随时增删改与一键压缩（含 `/compact` 指令），默认 256K 自动压缩（设置页可切 `128K / 256K / 512K / 关闭`）。
-- **SQLite FTS5 + Int8 向量池 + 可选 Reranker 混合检索**（`lib/tokenizer.ts`、`lib/search.ts`、`lib/vector-slab.ts`、`lib/reranker.ts`）：两阶段 CJK Bigram+Unigram+ASCII 分词与 Markdown 章节感知分块（单消息支持 128 块 ≈ 6 万字）驱动 SQLite FTS5（File 引擎同构内存 BM25）；可选接入 OpenAI 兼容 Embedding（对称 Int8 常驻连续内存池 + 无锁 `allowedSessionIds` 作用域过滤，10 万篇 `DuRetrieval` FTS5 p50 `54ms` / Hybrid `R@5 93.9%` / `R@10 96.1%`）与可选 Cross-Encoder Reranker（侧栏搜索 + 跨会话 RAG 共用精排，同域名留空自动复用 Embedding Key）。
-- **Retrieval v3.2 跨会话记忆三层架构与双公榜实证**（`lib/rag-recall.ts`、`lib/user-profile.ts`、`lib/agentic-recall.ts`、`scripts/eval-memory-rag.mjs`、`scripts/eval-public-bench.mjs`）：
-  - **独立长期用户画像**（`userProfileFacts`）：仅读用户发言异步提炼并增量覆写，支持置顶零篡改保护，独立 Int8 检索不混入聊天大池；
-  - **高保真 Stage 0 召回 + 信号驱动 Stage 2 Agentic Recall**：从会话树直取完整命中消息与跨节点问答对（`user ↔ assistant`），采用「首条 `0.20` 严格锚点 + 次级互补放行」、相对时间窗解析与日期窗兜底列举；复杂盘点/多跳/信号存疑时自动启动流前多步检索子代理并推送透明 `recall_trace`；
-  - **全量公榜实测**：ICLR 2025 `LongMemEval_S` 全 500 题（100% 真实生产路由，`deepseek-flash`）非思考端到端达 **`85.6%`**（盲测 465 题 `86.5%`）、高强度思考（`high`）达 **`88.2%`**（盲测 465 题 **`89.0%`**，诚实拒答 `96.7%`）。
+### 4. 长期记忆、四层检索与 Token 治理（[docs/features/MEMORY-RAG.md](docs/features/MEMORY-RAG.md)）
+- **Token 用量账本与 1M 上下文水位计**（`lib/usage.ts`、`lib/token-budget.ts`）：全通道采集快速、深度、工作台编译、动作、画像与召回消耗，精确统计 DeepSeek 前缀缓存命中率与参考费用；底栏常驻上下文水位条，点击展开「Token 用量与上下文」统计面板。
+- **独立零依赖四层记忆引擎（Retrieval v4 · `packages/memory-manage`）**：核心记忆引擎已抽离为独立子模块（`packages/memory-manage`，经 `lib/memory-bridge.ts` 注入 `MemoryHost` 与 Workbot 共享 ORM 事务与会话树）：
+  - **L0 结构化工作记忆**（`lib/memory.ts`、`lib/memory-compactor.ts`）：7 维结构（目标 / 约束 / 事实 / 排除项 / 待决 / 脉络 / 置顶永久指令），非破坏性压缩（默认 256K 自动压缩，支持 `/compact` 与手动编辑）；
+  - **L1 独立长期用户画像**（`lib/user-profile.ts`）：仅读用户发言异步提炼并增量覆写，置顶零篡改保护，独立 Int8 检索并沿 `sourceBlockId` 无损下钻 L2 原话；
+  - **L2 确定性 `Block(Q↔A)` + L3 外部冷细节储藏室**（`lib/block-store.ts`，ORM v6）：每轮问答形成确定性 Block，重生成 A1/A2 独立不碰撞；联网来源、长附件、工作台终态与 MCP/深度工具原始返回物理隔离落盘至 `data/details/`，同步建纯 SQLite FTS5 倒排 `detail_fts`（零向量池污染），总目录仅留 `≤320` 字回执；
+  - **默认开启跨会话召回 + 只读核验逃生口**（`lib/rag-recall.ts`、`lib/agentic-recall.ts`、`lib/http-search.ts`、`plugins/workbot-memory/__init__.py`）：常规问句走 Stage 0（FTS5 + 常驻 Int8 向量池 + 可选 Cross-Encoder Reranker），盘点/多跳/弱信号自动升级 Stage 2 纯图书管理员（4 工具 + 择优早停）；超长块与冷箱提供 `/api/memory/*` 分页/`match` 全文核验逃生 API 及 Hermes 插件。
+- **全量公榜实证**（详见 [packages/memory-manage/docs/EXPERIMENTS.md](packages/memory-manage/docs/EXPERIMENTS.md)）：
+  - `DuRetrieval` 100k（10 万篇中文）：v4 零重算全量复测 FTS5 p50 `58.7 ms`，Hybrid Int8 `R@1 80.0%` / `R@5 93.9%` / `R@10 96.2%` / `NDCG@10 0.781`（+Rerank Hold-out `R@10 98.0%`）；
+  - `LongMemEval_S` 全 500 题（61.5 万块）：v4 7 类宏平均 **`90.4%`**（全量 `87.0%`，偏好 `96.7%`，拒答 `96.7%`）；
+  - `LongMemEval-V2` 全 422 题：Small **`73.70%`**（Hold-Out `74.09%`，LAFS `+10.96`）、Medium 500 轨迹 **`68.48%`**（Hold-Out `69.17%`，LAFS `+10.03`，`¥0.036/题`）。
 
 ### 5. 多端同步、持久化与可观测性
 - **统一鉴权**：全部 `/api/*` 接口校验 `Authorization: Bearer <token>`（优先读取 `AUTH_TOKEN`，否则首次启动生成至 `data/auth-token`）。
@@ -168,6 +171,8 @@ npm run selfcheck
 | `ORM_ENGINE` | 自动探测 | 设为 `file` 强制使用 JSON 多表引擎（用于兜底回归验证） |
 | `AUTO_COMPACT` / `AUTO_COMPACT_THRESHOLD` | `开启` / `256000` | 长对话自动记忆压缩开关与阈值（支持设置页切换 `128K / 256K / 512K / 关闭`） |
 | `EMBEDDING_BASE_URL` / `EMBEDDING_API_KEY` / `EMBEDDING_MODEL` | 空（零配置 FTS5） | 可选 OpenAI 兼容 Embedding 服务（如硅基流动 `BAAI/bge-m3`、通义、本机 Ollama） |
+| `RERANK_BASE_URL` / `RERANK_API_KEY` / `RERANK_MODEL` | 空（未启用精排） | 可选 Cross-Encoder Reranker（与 Embedding 同源留空 Key 时自动复用） |
+| `PROFILE_AUTO_EXTRACT` / `AGENTIC_RECALL` | 均默认开启（`!== '0'`） | 跨会话用户画像后台自动提炼开关 / 流前多步图书管理员检索开关 |
 
 ---
 
@@ -190,7 +195,9 @@ npm run selfcheck
 | `GET` / `PUT` | `/api/sessions/:id/memory` | 读取或手动编辑会话结构化工作记忆 |
 | `POST` | `/api/sessions/:id/compact` | 手动触发非破坏性记忆压缩（可选 `focus` 聚焦重点） |
 | `GET` | `/api/usage/stats` | 查询今日 / 7 天 / 30 天 / 全部 Token 消耗、缓存命中率与分通道趋势 |
-| `GET` / `POST` | `/api/search` · `/api/search/status` · `/api/search/reindex` · `/api/test-embedding` | 混合语义检索、索引状态查询、强制重建与 Embedding 连通测试 |
+| `GET` / `POST` | `/api/search` · `/api/search/status` · `/api/search/reindex` · `/api/test-embedding` · `/api/test-rerank` | 混合语义检索、索引状态查询、强制重建、Embedding 与 Reranker 连通测试 |
+| `GET` / `POST` / `PATCH` / `DELETE` | `/api/profile` · `/api/profile/:id` · `/api/profile/extract` | 长期用户画像卡片增删改/置顶与近期会话批量提炼 |
+| `GET` | `/api/memory/blocks/:id` · `/api/memory/details/search` · `/api/memory/details/:id` · `/api/memory/sessions/:id/blocks` | 只读记忆核验逃生口：按 `blockId`/`detailId` 无损分页或 `match` 100% 全文核验、`detail_fts` 冷箱反查与会话 Block 目录 |
 | `GET` | `/api/export` | 全量导出会话树与工作台数据 |
 | `POST` | `/api/import` | 事务导入全量备份（上限 30 MB，含树完整性校验与孤儿工作台过滤） |
 | `POST` | `/api/chat` | SSE 流式对话（支持 `parentId` / `regenFrom` / `files[]` / `deep`） |
@@ -223,7 +230,7 @@ npm run selfcheck
 
 | 命令 | 说明 |
 |---|---|
-| `npm run build` | 编译全部 TypeScript 源码为运行时 JS |
+| `npm run build` | 先执行 `npm run build:memory` 编译 `packages/memory-manage` 子模块，再编译全仓 TypeScript 为运行时 JS |
 | `npm run dev` | 监听文件改动并增量编译 |
 | `npm run typecheck` | 纯类型检查（零错误门禁） |
 | `npm run check` | 依次执行 CSS 体检、文档引用体检（`scripts/check-roadmap.mjs`）与严格度棘轮（`scripts/check-strict.mjs`） |
@@ -264,16 +271,28 @@ lib/
   hermes.ts                   Hermes Agent 深度任务桥接客户端
   sessions.ts                 会话树、分支导航、图文消息编译与深度回退播种
   session-lock.ts             快速通道会话级并发锁与泄漏兜底
+  gui-agent.ts                Generative UI v2 流式 GUI Synthesizer 子代理
+  surface-compiler.ts         NDJSON 增量编译状态机与流式围栏分流
   surfaces.ts / workbench.ts  工作台状态机、排队调度、重启恢复与 SSE 推送
   surface-hints.ts            html-form 与 surface 协议系统提示词与安全开关
+  memory-bridge.ts            Workbot ↔ packages/memory-manage 宿主桥接层
+  block-store.ts / memory.ts / memory-compactor.ts / user-profile.ts
+  tokenizer.ts / embeddings.ts / reranker.ts / vector-slab.ts
+  search-index.ts / search.ts / rag-recall.ts / agentic-recall.ts
+  token-budget.ts / usage.ts  1M 上下文水位计与全通道 Token 用量账本
   http-routes.ts              总路由、Bearer 鉴权、X-Request-Id 与统一异常处理
   http-chat.ts                双通道对话流式处理与失效 file_id 重试兜底
   http-files.ts               /api/files 上传转发代理
   http-sessions.ts            会话 CRUD、搜索、分支切换、深度回退、导出与导入
   http-surfaces.ts            工作台快照查询与动作执行接口
+  http-search.ts / http-usage.ts 混合检索、画像、/api/memory/* 逃生口与用量接口
   http-util.ts                请求体解析与带 mtime 缓存指纹的静态资源服务
   errors.ts / types.ts        错误提取工具与前后端 SSE/领域联合类型契约
-  orm/                        单进程多表 ORM（SQLite / JSON 文件双引擎与迁移器）
+  orm/                        单进程多表 ORM（SQLite / JSON 文件双引擎与 Migration v1–v6）
+packages/
+  memory-manage/              独立零依赖四层记忆引擎子模块（mvp-3）与 LME-V2 评测套件
+plugins/
+  workbot-memory/             Hermes 深度主模型只读记忆核验逃生插件（Python）
 public/
   index.html / style.css / Temml-Local.css / temml.js
   app.ts                      应用初始化、设置管理、搜索、分支与会话切换
@@ -289,7 +308,7 @@ public/
 android-app/                  Android WebView 原生壳工程
   app/src/main/assets/www/migrate.html      旧版离线记录一次性迁移与跳转入口
   app/src/main/java/com/arena/deepseekchat/ MainActivity / NativeBridge / FileUtils
-docs/                         README.md（导航）· architecture/ · features/ · plans/ · archive/
+docs/                         README.md（导航）· architecture/ · features/ · archive/
 scripts/                      selfcheck、质量门禁、安卓自动化验证与 Windows 启动脚本
 tests/                        单元测试、HTTP 契约测试、Mock 服务与 Playwright E2E 回归
 ```
@@ -337,6 +356,6 @@ Android 端采用**统一托管前端**架构：安装后首次进入先经 `and
 | **架构与安全** | [docs/architecture/WORKBENCH-SANDBOX.md](docs/architecture/WORKBENCH-SANDBOX.md) | 工作台脚本岛安全边界评估与收口（A/B/C 已落地，D 长期） |
 | **架构与安全** | [docs/architecture/SESSION-CONCURRENCY.md](docs/architecture/SESSION-CONCURRENCY.md) | 快速通道会话级并发互斥锁的取舍与多实例扩展说明 |
 | **核心特性** | [docs/features/GENUI-V2.md](docs/features/GENUI-V2.md) | Generative UI v2 双 Agent 编译架构、流式构建轨迹与 Mini UI-Tau 基准 |
-| **核心特性** | [docs/features/MEMORY-RAG.md](docs/features/MEMORY-RAG.md) | SQLite FTS5 + Embedding + RRF 混合检索、结构化工作记忆与 Token 治理 |
-| **待落地计划** | [docs/plans/RETRIEVAL-V2.md](docs/plans/RETRIEVAL-V2.md) | Retrieval v2（大规模多会话、Int8 向量池、Cross-Encoder Reranker 与压力评测集） |
+| **核心特性** | [docs/features/MEMORY-RAG.md](docs/features/MEMORY-RAG.md) | 长期记忆与 Token 治理：ORM v6、Retrieval v1→v4、`/api/memory/*` 逃生口与 Hermes 插件 |
+| **独立记忆引擎** | [packages/memory-manage/README.md](packages/memory-manage/README.md) · [EXPERIMENTS.md](packages/memory-manage/docs/EXPERIMENTS.md) | 零依赖四层记忆引擎子模块（`mvp-3`）架构规范与全量公榜实验账本 |
 | **客户端 / CI** | [android-app/README.md](android-app/README.md) · [.github/workflows/README.md](.github/workflows/README.md) | Android WebView 壳桥接契约与构建指南 · GitHub Actions CI 说明 |

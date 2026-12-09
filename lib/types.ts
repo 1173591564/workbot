@@ -197,7 +197,7 @@ export interface ProfileRecallItem {
 
 export interface RecallTraceStep {
   round: number;
-  tool: 'search_history' | 'read_session' | 'read_detail';
+  tool: 'search_history' | 'read_session' | 'read_detail' | 'search_details';
   query?: string;
   dateFrom?: string;
   dateTo?: string;

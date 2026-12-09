@@ -118,6 +118,9 @@ test('展开面板：键盘抬起后面板跟着收，焦点字段仍在可见�
 
 test('展开面板：出口按钮够大、有可读标签，点一下回到聊天', { skip, timeout: 90_000 }, async (t) => {
   const { page, errors } = await open(t);
+  const iconStates = () => page.evaluate(() => [...document.querySelectorAll('.surface-expand .s-ico')].map((el) => el.hidden));
+  assert.deepEqual(await iconStates(), [false, true], '收起态应显示展开图标、隐藏收回图标');
+
   await page.click('.surface-expand');
   await page.waitForSelector('.surface.is-expanded');
 
@@ -129,15 +132,12 @@ test('展开面板：出口按钮够大、有可读标签，点一下回到聊�
   assert.ok(btn.w >= 38 && btn.h >= 38, `触屏上出口按钮至少 38px，实际 ${btn.w}×${btn.h}`);
   assert.match(btn.label || '', /回到聊天/, `标签要说明去处，实际「${btn.label}」`);
   assert.equal(btn.expanded, 'true');
-  // 展开态图标要换成「收回」，不是继续显示四角箭头
-  // 两个图标都在 DOM 里靠 hidden 切换（换节点会引发「点了收起又自己弹开」，见实现注释）
-  assert.equal(await page.evaluate(() => {
-    const shown = document.querySelector('.surface-expand .s-ico:not([hidden])');
-    return shown.querySelector('path').getAttribute('d').startsWith('M4 9h16');
-  }), true, '展开时按钮图标应为收回样式');
+  // 展开态图标靠 hidden 切换到第二个（避免 replaceChildren 导致点击冒泡失焦）
+  assert.deepEqual(await iconStates(), [true, false], '展开态应隐藏展开图标、显示收回图标');
 
   await page.click('.surface-expand');
   await page.waitForSelector('.surface:not(.is-expanded)');
+  assert.deepEqual(await iconStates(), [false, true], '收回后图标应切回展开态');
   const collapsed = await page.evaluate(() => document.querySelector('.surface-expand').getAttribute('aria-label'));
   assert.match(collapsed || '', /展开/);
   assert.deepEqual(errors, []);

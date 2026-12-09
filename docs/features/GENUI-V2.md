@@ -1,4 +1,4 @@
-# Workbot Generative UI v2：双 Agent 编译架构与路线图
+# Workbot Generative UI v2：双 Agent 编译架构与实测基准
 
 > **定位**：把 Workbot 从「单 Agent 回复末尾贴静态 JSON 围栏」演进为 **Data-Aware Dual-Agent Generative UI Runtime**——调研与画界面解耦、80%+ 交互零脚本实时计算、前端随流式编译逐块生长（Live Build Trace + Progressive Canvas）。
 

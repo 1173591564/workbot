@@ -16,7 +16,20 @@
 
 ---
 
-## 分类技术文档（`docs/`）
+## 独立记忆引擎子模块文档（`packages/memory-manage/`）
+
+Workbot 的四层长期记忆内核已抽离为独立零依赖子模块 `packages/memory-manage`（`mvp-3`），通过 `lib/memory-bridge.ts` 接入：
+
+| 文档 | 定位 |
+| --- | --- |
+| [packages/memory-manage/README.md](../packages/memory-manage/README.md) | 四层长期记忆引擎总览、双索引（`searchChunks` + `detail_fts`）架构图与全公榜成绩单 |
+| [packages/memory-manage/docs/ARCHITECTURE.md](../packages/memory-manage/docs/ARCHITECTURE.md) | 19 个核心模块地图、L0–L3 数据模型、`detail_fts`、只读核验逃生口与多实例/宿主契约 |
+| [packages/memory-manage/docs/EXPERIMENTS.md](../packages/memory-manage/docs/EXPERIMENTS.md) | 完整工程实验账本（`DuRetrieval 100k`、`LongMemEval_S 500q`、`LongMemEval-V2` Small/Medium Full-422） |
+| [packages/memory-manage/benchmarks/lme-v2/README.md](../packages/memory-manage/benchmarks/lme-v2/README.md) | LongMemEval-V2（`small` / `medium`）复现指南与 `git_a11y_v2` 管线 |
+
+---
+
+## Workbot 分类技术文档（`docs/`）
 
 ### 1. 底层架构、并发与安全（`docs/architecture/`）
 | 文档 | 说明 | 状态 |
@@ -25,21 +38,16 @@
 | [SESSION-CONCURRENCY.md](architecture/SESSION-CONCURRENCY.md) | 快速通道会话级互斥锁（`lib/session-lock.ts`）设计取舍、契约与多实例扩展说明 | ✅ 现行 |
 | [WORKBENCH-SANDBOX.md](architecture/WORKBENCH-SANDBOX.md) | 工作台脚本岛安全边界评估与收口（方案 A 确认条、B 最小下发、C 特征测试已落地；D 独立源/票据长期可选） | ✅ 现行 |
 
-### 2. 核心子系统与实测基准（`docs/features/`）
+### 2. 核心子系统与集成说明（`docs/features/`）
 | 文档 | 说明 | 状态 |
 | --- | --- | --- |
 | [GENUI-V2.md](features/GENUI-V2.md) | Generative UI v2 双 Agent 编译架构、Zero-Script Reactive DAG、流式构建轨迹与 Mini UI-Tau 基准 | ✅ 现行 |
-| [MEMORY-RAG.md](features/MEMORY-RAG.md) | 长期记忆、Token 治理与 Retrieval v1–v3.2（SQLite FTS5 + Int8 向量 + 独立画像 + Agentic Recall 及双公榜 2×2 实测基线） | ✅ 现行 |
+| [MEMORY-RAG.md](features/MEMORY-RAG.md) | Workbot 长期记忆与 Token 治理集成：ORM v6、Retrieval v1→v4、`packages/memory-manage` 桥接、`/api/memory/*` 只读逃生口与 Hermes 插件 | ✅ 现行 |
 
-### 3. 待落地工程计划（`docs/plans/`）
-| 文档 | 说明 | 状态 |
-| --- | --- | --- |
-| [RETRIEVAL-V2.md](plans/RETRIEVAL-V2.md) | 检索 v2 完整计划：1 万–10 万块多会话、超长文档 Contextual 分块、Int8 向量池、可选 Cross-Encoder Reranker、带日期邻块 RAG 与 6 分桶压力评测集 | 📝 计划中 |
-
-### 4. 历史归档（`docs/archive/`）
-> **归档判定标准**：仅归档**与现行系统架构明显不一致**的历史快照（已完成的现行功能设计文档仍保留在 `architecture/` 与 `features/` 下）。
+### 3. 历史归档（`docs/archive/`）
+> **归档判定标准**：仅保留具有历史里程碑/数据溯源价值的阶段快照；完全过时的重构前旧记录直接删除（留存 git 历史）。
 
 | 文档 | 归档原因 |
 | --- | --- |
-| [REVIEW-2026-legacy.md](archive/REVIEW-2026-legacy.md) | 原根部 `REVIEW.md`：记录于 TS 迁移、SQLite ORM、托管前端与 `user_data` 视觉重构之前的旧版全栈审查 |
-| [ROADMAP-2026-12-02.md](archive/ROADMAP-2026-12-02.md) | 原 `ROADMAP.md` 2026-12-02 阶段快照（`ced1e60`），现行演进已由根部 [ROADMAP.md](../ROADMAP.md) 接续 |
+| [ROADMAP-2026-12-02.md](archive/ROADMAP-2026-12-02.md) | 原 `ROADMAP.md` 2026-12-02 阶段快照，现行演进已由根部 [ROADMAP.md](../ROADMAP.md) 接续 |
+| [RETRIEVAL-V2-2026-12-07.md](archive/RETRIEVAL-V2-2026-12-07.md) | 原 Retrieval v2 设计与压测方案（已归档并移除 `docs/plans/` 目录，R0–R3 已全部落地并演进至 Retrieval v4），保留 9.7k/37k 校准基线供溯源 |

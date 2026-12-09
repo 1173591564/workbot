@@ -74,7 +74,10 @@ test('切片：只带声明过的路径，路径不存在就跳过', () => {
 
   assert.deepEqual(sliceData(data, ['/weights']), { weights: { salary: 7, commute: 3 } });
   assert.deepEqual(sliceData(data, ['/weights/salary']), { weights: { salary: 7 } }, '只声明一项就只给一项');
-  assert.deepEqual(sliceData(data, ['/jobs/1/company']), { jobs: [undefined, { company: 'B' }] }.jobs.length ? { jobs: sliceData(data, ['/jobs/1/company']).jobs } : {}, '数组按下标切');
+  const arrSlice = sliceData(data, ['/jobs/1/company']);
+  assert.equal(0 in arrSlice.jobs, false, '未声明的下标 0 不应泄露');
+  assert.equal(arrSlice.jobs.length, 2, '保留下标位置');
+  assert.deepEqual(arrSlice.jobs[1], { company: 'B' }, '数组按下标切');
   assert.deepEqual(sliceData(data, ['/missing', '/weights']), { weights: { salary: 7, commute: 3 } }, '不存在的路径跳过，不造空壳');
   assert.deepEqual(sliceData(data, []), {}, '什么都没声明 = 什么都看不到');
   assert.deepEqual(sliceData(null, ['/a']), {});

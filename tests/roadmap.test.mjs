@@ -10,7 +10,7 @@
  */
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtemp, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -27,8 +27,9 @@ test('文档体检：仓库里现有的 ROADMAP / README / docs 是对得上仓�
   assert.match(r.stdout, /文档体检通过/);
 });
 
-test('文档体检：写错提交号、指向不存在的文件都要红灯；计划项与运行时路径不误伤', async () => {
+test('文档体检：写错提交号、指向不存在的文件都要红灯；计划项与运行时路径不误伤', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'roadmap-check-'));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 3 }));
   const file = async (name, text) => {
     const path = join(dir, name);
     await writeFile(path, text);

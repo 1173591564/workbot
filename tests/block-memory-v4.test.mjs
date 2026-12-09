@@ -344,13 +344,13 @@ test('V4 单元：Block 三阶段生命周期（待回复→配对→重生成�
       }
       const freshDb = openSqliteEngine(join(tmpDir, 'sqlite-db'), sqlite);
       try {
-        assert.equal(runMigrations(freshDb), 6);
-        assert.equal(runMigrations(freshDb), 6);
+        assert.equal(runMigrations(freshDb), SCHEMA_VERSION);
+        assert.equal(runMigrations(freshDb), SCHEMA_VERSION);
       } finally {
         freshDb.close();
       }
     }
-    assert.equal(SCHEMA_VERSION, 6);
+    assert.ok(SCHEMA_VERSION >= 6, `SCHEMA_VERSION 应 >= 6，实际 ${SCHEMA_VERSION}`);
 
     // 验证同一 Q 挂两个重生成回答 A1/A2 时的确定性 Block 投影
     const tree = {
@@ -715,7 +715,7 @@ test('V4 逃生口回归：超长 Q↔A 截断提示 + /api/memory 分页无损�
     capturedPrompts.push(msgs.map((m) => `${m.role}:${typeof m.content === 'string' ? m.content : ''}`).join('\n'));
 
     res.writeHead(200, { 'Content-Type': 'text/event-stream' });
-    const reply = String(lastUser).includes('ESC_SEED_MARKER')
+    const reply = String(lastUser).includes('请输出完整的跨城迁徙方案细则')
       ? longAnswerText
       : '已收到查询。';
     res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: reply } }] })}\n\n`);
@@ -729,7 +729,8 @@ test('V4 逃生口回归：超长 Q↔A 截断提示 + /api/memory 分页无损�
     dsServer.closeAllConnections();
   });
 
-  // Fake Hermes：本轮调用了只读记忆逃生工具 memory_read_block + 真实 MCP 工具 mcp_erp__check
+  // Fake Hermes：本轮调用了只读记忆逃生工具 memory_read_block + memory_list_session_blocks + 真实 MCP 工具 mcp_erp__check
+  const capturedHermesPrompts = [];
   const hermesServer = http.createServer(async (req, res) => {
     if (req.method === 'GET' && req.url.includes('/api/sessions/') && req.url.includes('/messages')) {
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -743,10 +744,14 @@ test('V4 逃生口回归：超长 Q↔A 截断提示 + /api/memory 分页无损�
             content: '',
             tool_calls: [
               { id: 'c_mem', function: { name: 'memory_read_block', arguments: '{"blockId":"fake","offset":0}' } },
+              { id: 'c_list', function: { name: 'memory_list_session_blocks', arguments: '{"sessionId":"fake"}' } },
+              { id: 'c_srch', function: { name: 'memory_search_details', arguments: '{"query":"fake"}' } },
               { id: 'c_erp', function: { name: 'mcp_erp__check', arguments: '{"k":"v"}' } },
             ],
           },
           { id: 3, role: 'tool', tool_call_id: 'c_mem', tool_name: 'memory_read_block', content: '{"ok":true,"text":"SHOULD_NOT_REARCHIVE_999"}' },
+          { id: 31, role: 'tool', tool_call_id: 'c_list', tool_name: 'memory_list_session_blocks', content: '{"ok":true,"blocks":[{"blockId":"SHOULD_NOT_REARCHIVE_LIST_888"}]}' },
+          { id: 32, role: 'tool', tool_call_id: 'c_srch', tool_name: 'memory_search_details', content: '{"ok":true,"hits":[{"detailId":"SHOULD_NOT_REARCHIVE_SRCH_777"}]}' },
           { id: 4, role: 'tool', tool_call_id: 'c_erp', tool_name: 'mcp_erp__check', content: `ERP_LONG_RESULT_${'A'.repeat(1800)}_END_MARKER_77` },
           { id: 5, role: 'assistant', content: '已完成核对。', finish_reason: 'stop' },
         ],
@@ -755,6 +760,11 @@ test('V4 逃生口回归：超长 Q↔A 截断提示 + /api/memory 分页无损�
     }
     const chunks = [];
     for await (const c of req) chunks.push(c);
+    try {
+      const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      const lastMsg = Array.isArray(parsed.messages) ? parsed.messages.at(-1)?.content : '';
+      capturedHermesPrompts.push(typeof lastMsg === 'string' ? lastMsg : JSON.stringify(lastMsg || ''));
+    } catch { /* ignore */ }
     res.writeHead(200, { 'Content-Type': 'text/event-stream' });
     res.write(`data: ${JSON.stringify({ tool: 'memory_read_block', toolCallId: 'c_mem', label: '读取历史块', status: 'running' })}\n\n`);
     res.write(`data: ${JSON.stringify({ tool: 'memory_read_block', toolCallId: 'c_mem', status: 'completed' })}\n\n`);
@@ -791,7 +801,7 @@ test('V4 逃生口回归：超长 Q↔A 截断提示 + /api/memory 分页无损�
   const aidLong = seedEvts.find((e) => e.type === 'end').assistantId;
   assert.ok(sidLong && aidLong);
 
-  // 2. 新会话默认不传 recall 参数（自动常开）追问 → Stage 0 发生截断并输出 [截断提示: blockId=<aidLong>]
+  // 2a. 快速模式（无工具）追问 → 保留截断提示与 blockId 链接，但绝不泄露 memory_read_block/memory_read_detail 工具文案
   capturedPrompts = [];
   const qEvts = await sseEvents(await bot.chat({
     message: 'ESC_SEED_MARKER 跨城迁徙方案细则里最终附录写了什么',
@@ -802,7 +812,20 @@ test('V4 逃生口回归：超长 Q↔A 截断提示 + /api/memory 分页无损�
   const sentPrompt = capturedPrompts[capturedPrompts.length - 1] || '';
   assert.match(sentPrompt, /截断提示/, '超长 Q↔A 被截断时应输出截断提示');
   assert.match(sentPrompt, new RegExp(`blockId=${aidLong}`), '截断提示必须附带准确 blockId');
-  assert.match(sentPrompt, /memory_read_block/);
+  assert.doesNotMatch(sentPrompt, /memory_read_block|memory_read_detail/, '无工具快速模式不得泄露 memory_read_* 伪工具提示');
+
+  // 2b. 深度模式（Hermes 带工具）追问 → 暴露完整逃生口工具提示 memory_read_block
+  const beforeHermesCount = capturedHermesPrompts.length;
+  await sseEvents(await bot.chat({
+    message: 'ESC_SEED_MARKER 方案细则第X项数据记录里最终附录写了什么',
+    model: 'deepseek-flash',
+    deep: true,
+    recall: true,
+  }));
+  const deepSentPrompt = capturedHermesPrompts[beforeHermesCount] || '';
+  assert.match(deepSentPrompt, /截断提示/);
+  assert.match(deepSentPrompt, new RegExp(`blockId=${aidLong}`));
+  assert.match(deepSentPrompt, /memory_read_block/, '深度模式（Hermes）必须暴露 memory_read_block 逃生口提示');
 
   // 3. 鉴权校验 + /api/memory/sessions/:sid/blocks 目录 + /api/memory/blocks/:blockId 分页无损拼回 100% 原文
   const unauth = await fetch(`${bot.base}/api/memory/blocks/${aidLong}`);
@@ -834,6 +857,25 @@ test('V4 逃生口回归：超长 Q↔A 截断提示 + /api/memory 分页无损�
   assert.ok(pageCount >= 3, `应分页多次拉取，实际 ${pageCount} 页`);
   assert.equal(fullAssistant, longAnswerText, '分页读取拼接后必须与完整 10K+ 原文 100% 逐字一致');
 
+  // 3b. HTTP ?match= 全文精确核验（命中与 0 命中证伪）
+  const blkMatchHit = await (await fetch(
+    `${bot.base}/api/memory/blocks/${aidLong}?part=assistant&match=${encodeURIComponent(longTailMarker)}`,
+    { headers: bot.headers },
+  )).json();
+  assert.equal(blkMatchHit.ok, true);
+  assert.equal(blkMatchHit.verifiedFull, true);
+  assert.ok(blkMatchHit.totalMatches >= 1);
+  assert.match(blkMatchHit.text, new RegExp(longTailMarker));
+
+  const blkMatchMiss = await (await fetch(
+    `${bot.base}/api/memory/blocks/${aidLong}?part=assistant&match=NON_EXISTENT_AMORTIZ_99`,
+    { headers: bot.headers },
+  )).json();
+  assert.equal(blkMatchMiss.ok, true);
+  assert.equal(blkMatchMiss.verifiedFull, true);
+  assert.equal(blkMatchMiss.totalMatches, 0);
+  assert.match(blkMatchMiss.text, /0 处/);
+
   // 4. 深度模式防递归归档：memory_read_block 不得入 Tier 3，真实 MCP 工具应正常归档且支持分页读全
   const deepEvts = await sseEvents(await bot.chat({
     message: '核对一下历史长方案并查 ERP',
@@ -853,14 +895,26 @@ test('V4 逃生口回归：超长 Q↔A 截断提示 + /api/memory 分页无损�
     }
     await new Promise((r) => setTimeout(r, 60));
   }
-  assert.equal(detFiles.length, 1, `仅真实 MCP 工具应归档（跳过 memory_read_block），实际文件：${detFiles.join(',')}`);
+  assert.equal(detFiles.length, 1, `仅真实 MCP 工具应归档（跳过 memory_read_block 与 memory_list_session_blocks），实际文件：${detFiles.join(',')}`);
   const detContent = fs.readFileSync(join(deepDetDir, detFiles[0]), 'utf8');
   assert.ok(!detContent.includes('SHOULD_NOT_REARCHIVE_999'), 'memory_read_block 输出严禁二次归档进 Tier 3');
+  assert.ok(!detContent.includes('SHOULD_NOT_REARCHIVE_LIST_888'), 'memory_list_session_blocks 输出严禁二次归档进 Tier 3');
+  assert.ok(!detContent.includes('SHOULD_NOT_REARCHIVE_SRCH_777'), 'memory_search_details 输出严禁二次归档进 Tier 3');
   assert.match(detContent, /ERP_LONG_RESULT_/);
 
   const deepIdx = await (await fetch(`${bot.base}/api/memory/sessions/${sidDeep}/blocks`, { headers: bot.headers })).json();
   const detailId = deepIdx.blocks.find((b) => b.blockId === aidDeep)?.detailIds?.[0];
   assert.ok(detailId, '会话 Block 目录应暴露关联 detailId');
+
+  // 4b. HTTP /api/memory/details/search 纯关键词全库反查（验证路由优先级不被 /details/:id 吃掉，且支持 SQLite 与 file 兜底引擎）
+  const detSearchRes = await fetch(
+    `${bot.base}/api/memory/details/search?q=${encodeURIComponent('ERP_LONG_RESULT_')}&limit=5`,
+    { headers: bot.headers },
+  );
+  assert.equal(detSearchRes.status, 200, '/api/memory/details/search 不得被 /details/:id 吞掉成 404');
+  const detSearchJson = await detSearchRes.json();
+  assert.equal(detSearchJson.ok, true);
+  assert.ok(Array.isArray(detSearchJson.hits) && detSearchJson.hits.some((h) => h.detailId === detailId));
 
   // 分页读取 Tier 3 冷细节
   let fullDet = '';
@@ -895,12 +949,20 @@ test('V4 逃生口回归：超长 Q↔A 截断提示 + /api/memory 分页无损�
       'assert mod._check_available() is True',
       'r1 = json.loads(mod.handle_read_block({"blockId": sys.argv[2], "offset": 0, "limit": 3500, "part": "assistant"}))',
       'assert r1["ok"] is True and r1["hasMore"] is True and r1["nextOffset"] == 3500',
+      'r1m = json.loads(mod.handle_read_block({"blockId": sys.argv[2], "part": "assistant", "match": "LONG_PLAN_TAIL_MARKER_8848"}))',
+      'assert r1m["ok"] is True and r1m["verifiedFull"] is True and r1m["totalMatches"] >= 1',
       'r2 = json.loads(mod.handle_read_detail({"detailId": sys.argv[3], "offset": 0, "limit": 600}))',
       'assert r2["ok"] is True and r2["hasMore"] is True',
+      'r2m = json.loads(mod.handle_read_detail({"detailId": sys.argv[3], "match": "NO_SUCH_FIELD_ZZ"}))',
+      'assert r2m["ok"] is True and r2m["verifiedFull"] is True and r2m["totalMatches"] == 0',
+      'r3 = json.loads(mod.handle_list_session_blocks({"sessionId": sys.argv[4]}))',
+      'assert r3["ok"] is True and len(r3["blocks"]) >= 1',
+      'r4 = json.loads(mod.handle_search_details({"query": "ERP_LONG_RESULT_", "limit": 5}))',
+      'assert r4["ok"] is True and any(h["detailId"] == sys.argv[3] for h in r4["hits"])',
       'print("PY_PLUGIN_OK")',
     ].join('\n');
     const pluginPath = join(process.cwd(), 'plugins', 'workbot-memory', '__init__.py');
-    const pyRes = spawnSync(pyBin, ['-c', pyCode, pluginPath, aidLong, detailId], {
+    const pyRes = spawnSync(pyBin, ['-c', pyCode, pluginPath, aidLong, detailId, sidLong], {
       encoding: 'utf8',
       env: { ...process.env, WORKBOT_URL: bot.base, WORKBOT_TOKEN: TOKEN },
     });

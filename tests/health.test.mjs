@@ -6,7 +6,7 @@
  * 防止以后重构时被顺手删掉。
  */
 import assert from 'node:assert/strict';
-import { cp, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -22,7 +22,8 @@ test('health: 版本三元组齐全且形状正确', { timeout: 20_000 }, async 
 
   assert.equal(body.ok, true);
   assert.ok(body.version === null || /^\d+\.\d+\.\d+/.test(body.version), `version 形状：${body.version}`);
-  assert.equal(body.version, '0.1.0', 'version 取自 package.json（测试助手会把它拷进临时目录）');
+  const pkg = JSON.parse(await readFile(join(ROOT, 'package.json'), 'utf8'));
+  assert.equal(body.version, pkg.version, 'version 取自 package.json（测试助手会把它拷进临时目录）');
   assert.ok(body.commit === null || /^[0-9a-f]{7,12}$/.test(body.commit), `commit 形状：${body.commit}`);
   assert.ok(
     body.builtAt === null || !Number.isNaN(Date.parse(body.builtAt)),

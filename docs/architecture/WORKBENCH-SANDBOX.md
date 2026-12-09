@@ -9,9 +9,8 @@
 
 ## 0. 一句话结论
 
-**数据外泄的防线是真实存在的（靠 sandbox flags + CSP，实测五条通道全封）；缺的是「谁授权执行动作」——
-岛可以在没有任何用户手势的情况下，自己把工作台声明的动作发出去，让服务器真的跑一次 agent。**
-另外一个次要但真实的问题：**岛拿到的数据是全量的**，不是它声明要用的那部分。
+**数据外泄防线（sandbox flags + CSP，实测六条外泄通道 0 请求）、动作用户确认（方案 A）与按声明最小数据下发（方案 B）均已落地并默认开启，且由 `tests/island-sandbox.test.mjs` / `tests/surface-script.test.mjs` / `tests/surface-reads.test.mjs` 回归锁定。**
+目前仅剩方案 D（服务端一次性激活票据 / 独立 origin 部署）作为针对页面级 XSS 的长期可选项。
 
 | 声称的防线 | 实际状态 | 依据 |
 | --- | --- | --- |
@@ -79,7 +78,7 @@ runSurfaceAction → Hermes（agent 真的开始跑，花钱、真的动服务�
 
 ## 3. 缺口（按危害排序）
 
-### G1（高）动作没有「用户授权」这一环 —— 混淆代理人
+### G1（高）动作没有「用户授权」这一环 —— 混淆代理人（✅ 已修，方案 A）
 
 **代码**：`SCRIPT_SHELL` 里的 `wb.fireAction(name, payload)` → 宿主 `handler` 的 `d.type === 'action'` 分支
 直接 `ctx.onAction(...)` → `POST /api/surfaces/:id/actions`。全链路没有任何 `isTrusted`/手势/确认判断。
@@ -130,7 +129,7 @@ CSP `navigate-to` 从来没有浏览器实现（规范已移除）。现在导�
 
 ---
 
-## 4. 方案（三档，建议先做 A，B 随后）
+## 4. 收口方案与落地记录（A / B / C 已落地，D 可选）
 
 ### C（已完成，零风险）沙箱清单固化 + 特征测试
 
@@ -243,8 +242,8 @@ CSP `navigate-to` 从来没有浏览器实现（规范已移除）。现在导�
 | G2 ✅ | 未声明 `reads` 的路径读不到 | `tests/surface-reads.test.mjs`：`sliceData` 单元测试 + 岛里 `Object.keys(state.data)` + 读未声明键时头部报错 |
 | G2 ✅ | 没声明 reads 时只能读自己的 edits | 同上：`scriptReadPaths` 用例 |
 | G2 ✅ | `legacy` 开关可退回全量 | 同上：`WORKBENCH_SCRIPT_READS=legacy` |
-| G3/G4 | 六条通道 0 请求、越权访问被拒、影子绕过仍无收益 | `tests/island-sandbox.test.mjs`（已有） |
-| G6 | 高频 `setDraft` 被限流 | 浏览器测试：循环 100 次，断言写入次数 ≤ 上限 |
+| G3/G4 ✅ | 六条通道 0 请求、越权访问被拒、影子绕过仍无收益 | `tests/island-sandbox.test.mjs`（已有） |
+| G6 ✅ | 高频 `setDraft` 被限流 | `tests/surface-script.test.mjs`：刷草稿被限流（200ms 内超 20 次丢弃并提示） |
 
 ---
 

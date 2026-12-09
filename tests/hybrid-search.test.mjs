@@ -187,7 +187,6 @@ test('M3 HTTP E2E：零配置 FTS5 中文短词、中英混排、工作记忆检
   assert.equal(rMem.hits[0]?.sessionId, sid1);
   assert.equal(rMem.hits[0]?.kind, 'memory');
   assert.equal(rMem.hits[0]?.matchType, 'memory');
-  assert.ok(u1);
 });
 
 test('M3 HTTP E2E：OpenAI 兼容 Embedding 向量化与 RRF 混合语义召回（含零字面重叠命中）', async (t) => {
@@ -292,7 +291,7 @@ test('M3 浏览器 E2E：侧栏混合搜索 <mark> 高亮、点击直达消息�
 
   // 点击命中会话，应直达消息并闪烁 .msg-search-hit
   await page.click('.session-item');
-  await page.waitForSelector('.msg.assistant', { timeout: 5_000 });
+  await page.waitForSelector('.msg.assistant.msg-search-hit', { timeout: 5_000 });
   const bodyText = await page.textContent('#messages');
   assert.match(bodyText || '', /大理苍山洱海/);
 

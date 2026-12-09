@@ -5,7 +5,17 @@ import { testRerankConnection } from './reranker.js';
 import { sameOriginUrl } from './config.js';
 import { backfillSearchIndex, getSearchIndexStatus, runVectorBackfillPass } from './search-index.js';
 import { hybridSearchChunks } from './search.js';
-import { listSessionBlockIndex, readBlockDetail, readBlockFull } from './block-store.js';
+import { listSessionBlockIndex, readBlockDetail, readBlockFull, searchBlockDetails } from './block-store.js';
+import type { BlockDetailKind } from './types.js';
+
+const VALID_DETAIL_KINDS = new Set<BlockDetailKind>([
+  'web_search',
+  'tool_call',
+  'mcp_tool',
+  'attachment',
+  'surface',
+  'reasoning',
+]);
 import { getSession } from './sessions.js';
 import { formatDateYmd } from './tokenizer.js';
 import {
@@ -170,12 +180,14 @@ export async function handleSearch(req: Req, res: Res, { pathname, method }: Rou
       partRaw === 'user' || partRaw === 'assistant' ? partRaw : 'all';
     const neighborsRaw = (url.searchParams.get('neighbors') || '').trim().toLowerCase();
     const includeNeighbors = neighborsRaw === '1' || neighborsRaw === 'true';
+    const match = (url.searchParams.get('match') || '').trim().slice(0, 160) || undefined;
     const excludeSessionId = (url.searchParams.get('excludeSessionId') || '').trim() || null;
 
     const result = readBlockFull(blockReadMatch[1], {
       part,
       offset: offsetRaw !== null && offsetRaw !== '' ? Number(offsetRaw) : undefined,
       limit: limitRaw !== null && limitRaw !== '' ? Number(limitRaw) : undefined,
+      match,
       includeNeighbors,
       excludeSessionId,
     });
@@ -187,18 +199,38 @@ export async function handleSearch(req: Req, res: Res, { pathname, method }: Rou
     return true;
   }
 
+  if (pathname === '/api/memory/details/search' && method === 'GET') {
+    const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+    const q = (url.searchParams.get('q') || '').trim().slice(0, 160);
+    if (!q) {
+      json(res, 400, { error: '缺少搜索关键词 q' });
+      return true;
+    }
+    const kindRaw = (url.searchParams.get('kind') || '').trim();
+    const kind = VALID_DETAIL_KINDS.has(kindRaw as BlockDetailKind) ? (kindRaw as BlockDetailKind) : null;
+    const limitRaw = Number(url.searchParams.get('limit') || 8) || 8;
+    const limit = Math.max(1, Math.min(20, Math.floor(limitRaw)));
+    const excludeSessionId = (url.searchParams.get('excludeSessionId') || '').trim() || null;
+
+    const hits = searchBlockDetails(q, { kind, limit, excludeSessionId });
+    json(res, 200, { ok: true, query: q, hits });
+    return true;
+  }
+
   const detailReadMatch = pathname.match(/^\/api\/memory\/details\/([\w-]+)$/);
   if (detailReadMatch && method === 'GET') {
     const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
     const offsetRaw = url.searchParams.get('offset');
     const limitRaw = url.searchParams.get('limit');
     const focus = (url.searchParams.get('focus') || '').trim() || undefined;
+    const match = (url.searchParams.get('match') || '').trim().slice(0, 160) || undefined;
     const excludeSessionId = (url.searchParams.get('excludeSessionId') || '').trim() || null;
 
     const resDetail = readBlockDetail(detailReadMatch[1], {
       offset: offsetRaw !== null && offsetRaw !== '' ? Number(offsetRaw) : undefined,
       limit: limitRaw !== null && limitRaw !== '' ? Number(limitRaw) : 8000,
       focus,
+      match,
       excludeSessionId,
     });
     if (!resDetail) {
@@ -220,6 +252,9 @@ export async function handleSearch(req: Req, res: Res, { pathname, method }: Rou
       shownEnd: resDetail.shownEnd,
       hasMore: resDetail.hasMore,
       nextOffset: resDetail.nextOffset,
+      ...(resDetail.verifiedFull !== undefined ? { verifiedFull: resDetail.verifiedFull } : {}),
+      ...(resDetail.matchQuery !== undefined ? { matchQuery: resDetail.matchQuery } : {}),
+      ...(resDetail.totalMatches !== undefined ? { totalMatches: resDetail.totalMatches } : {}),
       text: resDetail.text,
     });
     return true;

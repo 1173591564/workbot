@@ -13,7 +13,6 @@
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { mkdir } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { TOKEN, gate, startChatbot, startFakeHermes, streamText, waitFor } from './helpers.mjs';
@@ -26,7 +25,7 @@ try {
   chromium = null;
 }
 const skip = chromium ? false : '需要 Playwright（设置 PLAYWRIGHT_MODULE 指向 node_modules/playwright）';
-const SHOT_DIR = process.env.SURFACE_SHOT_DIR || tmpdir();
+const SHOT_DIR = process.env.SURFACE_SHOT_DIR || '';
 
 const RESUME = {
   title: '简历编辑',
@@ -115,8 +114,10 @@ async function openPage(t, bot, { mobile = true, sessionId = null, stallMs = 0 }
 }
 
 const field = (path) => `.s-field[data-path="${path}"]`;
-/** 截图：等在路上的重画落地，再把工作台滚到视口中间 */
+/** 截图：仅在显式设置 SURFACE_SHOT_DIR 时写盘，默认零开销 */
 const shot = async (page, name) => {
+  if (!SHOT_DIR) return;
+  await mkdir(SHOT_DIR, { recursive: true });
   await page.waitForTimeout(500);
   await page.evaluate(() => document.querySelector('.surface')?.scrollIntoView({ block: 'center' }));
   await page.waitForTimeout(150);
@@ -287,14 +288,16 @@ test('workbench in the browser: drafts survive updates, conflicts are shown, dis
   assert.ok(layout.buttonHeight >= 40, `手机按钮高度 ${layout.buttonHeight}`);
   assert.equal(layout.inputFont, '16px', '输入框 16px，避免手机聚焦时缩放');
 
-  await mkdir(SHOT_DIR, { recursive: true });
-  await shot(page, 'surface-mobile.png');
-  const sessionId = await page.evaluate(() => JSON.parse(localStorage.getItem('ds.sessionId')));
-  const desktop = await openPage(t, bot, { mobile: false, sessionId });
-  await desktop.page.waitForSelector('.surface');
-  await shot(desktop.page, 'surface-desktop.png');
-  await desktop.page.evaluate(() => document.documentElement.dataset.theme = 'dark');
-  await shot(desktop.page, 'surface-dark.png');
+  if (SHOT_DIR) {
+    await shot(page, 'surface-mobile.png');
+    const sessionId = await page.evaluate(() => JSON.parse(localStorage.getItem('ds.sessionId')));
+    const desktop = await openPage(t, bot, { mobile: false, sessionId });
+    await desktop.page.waitForSelector('.surface');
+    await shot(desktop.page, 'surface-desktop.png');
+    await desktop.page.evaluate(() => document.documentElement.dataset.theme = 'dark');
+    await shot(desktop.page, 'surface-dark.png');
+    assert.deepEqual(desktop.errors, [], '桌面端控制台不应有报错');
+  }
 
   assert.deepEqual(errors, [], '浏览器控制台不应有报错');
 });
@@ -337,7 +340,6 @@ test('workbench in the browser: a different task renders a different structure',
   assert.equal(await page.locator(`${field('/filter/remote')} input[type=checkbox]`).isChecked(), true);
   assert.equal(await page.textContent('.surface-meta'), 'v2 · 2 处未提交');
 
-  await mkdir(SHOT_DIR, { recursive: true });
   await shot(page, 'surface-jobs-mobile.png');
   assert.deepEqual(errors, []);
 });

@@ -69,10 +69,16 @@ test('横屏手机：侧栏变浮层、菜单能开关、输入框仍在视野�
   assert.ok(composer.bottom <= 391, `输入区不能被顶出屏幕，实际 bottom=${composer.bottom}`);
   assert.ok(composer.height > 40, '输入区要有实际高度');
 
-  // 竖向空间被压掉之后，一条回合不该占满整屏
+  // 竖向空间被压掉之后，发完一轮消息输入框仍不被顶出视口，且消息区保持可滚动可见
   await page.fill('#input', '横屏问一句');
   await page.click('#btnSend');
   await page.waitForSelector('.msg.assistant .prose p', { timeout: 30_000 });
+  const after = await page.evaluate(() => ({
+    composerBottom: document.querySelector('.composer-wrap').getBoundingClientRect().bottom,
+    msgHeight: document.querySelector('.msg.assistant').getBoundingClientRect().height,
+  }));
+  assert.ok(after.composerBottom <= 391, `回复后输入区仍不能被顶出横屏视口，实际 bottom=${after.composerBottom}`);
+  assert.ok(after.msgHeight > 0 && after.msgHeight < 390, `单条短回复不该占满整个 390px 横屏高度，实际 ${after.msgHeight}px`);
 });
 
 test('读屏：状态行会播报，流式期间正文不逐字插播', { skip, timeout: 90_000 }, async (t) => {
@@ -197,6 +203,7 @@ test('键盘焦点看得见；次要文字对比度过线', { skip, timeout: 60_
     };
     return [probe('#hintText'), probe('.composer-hint'), probe('.model-pick select')].filter(Boolean);
   });
+  assert.equal(ratios.length, 3, '三个对比度探针选择器必须全部命中，不能因改名而静默跳过');
   for (const { selector, ratio } of ratios) {
     assert.ok(ratio >= 4.5, `${selector} 对比度只有 ${ratio}，低于 4.5`);
   }

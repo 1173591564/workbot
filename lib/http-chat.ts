@@ -467,6 +467,7 @@ export async function handleChat(req: Req, res: Res, { pathname, method }: Route
         sessionId: session.id,
         recall: body.recall !== false,
         forceAgentic: body.agenticRecall === true,
+        exposeEscapeHatch: deep,
         allowCurrentSessionNodeIds: preWatermarkNodeIds,
         signal: deep ? undefined : abort.signal,
         onTrace: (step) => trySend({ type: 'recall_trace', step }),

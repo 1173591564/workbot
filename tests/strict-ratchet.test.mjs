@@ -1,75 +1,24 @@
 /**
- * strict 收口的棘轮（scripts/check-strict.mjs）。
+ * strict 收口底线与 catch 报错提取工具验证。
  *
- * 机制本身要能证明两件事，否则它就是一块装饰：
- *   1. 数量涨了就失败（新代码不能把已经收干净的地方再放开）；
- *   2. 数量降了能下调门槛（真修好之后不会永远背着旧账）。
- *
- * 顺带钉住从 catch 里取信息的那几个小工具：`err.message` 在 err 是字符串
- * 或 undefined 时会给出 undefined，用户看到一句「undefined」——这才是收口的动机。
+ * `noImplicitAny` 与 `useUnknownInCatchVariables` 已在 tsconfig.json 永久开启，
+ * 类型检查本身由 `npm run typecheck` / `npm run check` 执行；这里快速锁住配置底线不回退，
+ * 并验证服务端/浏览器两份 catch 错误提取工具行为一致。
  */
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 
 const ROOT = join(import.meta.dirname, '..');
-const SCRIPT = join(ROOT, 'scripts', 'check-strict.mjs');
 
-function runStrict(args) {
-  const res = spawnSync(process.execPath, [SCRIPT, ...args], { cwd: ROOT, encoding: 'utf8' });
-  return { code: res.status, out: `${res.stdout || ''}${res.stderr || ''}` };
-}
-
-test('账本口径：当前数量与 strict-baseline.json 一致', { timeout: 120_000 }, async () => {
-  const { code, out } = runStrict([]);
-  assert.equal(code, 0, `账本必须自洽：\n${out}`);
-  assert.match(out, /noImplicitAny：\d+ 处待收/);
-  assert.match(out, /useUnknownInCatchVariables：0 处待收/, 'catch 变量一律 unknown——这一项必须一直是 0');
-});
-
-test('数量涨了就失败：新代码不能把已经收干净的地方放开', { timeout: 120_000 }, async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), 'strict-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  // 真仓已经收到 0，没法从里面长出违规代码——所以在临时工程里放一处「忘了标注」的形参，
-  // 用 --project 指过去：账本写 0 时必须红，且要告诉人怎么处理。
-  const project = join(dir, 'tsconfig.json');
-  await writeFile(project, JSON.stringify({
-    compilerOptions: { target: 'ES2022', module: 'ES2022', moduleResolution: 'bundler', noEmit: true },
-    include: ['bad.ts'],
-  }));
-  await writeFile(join(dir, 'bad.ts'), 'export function leaky(v) { return v; }\n');
-  const baseline = join(dir, 'strict-baseline.json');
-  await writeFile(baseline, JSON.stringify({ noImplicitAny: 0, useUnknownInCatchVariables: 0 }));
-
-  const { code, out } = runStrict(['--project', project, '--baseline', baseline]);
-  assert.equal(code, 1, '账本更严时必须失败');
-  assert.match(out, /✗ noImplicitAny 回退了：0 → [1-9]\d*/);
-  assert.match(out, /--update/, '要告诉人怎么处理');
-});
-
-test('真仓现在是 0：noImplicitAny 已经收干净，棘轮只防回退', { timeout: 120_000 }, async () => {
-  const real = JSON.parse(await readFile(join(ROOT, 'strict-baseline.json'), 'utf8'));
-  assert.equal(real.noImplicitAny, 0, '账本必须已经收到 0——目标达成了就不该再背着旧账');
-});
-
-test('修好之后能下调门槛，且账本写进指定文件', { timeout: 120_000 }, async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), 'strict-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const baseline = join(dir, 'strict-baseline.json');
-  await writeFile(baseline, JSON.stringify({ noImplicitAny: 999999 }));
-
-  const first = runStrict(['--baseline', baseline, '--update']);
-  assert.equal(first.code, 0);
-  const written = JSON.parse(await readFile(baseline, 'utf8'));
-  assert.equal(typeof written.noImplicitAny, 'number');
-  assert.ok(written.noImplicitAny < 999999, '账本要变严，不能保留虚高的旧值');
-
-  // 再跑一次：数量与账本一致 → 通过
-  const second = runStrict(['--baseline', baseline]);
-  assert.equal(second.code, 0, second.out);
+test('strict 底线：tsconfig.json 保持 noImplicitAny / useUnknownInCatchVariables 开启且账本归零', async () => {
+  const tsconfig = await readFile(join(ROOT, 'tsconfig.json'), 'utf8');
+  assert.match(tsconfig, /"noImplicitAny"\s*:\s*true/, 'tsconfig.json 必须保持 noImplicitAny: true');
+  assert.match(tsconfig, /"useUnknownInCatchVariables"\s*:\s*true/, 'tsconfig.json 必须保持 useUnknownInCatchVariables: true');
+  const baseline = JSON.parse(await readFile(join(ROOT, 'strict-baseline.json'), 'utf8'));
+  assert.equal(baseline.noImplicitAny, 0);
+  assert.equal(baseline.useUnknownInCatchVariables, 0);
 });
 
 test('从 catch 里取信息：字符串 / undefined / 对象 / Error 都给得出人话', { timeout: 30_000 }, async () => {

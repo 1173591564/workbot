@@ -15,3 +15,5 @@ public/app-debug.apk
 /lib/build-meta.json
 /public/**/*.js
 !public/temml.js
+__pycache__/
+*.pyc

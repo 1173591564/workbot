@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, readFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -178,29 +178,38 @@ test('orm write-through inserts a node once; rollback drops it', () => {
   assert.equal(db.all('nodes', { sessionId: 's' }).length, 1);
 });
 
-test('orm 嵌套事务毒药语义：内层失败被吞也不得提交半成品', async () => {
+test('orm 嵌套事务毒药语义：内层失败被吞也不得提交半成品', async (t) => {
   // 回归：surfaces 迁移曾在事务内逐文件 try/catch——内层 putSurface 失败被吞后，
   // 外层 COMMIT 把失败文件的半成品行（actions 写了、history 没写）一并提交
   // 探测哪些引擎在本机可用（node:sqlite 需 node 22+，旧 node 只有文件引擎）
-  const engines = [];
-  for (const open of [openFileEngine, ...(await import('../lib/orm/sqlite-engine.js').then((m) => [m.openSqliteEngine], () => []))]) {
-    try { open(join(tmpdir(), `orm-probe-${Date.now()}-${Math.random().toString(16).slice(2)}`)); engines.push(open); } catch { /* 不可用 */ }
+  const sqlite = await import('node:sqlite').catch(() => null);
+  const engines = [openFileEngine];
+  if (sqlite) {
+    const { openSqliteEngine } = await import('../lib/orm/sqlite-engine.js');
+    engines.push((dir) => openSqliteEngine(dir, sqlite));
   }
   for (const open of engines) {
-    const db = open(join(tmpdir(), `orm-poison-${Date.now()}-${Math.random().toString(16).slice(2)}`));
-    db.insert('sessions', { id: 'ok', title: '好', model: 'deepseek-flash', createdAt: 1, updatedAt: 1 });
-    assert.throws(() => {
-      db.transaction(() => {
-        // 外层吞错——模拟迁移循环里 isolate 后继续下一个文件
-        try {
-          db.transaction(() => {
-            db.update('sessions', { id: 'ok' }, { title: '半成品' });
-            throw new Error('内层失败');
-          });
-        } catch { /* 吞 */ }
-      });
-    }, /内层失败/, '最外层必须把被吞的内层错误抛出来');
-    assert.equal(db.get('sessions', { id: 'ok' }).title, '好', `${db.kind}: 毒药事务不得提交任何写入`);
+    const dir = await mkdtemp(join(tmpdir(), 'orm-poison-'));
+    t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 3 }));
+    const db = open(dir);
+    try {
+      runMigrations(db);
+      db.insert('sessions', { id: 'ok', title: '好', model: 'deepseek-flash', createdAt: 1, updatedAt: 1 });
+      assert.throws(() => {
+        db.transaction(() => {
+          // 外层吞错——模拟迁移循环里 isolate 后继续下一个文件
+          try {
+            db.transaction(() => {
+              db.update('sessions', { id: 'ok' }, { title: '半成品' });
+              throw new Error('内层失败');
+            });
+          } catch { /* 吞 */ }
+        });
+      }, /内层失败/, '最外层必须把被吞的内层错误抛出来');
+      assert.equal(db.get('sessions', { id: 'ok' }).title, '好', `${db.kind}: 毒药事务不得提交任何写入`);
+    } finally {
+      db.close?.();
+    }
   }
 });
 

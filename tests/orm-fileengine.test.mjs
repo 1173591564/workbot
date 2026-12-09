@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { gate, sleep, sseEvents, startChatbot, startFakeHermes, streamText, waitFor } from './helpers.mjs';
+import { gate, sseEvents, startChatbot, startFakeHermes, streamText, waitFor } from './helpers.mjs';
 
 /* 文件引擎兜底路径的端到端：ORM_ENGINE=file 强制落 data/workbot.db.json。
    生产 Node 22+ 走 sqlite，但兜底引擎必须能独立扛起完整生命周期——
@@ -60,12 +60,25 @@ test('file engine e2e: full lifecycle persists rows and recovers from a crash', 
   assert.equal(actionRows.length, 1);
   assert.equal(actionRows[0].state, 'done');
 
-  // 3. 重启：从文件引擎完整重建
-  await bot.stop();
+  // 3. 动作执行中途 SIGKILL 崩溃：重启后从文件引擎完整重建，中断动作落为 unverified 且不自动重跑
+  const crashed = await bot.action(surfaceId, actionBody({
+    eventId: 'evt-file-eng-crash',
+    baseRevision: 2,
+    context: { paragraph: '第1次重写' },
+  }));
+  assert.equal(crashed.status, 200);
+  await waitFor(() => hermes.requests.length === 3, { what: '第二个动作抵达 hermes' });
+  await bot.stop('SIGKILL');
+  crashed.text().catch(() => {});
+  held.release();
+
   await bot.start();
   const { surface } = await bot.surface(surfaceId);
   assert.equal(surface.revision, 2);
   assert.equal(surface.data.resume.p1, '第1次重写');
+  const crashedRow = surface.actions.find((a) => a.eventId === 'evt-file-eng-crash');
+  assert.equal(crashedRow?.state, 'unverified', '文件引擎崩溃恢复后未完成动作必须标为 unverified');
+  assert.equal(hermes.requests.length, 3, '崩溃恢复不得自动重跑中断动作');
   const { session } = await bot.session(sessionId);
   assert.equal(session.messages.length >= 3, true, '会话树必须从文件引擎重建');
 

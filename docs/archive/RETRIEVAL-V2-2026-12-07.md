@@ -1,3 +1,7 @@
+> **⚠️ 历史归档文档（Retrieval v2 已全部落地并演进至 v4 / `memory-manage@mvp-3`，仅供溯源）**
+>
+> 本文档记录 R0–R3（Retrieval v2）阶段的问题诊断、架构设计与 9.7k / 37k 校准基线。现行系统已演进为独立四层记忆引擎子模块（Retrieval v4），请查阅 [docs/features/MEMORY-RAG.md](../features/MEMORY-RAG.md) 与 [packages/memory-manage/docs/ARCHITECTURE.md](../../packages/memory-manage/docs/ARCHITECTURE.md)。
+
 # Workbot Retrieval v2 实施计划（大规模多会话 · 超长文档 · Cross-Encoder Reranker · 压力评测集）
 
 > **状态**：✅ 已落地（R0 → R3 全部完成，双引擎与浏览器回归全绿）  
