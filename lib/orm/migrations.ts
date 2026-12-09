@@ -147,6 +147,47 @@ export const MIGRATIONS = [
       for (const sql of sqliteCreateStatements(['blocks', 'blockDetails'])) engine.exec(sql);
     },
   },
+  {
+    version: 7,
+    name: 'retrieval_v4_dynamic_versioning_and_utility',
+    up(engine: Db) {
+      if (engine.kind !== 'sqlite') return;
+      // 1. blocks 表增量补列（效用偏置与失活版本链，绝不触碰 searchChunks 与 Int8 向量）
+      const blockCols: Array<[string, string]> = [
+        ['utilityBias', 'REAL DEFAULT 0'],
+        ['utilityCount', 'INTEGER DEFAULT 0'],
+        ['hubNoiseCount', 'INTEGER DEFAULT 0'],
+        ['lastHelpfulAt', 'INTEGER'],
+        ['supersededByBlockId', 'TEXT'],
+      ];
+      for (const [col, defSql] of blockCols) {
+        try {
+          engine.exec(`ALTER TABLE blocks ADD COLUMN ${ident(col)} ${defSql}`);
+        } catch (err) {
+          if (!/duplicate column/i.test(errorMessage(err))) throw err;
+        }
+      }
+      // 2. userProfileFacts 表增量补列（版本状态、演变历史与效用计数）
+      const profileCols: Array<[string, string]> = [
+        ['status', "TEXT DEFAULT 'active'"],
+        ['supersededBy', 'TEXT'],
+        ['historyJson', 'TEXT'],
+        ['utilityBias', 'REAL DEFAULT 0'],
+        ['utilityCount', 'INTEGER DEFAULT 0'],
+        ['helpfulCount', 'INTEGER DEFAULT 0'],
+        ['lastHelpfulAt', 'INTEGER'],
+      ];
+      for (const [col, defSql] of profileCols) {
+        try {
+          engine.exec(`ALTER TABLE userProfileFacts ADD COLUMN ${ident(col)} ${defSql}`);
+        } catch (err) {
+          if (!/duplicate column/i.test(errorMessage(err))) throw err;
+        }
+      }
+      engine.exec("UPDATE userProfileFacts SET status = 'active' WHERE status IS NULL");
+      engine.exec('CREATE INDEX IF NOT EXISTS userProfileFacts_status ON userProfileFacts (status)');
+    },
+  },
 ];
 
 if (MIGRATIONS[MIGRATIONS.length - 1].version !== SCHEMA_VERSION) {

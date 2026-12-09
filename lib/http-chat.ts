@@ -49,6 +49,7 @@ import { activeCheckpointForPath, formatWorkingMemoryForPrompt, hasMemoryContent
 import { compactSessionMemory } from './memory-compactor.js';
 import { scheduleProfileExtraction } from './user-profile.js';
 import { orchestrateCrossSessionRecall } from './agentic-recall.js';
+import { onUserFollowupForFeedback, recordTurnRecallTrace } from './feedback-learner.js';
 import { saveBlockDetail } from './block-store.js';
 import { indexDetailMetaSlice } from './search-index.js';
 import {
@@ -461,7 +462,13 @@ export async function handleChat(req: Req, res: Res, { pathname, method }: Route
 
     // 跨会话主动 RAG 召回 + 独立用户长期画像注入（统一编排器，唯一事实源）
     let recallBlock = '';
+    let recalledBlockIds: string[] = [];
+    let recalledFactIds: string[] = [];
     if (userDisplayText) {
+      if (!regenFrom) {
+        // 异步触发上一轮 Q1-A1-Q2（或五元组）在线效用学习，绝不阻塞主对话流
+        void onUserFollowupForFeedback(session.id, userDisplayText).catch((): null => null);
+      }
       const rec = await orchestrateCrossSessionRecall({
         query: userDisplayText,
         sessionId: session.id,
@@ -474,6 +481,8 @@ export async function handleChat(req: Req, res: Res, { pathname, method }: Route
       });
       if (rec.recallBlock) {
         recallBlock = rec.recallBlock;
+        recalledBlockIds = rec.recallItems.map((it) => it.blockId).filter((id): id is string => Boolean(id));
+        recalledFactIds = rec.profileFacts.map((f) => f.id).filter(Boolean);
         trySend({
           type: 'recall',
           items: rec.recallItems,
@@ -508,6 +517,22 @@ export async function handleChat(req: Req, res: Res, { pathname, method }: Route
           signal: abort.signal,
         });
         scheduleProfileExtraction(session.id);
+        if (recalledBlockIds.length || recalledFactIds.length) {
+          const latestSess = getSession(session.id);
+          const latestPath = latestSess ? pathOf(latestSess) : [];
+          const lastAssist = [...latestPath].reverse().find((n) => n.role === 'assistant');
+          if (lastAssist?.content) {
+            recordTurnRecallTrace({
+              sessionId: session.id,
+              turnId: lastAssist.id,
+              query1: userDisplayText,
+              answer1: lastAssist.content,
+              recalledBlockIds,
+              recalledFactIds,
+              createdAt: Date.now(),
+            });
+          }
+        }
       } finally {
         clearInterval(heartbeat);
         // 锁由 runDeepTurn 的 finally 按引用释放。这里绝不能无条件 delete：
@@ -762,6 +787,17 @@ export async function handleChat(req: Req, res: Res, { pathname, method }: Route
       });
       trySend({ type: 'title', title: getSession(session.id)?.title || '新对话' });
       scheduleProfileExtraction(session.id);
+      if ((recalledBlockIds.length || recalledFactIds.length) && content) {
+        recordTurnRecallTrace({
+          sessionId: session.id,
+          turnId: assistantNode?.id || userNode.id,
+          query1: userDisplayText,
+          answer1: content,
+          recalledBlockIds,
+          recalledFactIds,
+          createdAt: Date.now(),
+        });
+      }
     } else {
       // 中止/失败：提问已经落库了，分支停在这条提问上，重试时可以复用它。
       // 但重新生成场景下 userNode 已有旧回答子节点——leaf 必须落到最深的

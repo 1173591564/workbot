@@ -22,6 +22,7 @@ import {
   deleteProfileFact,
   extractProfileFromRecentSessions,
   extractProfileFromSession,
+  getCoreProfileDigest,
   listProfileFacts,
   PROFILE_CATEGORIES,
   PROFILE_CATEGORY_LABELS,
@@ -39,7 +40,9 @@ export async function handleSearch(req: Req, res: Res, { pathname, method }: Rou
     const dateTo = (url.searchParams.get('dateTo') || '').trim() || null;
     const roleRaw = (url.searchParams.get('role') || '').trim();
     const role = roleRaw === 'user' || roleRaw === 'assistant' ? roleRaw : null;
-    const result = await hybridSearchChunks(q, { limit, excludeSessionId, dateFrom, dateTo, role });
+    const sortByRaw = (url.searchParams.get('sortBy') || '').trim();
+    const sortBy = sortByRaw === 'time_asc' || sortByRaw === 'time_desc' ? sortByRaw : 'relevance';
+    const result = await hybridSearchChunks(q, { limit, excludeSessionId, dateFrom, dateTo, role, sortBy });
     json(res, 200, { query: q, ...result });
     return true;
   }
@@ -109,6 +112,7 @@ export async function handleSearch(req: Req, res: Res, { pathname, method }: Rou
   if (pathname === '/api/profile' && method === 'GET') {
     json(res, 200, {
       facts: listProfileFacts(),
+      coreDigest: getCoreProfileDigest()?.text || '',
       categories: PROFILE_CATEGORIES,
       categoryLabels: PROFILE_CATEGORY_LABELS,
     });

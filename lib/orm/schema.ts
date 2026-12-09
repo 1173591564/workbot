@@ -3,7 +3,7 @@
  * （那是文档，不是整库），会话树拆成 sessions + nodes 行。
  */
 
-export const SCHEMA_VERSION = 6;
+export const SCHEMA_VERSION = 7;
 
 export const TABLES: Record<string, { pk: string; columns: Record<string, string>; indexes?: string[][] }> = {
   meta: {
@@ -178,6 +178,11 @@ export const TABLES: Record<string, { pk: string; columns: Record<string, string
       isActive: 'bool',
       hasDetails: 'bool',
       detailSummary: 'text',
+      utilityBias: 'real',
+      utilityCount: 'int',
+      hubNoiseCount: 'int',
+      lastHelpfulAt: 'int',
+      supersededByBlockId: 'text',
       createdAt: 'int',
       updatedAt: 'int',
     },
@@ -210,6 +215,13 @@ export const TABLES: Record<string, { pk: string; columns: Record<string, string
       sourceBlockId: 'text',
       pinned: 'bool',
       confidence: 'real',
+      status: 'text',
+      supersededBy: 'text',
+      historyJson: 'json',
+      utilityBias: 'real',
+      utilityCount: 'int',
+      helpfulCount: 'int',
+      lastHelpfulAt: 'int',
       vecModel: 'text',
       vecDim: 'int',
       vecCodec: 'text',
@@ -218,7 +230,7 @@ export const TABLES: Record<string, { pk: string; columns: Record<string, string
       createdAt: 'int',
       updatedAt: 'int',
     },
-    indexes: [['category'], ['pinned'], ['sourceSessionId'], ['sourceBlockId'], ['updatedAt']],
+    indexes: [['category'], ['pinned'], ['status'], ['sourceSessionId'], ['sourceBlockId'], ['updatedAt']],
   },
 };
 
