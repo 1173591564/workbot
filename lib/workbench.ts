@@ -18,8 +18,8 @@ import { extractUiBrief, guiAgentModel, synthesizeSurfaceStream } from './gui-ag
 import { computeSessionContextBudget, normalizeUsage } from './token-budget.js';
 import { recordUsage } from './usage.js';
 import { activeCheckpointForPath, formatWorkingMemoryForPrompt, hasMemoryContent, toBudgetCheckpointHint } from './memory.js';
-import { rebindPendingUserDetails, saveBlockDetail } from './block-store.js';
-import { indexDetailMetaSlice } from './search-index.js';
+import { rebindPendingUserBlock, saveBlockAttachment } from './block-store.js';
+import { MEMORY_TOOL_NAMES } from './memory-tools.js';
 
 // 深度任务运行登记表: sessionId -> { startedAt, surfaceId?, actionId? }
 // 关键语义: 深度执行与客户端连接解耦——手机锁屏/断网只是观众离席,
@@ -762,11 +762,11 @@ export async function runDeepTurn({ session, userNode, prompt, rawUserPrompt, im
     });
     setLeaf(sessionId, assistantNode?.id || userNode.id);
     if (assistantNode) {
-      // 1. 将 t0 阶段挂在 userNode 上的深度文本附件等冷细节确定性重绑至新落盘的 assistant Block
+      // 1. 将 t0 阶段挂在 userNode 上的深度文本附件确定性重绑至新落盘的 assistant Block
       try {
-        rebindPendingUserDetails(sessionId, userNode.id, assistantNode.id);
+        rebindPendingUserBlock(sessionId, userNode.id, assistantNode.id);
       } catch { /* ignore */ }
-      // 2. 异步归档 Hermes 服务端本轮 MCP/Shell/Browser 工具原始输出到 Tier 3 冷库（+0ms 主回复延迟；无工具调用的纯问答轮跳过网络往返）
+      // 2. 异步归档 Hermes 服务端本轮 MCP/Shell/Browser 工具原始输出到冷附件库（+0ms 主回复延迟）
       if (hermesIdForRun && (toolLog.length > 0 || browserPreview)) {
         void archiveHermesTurnDetails({
           sessionId,
@@ -1590,24 +1590,17 @@ function archiveHermesMessagesToDetails(opts: {
       const callId = String(m.tool_call_id || '').trim();
       const metaCall = callId ? argsByCallId.get(callId) : undefined;
       const toolName = String(m.tool_name || metaCall?.name || 'tool').trim() || 'tool';
-      // 跳过只读记忆逃生工具，避免把历史 Block/细节二次归档进 Tier 3 造成递归膨胀
-      if (
-        toolName === 'memory_read_block'
-        || toolName === 'memory_read_detail'
-        || toolName === 'memory_list_session_blocks'
-        || toolName === 'memory_search_details'
-      ) continue;
+      // 跳过只读记忆工具，避免把历史 Block/附件二次归档造成递归膨胀
+      if (MEMORY_TOOL_NAMES.has(toolName) || toolName === 'memory_read_detail') continue;
       toolSeq += 1;
       const isMcp = /^mcp[_:-]/i.test(toolName) || toolName.includes('__');
       const preview = output.replace(/\s+/g, ' ').slice(0, 80);
       const title = `${toolName}：${preview}`.slice(0, 140);
-      saveBlockDetail({
-        id: `dt-ht-${opts.blockId.slice(0, 12)}-${toolSeq}`,
+      saveBlockAttachment({
+        id: `att-ht-${opts.blockId.slice(0, 12)}-${toolSeq}`,
         sessionId: opts.sessionId,
         blockId: opts.blockId,
-        nodeId: opts.nodeId,
-        kind: isMcp ? 'mcp_tool' : 'tool_call',
-        toolName,
+        kind: isMcp ? 'mcp_output' : 'tool_output',
         title,
         payload: {
           toolName,
@@ -1615,7 +1608,7 @@ function archiveHermesMessagesToDetails(opts: {
           args: metaCall?.args ?? null,
           output,
         },
-        sourceCreatedAt: opts.sourceCreatedAt,
+        createdAt: opts.sourceCreatedAt,
       });
       archivedTitles.push(`${toolName}(${preview.slice(0, 36)})`);
       if (toolSeq >= 12) break;
@@ -1624,30 +1617,18 @@ function archiveHermesMessagesToDetails(opts: {
 
   if (!archivedTitles.length && opts.toolLog?.length) {
     const summary = opts.toolLog.map((t) => `${t.tool}:${t.label}`).slice(0, 6).join('；');
-    saveBlockDetail({
-      id: `dt-tl-${opts.blockId.slice(0, 14)}`,
+    saveBlockAttachment({
+      id: `att-tl-${opts.blockId.slice(0, 14)}`,
       sessionId: opts.sessionId,
       blockId: opts.blockId,
-      nodeId: opts.nodeId,
-      kind: 'tool_call',
-      toolName: opts.toolLog[0]?.tool || 'deep_tool',
+      kind: 'tool_output',
       title: summary.slice(0, 140) || '深度工具调用日志',
       payload: { tools: opts.toolLog },
-      sourceCreatedAt: opts.sourceCreatedAt,
+      createdAt: opts.sourceCreatedAt,
     });
     archivedTitles.push(summary.slice(0, 120));
   }
 
-  if (archivedTitles.length && getSession(opts.sessionId)) {
-    indexDetailMetaSlice({
-      sessionId: opts.sessionId,
-      blockId: opts.blockId,
-      nodeId: opts.nodeId,
-      title: opts.sessionTitle,
-      sourceCreatedAt: opts.sourceCreatedAt,
-      content: `[深度工具回执] ${archivedTitles.join('；')}`,
-    });
-  }
   return archivedTitles.length;
 }
 

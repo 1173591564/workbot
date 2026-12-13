@@ -90,9 +90,9 @@ test('M4 HTTP E2E：跨会话召回默认常开；显式 recall=false 可关闭�
     recall: false,
   }));
   assert.equal(offEvts.some((e) => e.type === 'recall'), false, '显式 recall=false 时不应发射 recall 事件');
-  assert.ok(!JSON.stringify(ds.requests[reqIdxOff].body.messages).includes('跨会话历史参考'));
+  assert.ok(!JSON.stringify(ds.requests[reqIdxOff].body.messages).includes('[MEMORY_CONTEXT]'));
 
-  // 1b. 新会话不传 recall 参数（默认常开）：应自动召回 sidOld 并注入 system prompt
+  // 1b. 新会话不传 recall 参数（默认常开）：应自动召回 sidOld 并以 [MEMORY_CONTEXT] 附着在当轮 user 消息（不动顶部 system）
   const reqIdxDef = ds.requests.length;
   const defEvts = await sseEvents(await bot.chat({
     message: '再帮我查查大理双廊海景民宿的价格和折耳根忌口',
@@ -100,7 +100,28 @@ test('M4 HTTP E2E：跨会话召回默认常开；显式 recall=false 可关闭�
   }));
   const defRecall = defEvts.find((e) => e.type === 'recall');
   assert.ok(defRecall && defRecall.items.some((it) => it.sessionId === sidOld), '默认常开时未传 recall 也应自动召回历史');
-  assert.match(JSON.stringify(ds.requests[reqIdxDef].body.messages), /跨会话历史参考/);
+  const defMsgs = ds.requests[reqIdxDef].body.messages;
+  assert.ok(!defMsgs.filter((m) => m.role === 'system').some((m) => String(m.content).includes('[MEMORY_CONTEXT]')));
+  assert.match(String(defMsgs.at(-1)?.content || ''), /\[MEMORY_CONTEXT\]/);
+
+  // 1c. 同会话下一轮再问同主题：窗口内已注入过的块通过 turnRecalls 增量去重，不重复注入且第 1 轮历史信封原样保留保 KV 缓存
+  const defSid = defEvts.find((e) => e.type === 'session').sessionId;
+  const reqIdxTurn2 = ds.requests.length;
+  const turn2Evts = await sseEvents(await bot.chat({
+    sessionId: defSid,
+    message: '折耳根忌口和双廊预算具体怎么安排',
+    model: 'deepseek-flash',
+  }));
+  const turn2Recall = turn2Evts.find((e) => e.type === 'recall');
+  const recalledOldBlockIds = new Set(defRecall.items.filter((x) => x.sessionId === sidOld).map((x) => x.blockId));
+  if (turn2Recall) {
+    for (const it of turn2Recall.items) {
+      assert.ok(!recalledOldBlockIds.has(it.blockId), `窗口内已注入过的块 ${it.blockId} 不得重复注入`);
+    }
+  }
+  const turn2Msgs = ds.requests[reqIdxTurn2].body.messages;
+  const firstUserInTurn2 = turn2Msgs.find((m) => m.role === 'user');
+  assert.match(String(firstUserInTurn2?.content || ''), /\[MEMORY_CONTEXT\]/, '历史轮次已附着的信封必须原样回放以保前缀 KV 缓存');
 
   // 2. 在老会话自身开启 recall=true：严格排除当前会话自身，不自言自语
   const selfEvts = await sseEvents(await bot.chat({
@@ -112,7 +133,7 @@ test('M4 HTTP E2E：跨会话召回默认常开；显式 recall=false 可关闭�
   const selfRecall = selfEvts.find((e) => e.type === 'recall');
   assert.ok(!selfRecall || !selfRecall.items.some((it) => it.sessionId === sidOld), '跨会话召回必须排除当前会话自身');
 
-  // 3. 全新会话开启 recall=true（快速模式）：应召回 sidOld 并注入 system prompt
+  // 3. 全新会话开启 recall=true（快速模式）：应召回 sidOld 并以 7 字段 JSON 信封注入 user 消息
   const reqIdxOn = ds.requests.length;
   const onEvts = await sseEvents(await bot.chat({
     message: '按我之前定的大理预算和忌口推荐 2 家双廊海景民宿',
@@ -123,10 +144,10 @@ test('M4 HTTP E2E：跨会话召回默认常开；显式 recall=false 可关闭�
   assert.ok(recallEvt && recallEvt.items.length >= 1, '开启跨会话召回后应发射 recall 事件');
   assert.ok(recallEvt.items.some((it) => it.sessionId === sidOld), '应召回原大理行程会话 sidOld');
   const sentStr = JSON.stringify(ds.requests[reqIdxOn].body.messages);
-  assert.match(sentStr, /跨会话历史参考/);
+  assert.match(sentStr, /\[MEMORY_CONTEXT\]/);
   assert.match(sentStr, /不吃折耳根/);
 
-  // 4. 全新深度会话开启 recall=true：Hermes 提示词应带入跨会话历史参考
+  // 4. 全新深度会话开启 recall=true：Hermes 提示词应带入 [MEMORY_CONTEXT] 信封
   const deepEvts = await sseEvents(await bot.chat({
     message: '深度调研大理双廊民宿价格和折耳根避雷餐厅',
     model: 'deepseek-flash',
@@ -134,7 +155,7 @@ test('M4 HTTP E2E：跨会话召回默认常开；显式 recall=false 可关闭�
     recall: true,
   }));
   assert.ok(deepEvts.some((e) => e.type === 'recall' && e.items.some((x) => x.sessionId === sidOld)));
-  assert.match(hermes.requests[0].text, /跨会话历史参考/);
+  assert.match(hermes.requests[0].text, /\[MEMORY_CONTEXT\]/);
   assert.match(hermes.requests[0].text, /5000/);
 });
 

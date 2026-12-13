@@ -77,11 +77,11 @@ flowchart LR
 
 ### 4. 长期记忆、四层检索与 Token 治理（[docs/features/MEMORY-RAG.md](docs/features/MEMORY-RAG.md)）
 - **Token 用量账本与 1M 上下文水位计**（`lib/usage.ts`、`lib/token-budget.ts`）：全通道采集快速、深度、工作台编译、动作、画像与召回消耗，精确统计 DeepSeek 前缀缓存命中率与参考费用；底栏常驻上下文水位条，点击展开「Token 用量与上下文」统计面板。
-- **独立零依赖四层记忆引擎（Retrieval v4 · `packages/memory-manage`）**：核心记忆引擎已抽离为独立子模块（`packages/memory-manage`，经 `lib/memory-bridge.ts` 注入 `MemoryHost` 与 Workbot 共享 ORM 事务与会话树）：
+- **独立零依赖结构化记忆引擎（v2 · `packages/memory-manage`）**：核心记忆引擎收口为极简 4 张核心表（`blocks` / `memoryIndex` / `blockAttachments` / `turnRecalls`，详见 [packages/memory-manage/docs/CONTRACT-V2.md](packages/memory-manage/docs/CONTRACT-V2.md)），经 `lib/memory-bridge.ts` 注入 `MemoryHost` 与 Workbot 共享 ORM 事务与会话树：
   - **L0 结构化工作记忆**（`lib/memory.ts`、`lib/memory-compactor.ts`）：7 维结构（目标 / 约束 / 事实 / 排除项 / 待决 / 脉络 / 置顶永久指令），非破坏性压缩（默认 256K 自动压缩，支持 `/compact` 与手动编辑）；
-  - **L1 独立长期用户画像**（`lib/user-profile.ts`）：仅读用户发言异步提炼并增量覆写，置顶零篡改保护，独立 Int8 检索并沿 `sourceBlockId` 无损下钻 L2 原话；
-  - **L2 确定性 `Block(Q↔A)` + L3 外部冷细节储藏室**（`lib/block-store.ts`，ORM v6）：每轮问答形成确定性 Block，重生成 A1/A2 独立不碰撞；联网来源、长附件、工作台终态与 MCP/深度工具原始返回物理隔离落盘至 `data/details/`，同步建纯 SQLite FTS5 倒排 `detail_fts`（零向量池污染），总目录仅留 `≤320` 字回执；
-  - **默认开启跨会话召回 + 只读核验逃生口**（`lib/rag-recall.ts`、`lib/agentic-recall.ts`、`lib/http-search.ts`、`plugins/workbot-memory/__init__.py`）：常规问句走 Stage 0（FTS5 + 常驻 Int8 向量池 + 可选 Cross-Encoder Reranker），盘点/多跳/弱信号自动升级 Stage 2 纯图书管理员（4 工具 + 择优早停）；超长块与冷箱提供 `/api/memory/*` 分页/`match` 全文核验逃生 API 及 Hermes 插件。
+  - **唯一真相与冷附件隔离**（`lib/block-store.ts`，ORM v8）：对话原文仅存 `nodes`，`blocks` 存 Q↔A 确定性骨架与覆盖链；工具输出、长附件与搜索来源落盘 `data/details/` + `blockAttachments` + 纯词法 `attachment_fts`（零向量池污染）；
+  - **三合一索引与两阶段写入**（`lib/search-index.ts`、`lib/struct-extractor.ts`）：同步热写 `content` 切片 + 异步队列为高价值块提取强专名 `entity` 与未来提问场景 `trigger`（向量撞车时自动触发覆写裁决）；
+  - **纯算法三路增量召回 + 5 个统一主模型只读工具**（`lib/search.ts`、`lib/recall.ts`、`lib/memory-tools.ts`、`lib/http-search.ts`、`plugins/workbot-memory/__init__.py`）：零前置 Librarian、零重复注入（`turnRecalls` + `visibleBlockIds` 按轮附着保住前缀 KV 缓存），紧凑同构 7 字段 JSON 注入，主模型按需直调 5 个只读工具无损翻页或反查附件。
 - **全量公榜实证**（详见 [packages/memory-manage/docs/EXPERIMENTS.md](packages/memory-manage/docs/EXPERIMENTS.md)）：
   - `DuRetrieval` 100k（10 万篇中文）：v4 零重算全量复测 FTS5 p50 `58.7 ms`，Hybrid Int8 `R@1 80.0%` / `R@5 93.9%` / `R@10 96.2%` / `NDCG@10 0.781`（+Rerank Hold-out `R@10 98.0%`）；
   - `LongMemEval_S` 全 500 题（61.5 万块）：v4 7 类宏平均 **`90.4%`**（全量 `87.0%`，偏好 `96.7%`，拒答 `96.7%`）；
@@ -276,9 +276,9 @@ lib/
   surfaces.ts / workbench.ts  工作台状态机、排队调度、重启恢复与 SSE 推送
   surface-hints.ts            html-form 与 surface 协议系统提示词与安全开关
   memory-bridge.ts            Workbot ↔ packages/memory-manage 宿主桥接层
-  block-store.ts / memory.ts / memory-compactor.ts / user-profile.ts
+  block-store.ts / memory.ts / memory-compactor.ts / struct-extractor.ts
   tokenizer.ts / embeddings.ts / reranker.ts / vector-slab.ts
-  search-index.ts / search.ts / rag-recall.ts / agentic-recall.ts
+  search-index.ts / search.ts / recall.ts / memory-tools.ts
   token-budget.ts / usage.ts  1M 上下文水位计与全通道 Token 用量账本
   http-routes.ts              总路由、Bearer 鉴权、X-Request-Id 与统一异常处理
   http-chat.ts                双通道对话流式处理与失效 file_id 重试兜底

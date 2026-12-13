@@ -2,6 +2,8 @@
 import { errorMessage } from './errors.js';
 import { state, els, LS } from './store.js';
 import { api, toast } from './http.js';
+import { confirmDialog } from './confirm-ui.js';
+import { escapeHtml } from './markdown.js';
 import { notifyDeepComplete } from './notify.js';
 import { pollSurface, stopAllSurfacePolls, syncSessionSurfaces } from './surfaces-client.js';
 import { getDrafts } from './surface-drafts.js';
@@ -29,6 +31,12 @@ export function fillSettingsForm() {
   }
   if (els.embedBaseUrlInput) els.embedBaseUrlInput.value = state.config.embeddingBaseUrl || '';
   if (els.embedModelInput) els.embedModelInput.value = state.config.embeddingModel || '';
+  if (els.embedDimSelect) {
+    const dim = Number(state.config.embeddingDimension || 0);
+    const validDims = ['0', '512', '1024', '2048', '2560'];
+    els.embedDimSelect.value = validDims.includes(String(dim)) ? String(dim) : '0';
+  }
+  syncPresetHighlight();
   if (els.embedApiKeyInput) {
     els.embedApiKeyInput.value = '';
     els.embedApiKeyInput.placeholder = state.config.hasEmbeddingKey
@@ -45,39 +53,89 @@ export function fillSettingsForm() {
         ? '同域名自动复用 Embedding Key（留空即可）'
         : 'Rerank API Key（同域名留空自动复用）');
   }
-  if (els.profileAutoExtractCheck) els.profileAutoExtractCheck.checked = state.config.profileAutoExtract !== false;
-  if (els.agenticRecallCheck) els.agenticRecallCheck.checked = state.config.agenticRecall !== false;
+  if (els.structAutoExtractCheck) els.structAutoExtractCheck.checked = state.config.structAutoExtract !== false;
   void refreshSearchStatusBadge();
-  void loadProfileFactsForSettings();
+  void refreshLearnerStudio();
   els.searchStatus.innerHTML =
     '联网搜索 / 阅读链接 / 文件解析都由 <code>api.deepseek.com</code> 服务端完成，' +
     '只支持 <code>deepseek-flash</code>；切到 <code>deepseek-v4-pro</code> 时自动停用。';
 }
 
+function syncPresetHighlight() {
+  if (!els.embedPresets) return;
+  const u = (els.embedBaseUrlInput?.value || '').trim().toLowerCase();
+  const m = (els.embedModelInput?.value || '').trim().toLowerCase();
+  const active = u.includes('siliconflow') && m.includes('qwen3-vl')
+    ? 'sf-qwen3-vl'
+    : (u.includes('dashscope') && m.includes('qwen3-vl')
+      ? 'ds-qwen3-vl'
+      : (u.includes('11434') ? 'ollama' : ''));
+  for (const btn of els.embedPresets.querySelectorAll<HTMLButtonElement>('[data-preset]')) {
+    btn.classList.toggle('is-active', btn.dataset.preset === active);
+  }
+}
+
+export function applyEmbedPreset(presetId: string) {
+  if (presetId === 'sf-qwen3-vl') {
+    if (els.embedBaseUrlInput) els.embedBaseUrlInput.value = 'https://api.siliconflow.cn/v1';
+    if (els.embedModelInput) els.embedModelInput.value = 'Qwen/Qwen3-VL-Embedding-8B';
+    if (els.embedDimSelect) els.embedDimSelect.value = '1024';
+    if (els.rerankBaseUrlInput) els.rerankBaseUrlInput.value = 'https://api.siliconflow.cn/v1';
+    if (els.rerankModelInput) els.rerankModelInput.value = 'Qwen/Qwen3-VL-Reranker-8B';
+    toast('已填入硅基流动 Qwen3-VL 多模态基座（可直接复用原有 Key，记得点保存）');
+  } else if (presetId === 'ds-qwen3-vl') {
+    if (els.embedBaseUrlInput) els.embedBaseUrlInput.value = 'https://dashscope.aliyuncs.com';
+    if (els.embedModelInput) els.embedModelInput.value = 'qwen3-vl-embedding';
+    if (els.embedDimSelect) els.embedDimSelect.value = '1024';
+    if (els.rerankBaseUrlInput) els.rerankBaseUrlInput.value = 'https://dashscope.aliyuncs.com';
+    if (els.rerankModelInput) els.rerankModelInput.value = 'qwen3-vl-rerank';
+    toast('已填入阿里云百炼 Qwen3-VL 原生多模态基座（填好百炼 Key 后点保存）');
+  } else if (presetId === 'ollama') {
+    if (els.embedBaseUrlInput) els.embedBaseUrlInput.value = 'http://127.0.0.1:11434/v1';
+    if (els.embedModelInput) els.embedModelInput.value = 'bge-m3';
+    if (els.embedDimSelect) els.embedDimSelect.value = '0';
+    toast('已填入本机 Ollama 地址（免 Key，记得点保存）');
+  }
+  syncPresetHighlight();
+}
+
 export async function refreshSearchStatusBadge() {
   const pill = els.embedStatusPill;
   const rrPill = els.rerankStatusPill;
-  if (!pill && !rrPill) return;
+  const stPill = els.structIndexPill;
+  if (!pill && !rrPill && !stPill) return;
   try {
     const st = await api('/api/search/status');
-    const eng = st.engine === 'sqlite-fts5' ? 'SQLite FTS5' : 'File BM25';
     if (pill) {
       if (st.embeddingConfigured) {
-        pill.textContent = `混合 Int8 · ${st.vectorizedChunks}/${st.totalChunks} 块`;
+        const prefix = st.multimodalEmbedding ? '多模态视觉 Int8' : '混合 Int8';
+        pill.textContent = `${prefix} · ${st.embeddedChunks ?? 0}/${st.totalChunks ?? 0} 块`;
         pill.classList.add('is-hybrid');
       } else {
-        pill.textContent = `${eng} · ${st.totalChunks} 块`;
+        pill.textContent = `SQLite FTS5 · ${st.totalChunks ?? 0} 块`;
         pill.classList.remove('is-hybrid');
       }
     }
     if (rrPill) {
       if (st.rerankConfigured) {
-        rrPill.textContent = st.rerankKeyReused ? '精排已启用 · 复用 Key' : '精排已启用';
+        const prefix = st.multimodalRerank ? '多模态精排已启用' : '精排已启用';
+        rrPill.textContent = (st.rerankKeyReused || state.config?.rerankKeyReused)
+          ? `${prefix} · 复用 Key`
+          : prefix;
         rrPill.classList.add('is-hybrid');
       } else {
         rrPill.textContent = '未启用';
         rrPill.classList.remove('is-hybrid');
       }
+    }
+    if (stPill) {
+      const trig = Number(st.triggerRows || 0);
+      const ent = Number(st.entityRows || 0);
+      const pend = Number(st.pendingExtractBlocks || 0);
+      stPill.textContent = pend > 0
+        ? `${trig} 触发 · ${ent} 实体（待提 ${pend}）`
+        : `${trig} 触发 · ${ent} 实体`;
+      stPill.classList.toggle('is-hybrid', trig > 0 || ent > 0);
     }
   } catch {
     if (pill) pill.textContent = '零配置 FTS5';
@@ -85,133 +143,188 @@ export async function refreshSearchStatusBadge() {
   }
 }
 
-const PROFILE_CAT_NAMES: Record<string, string> = {
-  preference: '偏好',
-  equipment: '设备',
-  habit: '习惯',
-  constraint: '约束',
-  identity: '身份',
-  project: '项目',
-};
+function renderLearnerStudioHtml(st: import('../lib/types.js').LearnerStatus): string {
+  const n = st.labeledCount || 0;
+  const tier = st.tier || 0;
+  const pctL1 = Math.min(100, Math.round((n / 20) * 100));
+  const pctL2 = n <= 20 ? 0 : Math.min(100, Math.round(((n - 20) / 280) * 100));
+  const progressText = n < 20
+    ? `再评 ${20 - n} 条解锁 L1 贝叶斯线性头（当前第 0 层效用与正负原型即时生效）`
+    : (n < 300
+      ? `已达 L1 样本量（再评 ${300 - n} 条解锁 L2 残差 MLP 擂台）`
+      : '已解锁全部三阶持续学习与擂台晋级机制');
 
-function renderProfileFactsList(facts: import('../lib/types.js').UserProfileFact[]) {
-  const listEl = els.profileFactsList;
-  const pill = els.profileCountPill;
-  if (pill) {
-    pill.textContent = `${facts.length} 条画像`;
-    pill.classList.toggle('is-hybrid', facts.length > 0);
-  }
-  if (!listEl) return;
-  listEl.innerHTML = '';
-  if (!facts.length) {
-    const empty = document.createElement('div');
-    empty.className = 'profile-empty';
-    empty.textContent = '暂无长期画像。可手动添加偏好/设备/约束，或点上方按钮从近期对话提炼。';
-    listEl.append(empty);
-    return;
-  }
-  for (const f of facts) {
-    const row = document.createElement('div');
-    row.className = `profile-fact-row${f.pinned ? ' is-pinned' : ''}`;
-    row.dataset.id = f.id;
+  const bm = st.baselineMetrics;
+  const lm = st.learnedMetrics;
+  const fmtMetric = (v: number | null | undefined) => (typeof v === 'number' ? v.toFixed(3) : '—');
+  const fmtDelta = (a?: number | null, b?: number | null) => {
+    if (typeof a !== 'number' || typeof b !== 'number') return '';
+    const d = b - a;
+    const sign = d >= 0 ? '+' : '';
+    const cls = d > 0.005 ? 'is-up' : (d < -0.005 ? 'is-down' : '');
+    return `<span class="lr-delta ${cls}">${sign}${d.toFixed(3)}</span>`;
+  };
+  const activeMetrics = st.promoted && lm ? lm : (lm || bm);
+  const cmTotal = activeMetrics ? Math.max(1, activeMetrics.tp + activeMetrics.fp + activeMetrics.fn + activeMetrics.tn) : 1;
+  const alphaCell = (v: number) => Math.max(0.08, Math.min(0.42, 0.08 + (v / cmTotal) * 0.65)).toFixed(2);
+  const tprText = activeMetrics ? `${Math.round(activeMetrics.tpr * 100)}%` : '—';
+  const rescuePct = `${Math.round((st.toolRescueRate || 0) * 100)}%`;
 
-    const tag = document.createElement('span');
-    tag.className = 'profile-cat-tag';
-    tag.textContent = PROFILE_CAT_NAMES[f.category] || '偏好';
+  const gateNote = st.promoted
+    ? `门禁已通过 · 残差权重 α=${st.alpha.toFixed(2)} · 注入门限 τ=${st.gateThreshold.toFixed(2)}`
+    : (st.rejectReason
+      ? escapeHtml(st.rejectReason)
+      : (n < 20
+        ? '冷启动保护中：满 20 条标注后自动切分时序留出集并执行首次评估'
+        : '等待下一次双类样本评估（可点击下方「立即重训评估」）'));
 
-    const txt = document.createElement('span');
-    txt.className = 'profile-fact-text';
-    txt.textContent = f.fact;
-
-    const pinBtn = document.createElement('button');
-    pinBtn.type = 'button';
-    pinBtn.className = `profile-act-btn${f.pinned ? ' is-on' : ''}`;
-    pinBtn.title = f.pinned ? '取消置顶' : '置顶（永远保送且不被自动覆盖）';
-    pinBtn.textContent = f.pinned ? '★' : '☆';
-    pinBtn.addEventListener('click', async () => {
-      try {
-        await api(`/api/profile/${encodeURIComponent(f.id)}`, {
-          method: 'PATCH',
-          body: JSON.stringify({ pinned: !f.pinned }),
-        });
-        await loadProfileFactsForSettings();
-      } catch (err) {
-        toast(errorMessage(err, '更新置顶状态失败'), true);
-      }
-    });
-
-    const delBtn = document.createElement('button');
-    delBtn.type = 'button';
-    delBtn.className = 'profile-act-btn is-del';
-    delBtn.title = '删除这条画像';
-    delBtn.textContent = '×';
-    delBtn.addEventListener('click', async () => {
-      try {
-        await api(`/api/profile/${encodeURIComponent(f.id)}`, { method: 'DELETE' });
-        await loadProfileFactsForSettings();
-        toast('已删除画像');
-      } catch (err) {
-        toast(errorMessage(err, '删除画像失败'), true);
-      }
-    });
-
-    row.append(tag, txt, pinBtn, delBtn);
-    listEl.append(row);
-  }
+  return `
+    <div class="learner-stepper" aria-label="三阶持续学习进度">
+      <div class="ls-step ${tier >= 0 ? 'is-reached' : ''} ${tier === 0 ? 'is-current' : ''}">
+        <span class="ls-dot"></span>
+        <span class="ls-name">L0 效用原型</span>
+        <span class="ls-req">1+</span>
+      </div>
+      <div class="ls-bar"><span style="width:${pctL1}%"></span></div>
+      <div class="ls-step ${tier >= 1 ? 'is-reached' : ''} ${tier === 1 ? 'is-current' : ''}">
+        <span class="ls-dot"></span>
+        <span class="ls-name">L1 贝叶斯线性</span>
+        <span class="ls-req">20+</span>
+      </div>
+      <div class="ls-bar"><span style="width:${pctL2}%"></span></div>
+      <div class="ls-step ${tier >= 2 ? 'is-reached' : ''} ${tier === 2 ? 'is-current' : ''}">
+        <span class="ls-dot"></span>
+        <span class="ls-name">L2 残差 MLP</span>
+        <span class="ls-req">300+</span>
+      </div>
+    </div>
+    <div class="learner-progress-note">${escapeHtml(progressText)}</div>
+    <div class="learner-kpis">
+      <div class="lr-kpi">
+        <span class="lr-kpi-lbl">已标注样本</span>
+        <strong class="lr-kpi-val">${n}</strong>
+        <span class="lr-kpi-sub">👍 ${st.posCount} · 👎 ${st.negCount}${st.toolRescueCount ? ` · 补捞 ${st.toolRescueCount}` : ''}${st.outdatedCount ? ` · 过时 ${st.outdatedCount}` : ''}</span>
+      </div>
+      <div class="lr-kpi">
+        <span class="lr-kpi-lbl">排序 AUC</span>
+        <strong class="lr-kpi-val">${fmtMetric(lm?.auc ?? bm?.auc)} ${fmtDelta(bm?.auc, lm?.auc)}</strong>
+        <span class="lr-kpi-sub">基线 ${fmtMetric(bm?.auc)}</span>
+      </div>
+      <div class="lr-kpi">
+        <span class="lr-kpi-lbl">对角矩阵 MCC</span>
+        <strong class="lr-kpi-val">${fmtMetric(lm?.mcc ?? bm?.mcc)} ${fmtDelta(bm?.mcc, lm?.mcc)}</strong>
+        <span class="lr-kpi-sub">基线 ${fmtMetric(bm?.mcc)}</span>
+      </div>
+      <div class="lr-kpi">
+        <span class="lr-kpi-lbl">召回保底 TPR</span>
+        <strong class="lr-kpi-val">${tprText}</strong>
+        <span class="lr-kpi-sub">工具救场率 ${rescuePct}</span>
+      </div>
+    </div>
+    ${activeMetrics ? `
+    <div class="learner-cm-wrap">
+      <div class="learner-cm-head">
+        <span>留出集 2×2 混淆矩阵</span>
+        <span class="learner-cm-sub">理想状态收敛为左上/右下对角矩阵</span>
+      </div>
+      <div class="learner-cm">
+        <div class="cm-cell is-diag" style="--cell-a:${alphaCell(activeMetrics.tp)}">
+          <span class="cm-tag">TP · 召回且有用</span>
+          <strong>${activeMetrics.tp}</strong>
+        </div>
+        <div class="cm-cell is-off" style="--cell-a:${alphaCell(activeMetrics.fp)}">
+          <span class="cm-tag">FP · 召回但无用</span>
+          <strong>${activeMetrics.fp}</strong>
+        </div>
+        <div class="cm-cell is-off" style="--cell-a:${alphaCell(activeMetrics.fn)}">
+          <span class="cm-tag">FN · 漏召回</span>
+          <strong>${activeMetrics.fn}</strong>
+        </div>
+        <div class="cm-cell is-diag" style="--cell-a:${alphaCell(activeMetrics.tn)}">
+          <span class="cm-tag">TN · 正确拦截</span>
+          <strong>${activeMetrics.tn}</strong>
+        </div>
+      </div>
+    </div>` : ''}
+    <div class="learner-gate-note ${st.promoted ? 'is-ok' : ''}">${gateNote}</div>
+  `;
 }
 
-export async function loadProfileFactsForSettings() {
-  if (!els.profileFactsList && !els.profileCountPill) return;
+export async function refreshLearnerStudio() {
+  const pill = els.learnerModelPill;
+  const body = els.learnerStudioBody;
+  if (!pill && !body) return;
   try {
-    const res = await api('/api/profile');
-    renderProfileFactsList(Array.isArray(res.facts) ? res.facts : []);
+    const st = (await api('/api/memory/learner')) as import('../lib/types.js').LearnerStatus;
+    if (pill) {
+      const label = st.activeModel === 'residual_mlp'
+        ? 'L2 残差 MLP · 已生效'
+        : (st.activeModel === 'linear_bayes'
+          ? 'L1 贝叶斯线性 · 已生效'
+          : `L0 效用原型 · ${st.labeledCount} 条`);
+      pill.textContent = label;
+      pill.classList.toggle('is-hybrid', st.promoted);
+    }
+    if (body) body.innerHTML = renderLearnerStudioHtml(st);
   } catch {
-    renderProfileFactsList([]);
+    if (pill) pill.textContent = 'L0 效用原型';
   }
 }
 
-export async function addProfileFactFromSettings() {
-  const input = els.profileFactInput;
-  const catSel = els.profileCatSelect;
-  const btn = els.btnAddProfileFact;
-  const text = input?.value.trim() || '';
-  if (text.length < 2) {
-    toast('请先输入至少 2 个字的画像内容', true);
-    return;
-  }
-  if (btn) btn.disabled = true;
-  try {
-    await api('/api/profile', {
-      method: 'POST',
-      body: JSON.stringify({
-        category: catSel?.value || 'preference',
-        fact: text,
-        pinned: true,
-      }),
-    });
-    if (input) input.value = '';
-    await loadProfileFactsForSettings();
-    toast('已添加到长期画像并置顶');
-  } catch (err) {
-    toast(errorMessage(err, '添加画像失败'), true);
-  } finally {
-    if (btn) btn.disabled = false;
-  }
-}
-
-export async function extractProfileFromSettings() {
-  const btn = els.btnExtractProfileRecent;
+export async function trainLearnerFromSettings() {
+  const btn = els.btnTrainLearner;
   if (!btn) return;
   btn.disabled = true;
   const orig = btn.textContent;
-  btn.textContent = '提炼中…';
+  btn.textContent = '训练评估中…';
   try {
-    const payload = state.sessionId ? { sessionId: state.sessionId } : { limit: 5 };
-    const r = await api('/api/profile/extract', { method: 'POST', body: JSON.stringify(payload) });
-    await loadProfileFactsForSettings();
-    toast(`画像提炼完成：新增 ${r.added || 0}、更新 ${r.updated || 0}（共 ${r.totalFacts || 0} 条）`);
+    const st = (await api('/api/memory/learner/train', { method: 'POST', body: '{}' })) as import('../lib/types.js').LearnerStatus;
+    await refreshLearnerStudio();
+    if (st.labeledCount < 20) {
+      toast(`当前仅 ${st.labeledCount} 条有效标注，满 20 条后可训练 L1 贝叶斯线性头`);
+    } else if (st.promoted) {
+      const name = st.activeModel === 'residual_mlp' ? 'L2 残差 MLP' : 'L1 贝叶斯线性头';
+      toast(`${name} 已通过双门禁上线（AUC ${st.learnedMetrics?.auc.toFixed(3)} · MCC ${st.learnedMetrics?.mcc.toFixed(3)}）`);
+    } else {
+      toast(st.rejectReason || '验证集未超过基线，已保持原权重');
+    }
   } catch (err) {
-    toast(errorMessage(err, '提炼画像失败'), true);
+    toast(errorMessage(err, '训练评估失败'), true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
+  }
+}
+
+export async function resetLearnerFromSettings() {
+  const ok = await confirmDialog({
+    title: '重置旁路学习权重？',
+    message: '仅清空已训练的线性/神经网络旁路权重并退回纯 v2 基线；你之前点过的全部 👍/👎 历史标注都会完整保留，随时可重新训练。',
+    confirmLabel: '重置权重',
+  });
+  if (!ok) return;
+  try {
+    await api('/api/memory/learner/reset', { method: 'POST', body: '{}' });
+    await refreshLearnerStudio();
+    toast('已重置为纯 v2 基线（历史标注已保留）');
+  } catch (err) {
+    toast(errorMessage(err, '重置失败'), true);
+  }
+}
+
+export async function extractStructFromSettings() {
+  const btn = els.btnExtractStructNow;
+  if (!btn) return;
+  btn.disabled = true;
+  const orig = btn.textContent;
+  btn.textContent = '提取中…';
+  try {
+    const payload = state.sessionId ? { sessionId: state.sessionId, limit: 12 } : { limit: 12 };
+    const r = await api('/api/memory/extract', { method: 'POST', body: JSON.stringify(payload) });
+    await refreshSearchStatusBadge();
+    toast(`提取完成：处理 ${r.processed || 0} 块（跳过 ${r.skipped || 0}），新增 ${r.triggersAdded || 0} 触发 / ${r.entitiesAdded || 0} 实体`);
+  } catch (err) {
+    toast(errorMessage(err, '结构化提取失败'), true);
   } finally {
     btn.disabled = false;
     btn.textContent = orig;
@@ -237,7 +350,7 @@ export async function testRerankFromSettings() {
     if (embBaseUrl) payload.embeddingBaseUrl = embBaseUrl;
     if (embApiKey) payload.embeddingApiKey = embApiKey;
     const r = await api('/api/test-rerank', { method: 'POST', body: JSON.stringify(payload) });
-    toast(`Reranker 连通正常：${r.model}（${r.ms}ms${r.keyReused ? '，已复用 Embedding Key' : ''}）`);
+    toast(`Reranker 连通正常：${r.model}（${r.ms}ms${r.multimodal ? ' · 支持视觉' : ''}${r.keyReused ? '，已复用 Embedding Key' : ''}）`);
   } catch (err) {
     toast(errorMessage(err, 'Reranker 测试失败'), true);
   } finally {
@@ -253,15 +366,17 @@ export async function testEmbeddingFromSettings() {
   const orig = btn.textContent;
   btn.textContent = '测试中…';
   try {
-    const payload: Record<string, string> = {};
+    const payload: Record<string, string | number> = {};
     const baseUrl = els.embedBaseUrlInput?.value.trim() || '';
     const apiKey = els.embedApiKeyInput?.value.trim() || '';
     const model = els.embedModelInput?.value.trim() || '';
+    const dim = Number(els.embedDimSelect?.value || 0);
     if (baseUrl) payload.embeddingBaseUrl = baseUrl;
     if (apiKey) payload.embeddingApiKey = apiKey;
     if (model) payload.embeddingModel = model;
+    if (dim > 0) payload.embeddingDimension = dim;
     const r = await api('/api/test-embedding', { method: 'POST', body: JSON.stringify(payload) });
-    toast(`Embedding 连通正常：${r.model}（${r.dim} 维，${r.ms}ms）`);
+    toast(`Embedding 连通正常：${r.model}（${r.dim} 维${r.multimodal ? ' · 支持视觉' : ''}，${r.ms}ms）`);
   } catch (err) {
     toast(errorMessage(err, 'Embedding 测试失败'), true);
   } finally {
@@ -313,9 +428,9 @@ export async function saveSettings() {
     baseUrl?: string; webSearch: boolean; readUrl: boolean; thinking: boolean;
     safety: boolean; title: boolean; systemPrompt: string; apiKey?: string;
     autoCompact?: boolean; autoCompactThreshold?: number;
-    embeddingBaseUrl?: string; embeddingApiKey?: string; embeddingModel?: string;
+    embeddingBaseUrl?: string; embeddingApiKey?: string; embeddingModel?: string; embeddingDimension?: number;
     rerankBaseUrl?: string; rerankApiKey?: string; rerankModel?: string;
-    profileAutoExtract?: boolean; agenticRecall?: boolean;
+    structAutoExtract?: boolean;
   } = {
     baseUrl: els.baseUrlInput.value.trim() || undefined,
     webSearch: els.searchCheck.checked,
@@ -333,14 +448,14 @@ export async function saveSettings() {
   }
   if (els.embedBaseUrlInput) patch.embeddingBaseUrl = els.embedBaseUrlInput.value.trim();
   if (els.embedModelInput) patch.embeddingModel = els.embedModelInput.value.trim();
+  if (els.embedDimSelect) patch.embeddingDimension = Number(els.embedDimSelect.value || 0);
   const embKey = els.embedApiKeyInput?.value.trim() || '';
   if (embKey) patch.embeddingApiKey = embKey;
   if (els.rerankBaseUrlInput) patch.rerankBaseUrl = els.rerankBaseUrlInput.value.trim();
   if (els.rerankModelInput) patch.rerankModel = els.rerankModelInput.value.trim();
   const rrKey = els.rerankApiKeyInput?.value.trim() || '';
   if (rrKey) patch.rerankApiKey = rrKey;
-  if (els.profileAutoExtractCheck) patch.profileAutoExtract = els.profileAutoExtractCheck.checked;
-  if (els.agenticRecallCheck) patch.agenticRecall = els.agenticRecallCheck.checked;
+  if (els.structAutoExtractCheck) patch.structAutoExtract = els.structAutoExtractCheck.checked;
   const key = els.apiKeyInput.value.trim();
   if (key) patch.apiKey = key;
 

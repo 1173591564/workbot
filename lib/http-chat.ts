@@ -12,6 +12,8 @@ import { deepestLeaf,
   findNode,
   toApiMessages,
   userContent,
+  isBoundarySeedNeeded,
+  setBoundarySeedNeeded,
 } from './sessions.js';
 import {
   runChat,
@@ -47,11 +49,21 @@ import { computeSessionContextBudget, normalizeUsage } from './token-budget.js';
 import { recordUsage } from './usage.js';
 import { activeCheckpointForPath, formatWorkingMemoryForPrompt, hasMemoryContent, toBudgetCheckpointHint } from './memory.js';
 import { compactSessionMemory } from './memory-compactor.js';
-import { scheduleProfileExtraction } from './user-profile.js';
-import { orchestrateCrossSessionRecall } from './agentic-recall.js';
-import { onUserFollowupForFeedback, recordTurnRecallTrace } from './feedback-learner.js';
-import { saveBlockDetail } from './block-store.js';
-import { indexDetailMetaSlice } from './search-index.js';
+import {
+  computeActiveWindowContext,
+  formatMemoryContextEnvelope,
+  getBlock,
+  getTurnRecall,
+  saveBlockAttachment,
+  saveTurnRecall,
+} from './block-store.js';
+import { buildBlockFeatureForRescue, recallForTurn } from './recall.js';
+import { executeMemoryTool, MEMORY_TOOL_NAMES, MEMORY_TOOLS } from './memory-tools.js';
+import { scheduleStructExtraction } from './struct-extractor.js';
+import { indexBlockVisualVector } from './search-index.js';
+import { recordToolRescueFn, recordTurnExposures } from './feedback.js';
+import { formatDateYmd } from './tokenizer.js';
+import type { RecallItem } from './types.js';
 import {
   json,
   readJsonBody,
@@ -205,7 +217,7 @@ export async function handleChat(req: Req, res: Res, { pathname, method }: Route
     }
 
     // v4-pro 不支持官方联网工具：切到它时前端要提示，避免用户以为还在联网
-    const toolsOff = !supportsServerTools(model);
+    const toolsOff = !supportsServerTools(model, cfg.baseUrl);
 
     let session = sessionId ? getSession(sessionId) : null;
     // 带了个不存在的 sessionId（比如换了浏览器/清了数据）：直接开新会话，
@@ -373,31 +385,19 @@ export async function handleChat(req: Req, res: Res, { pathname, method }: Route
     if (!regenFrom) send({ type: 'user', id: userNode?.id || null, parentId: userNode?.parentId || null });
     else send({ type: 'user', id: userNode.id, parentId: userNode.parentId || null });
 
-    // Tier 3 冷细节归档：深度模式文本/代码附件不再用完即丢，落盘到 data/details/ 并写入极短回执切片（答完自动重绑至 assistant Block）
+    // 冷附件归档：深度模式文本/代码附件落盘到 data/details/ 并写入 blockAttachments + attachment_fts（答完自动重绑至 assistant Block）
     if (!regenFrom && userNode && deepTextFiles.length > 0) {
       try {
-        const metaParts: string[] = [];
         for (const tf of deepTextFiles) {
-          saveBlockDetail({
+          saveBlockAttachment({
             sessionId: session.id,
             blockId: userNode.id,
-            nodeId: userNode.id,
-            kind: 'attachment',
-            toolName: 'attachment',
+            kind: 'file',
             title: tf.name,
             payload: { name: tf.name, text: tf.text },
-            sourceCreatedAt: userNode.createdAt,
+            createdAt: userNode.createdAt,
           });
-          metaParts.push(`${tf.name}：${tf.text.replace(/\s+/g, ' ').trim().slice(0, 90)}`);
         }
-        indexDetailMetaSlice({
-          sessionId: session.id,
-          blockId: userNode.id,
-          nodeId: userNode.id,
-          title: session.title,
-          sourceCreatedAt: userNode.createdAt,
-          content: `[附件] ${metaParts.join('；')}`,
-        });
       } catch (err) {
         console.warn(`[block-store] 深度附件归档跳过（${session.id}）：${errorMessage(err)}`);
       }
@@ -422,7 +422,10 @@ export async function handleChat(req: Req, res: Res, { pathname, method }: Route
             trigger: 'auto',
             excludeTailNodeId: userNode.id,
             activeSurfaceTitles: activeTitles,
-            onHermesRotate: (sid, nextGen) => surfaces.migrateHermesGen(sid, nextGen),
+            onCompactionCommitted: (sid) => {
+              const liveAfter = getSession(sid);
+              if (liveAfter?.hermesGen) surfaces.migrateHermesGen(sid, liveAfter.hermesGen);
+            },
             signal: deep ? undefined : abort.signal,
           });
           session = getSession(session.id) || session;
@@ -451,44 +454,58 @@ export async function handleChat(req: Req, res: Res, { pathname, method }: Route
 
     // 计算当前活跃记忆检查点：若本会话存在已压缩水位线，允许跨会话召回按需下钻「水位线之前已被移出上下文」的早期原话
     const activeCp = activeCheckpointForPath(session, userNode.parentId || null);
-    let preWatermarkNodeIds: Set<string> | null = null;
-    if (activeCp?.watermarkNodeId) {
-      const curPath = pathOf(session, userNode.parentId || null);
-      const wmIdx = curPath.findIndex((n) => n.id === activeCp.watermarkNodeId);
-      if (wmIdx >= 0) {
-        preWatermarkNodeIds = new Set(curPath.slice(0, wmIdx + 1).map((n) => n.id));
-      }
-    }
+    // 窗口级统一隔离与增量去重（CONTRACT-V2 §3.5）：
+    // 只扫描当前活跃路径 [watermarkNodeId 之后 .. parentId] 计算 visibleBlockIds 与历史轮次原样回放信封。
+    const activeWindow = computeActiveWindowContext(session, userNode ? (userNode.parentId || null) : null, activeCp);
 
-    // 跨会话主动 RAG 召回 + 独立用户长期画像注入（统一编排器，唯一事实源）
+    const firstTurnImage = files.find((f) => typeof f.image === 'string' && f.image.startsWith('data:image/')) || null;
+    const queryImage = firstTurnImage?.image || null;
+
     let recallBlock = '';
-    let recalledBlockIds: string[] = [];
-    let recalledFactIds: string[] = [];
-    if (userDisplayText) {
-      if (!regenFrom) {
-        // 异步触发上一轮 Q1-A1-Q2（或五元组）在线效用学习，绝不阻塞主对话流
-        void onUserFollowupForFeedback(session.id, userDisplayText).catch((): null => null);
-      }
-      const rec = await orchestrateCrossSessionRecall({
-        query: userDisplayText,
-        sessionId: session.id,
-        recall: body.recall !== false,
-        forceAgentic: body.agenticRecall === true,
-        exposeEscapeHatch: deep,
-        allowCurrentSessionNodeIds: preWatermarkNodeIds,
-        signal: deep ? undefined : abort.signal,
-        onTrace: (step) => trySend({ type: 'recall_trace', step }),
-      });
-      if (rec.recallBlock) {
-        recallBlock = rec.recallBlock;
-        recalledBlockIds = rec.recallItems.map((it) => it.blockId).filter((id): id is string => Boolean(id));
-        recalledFactIds = rec.profileFacts.map((f) => f.id).filter(Boolean);
-        trySend({
-          type: 'recall',
-          items: rec.recallItems,
-          ...(rec.profileFacts.length ? { profileFacts: rec.profileFacts } : {}),
-          ...(rec.usedAgentic ? { agentic: true, trace: rec.recallTrace } : {}),
+    let turnQueryVec: Float32Array | null = null;
+    const autoInjectedBlockIds = new Set<string>();
+    if (userNode) {
+      if (regenFrom) {
+        // 同提问节点重生成回答：直接复用该 userNode 已落账的 turnRecalls（保 KV 缓存）
+        const existing = getTurnRecall(userNode.id);
+        if (existing) {
+          recallBlock = formatMemoryContextEnvelope(existing.payload);
+          for (const bid of existing.blockIds) autoInjectedBlockIds.add(bid);
+        }
+      } else if ((userDisplayText || queryImage) && body.recall !== false) {
+        const rec = await recallForTurn({
+          query: userDisplayText || '图片内容回忆',
+          queryImage,
+          excludeBlockIds: activeWindow.visibleBlockIds,
+          excludeSessionId: activeWindow.entireSessionVisible ? session.id : null,
+          signal: deep ? undefined : abort.signal,
         });
+        turnQueryVec = rec.queryVec;
+        if (rec.exposureSnapshots.length > 0) {
+          try {
+            recordTurnExposures({
+              userNodeId: userNode.id,
+              sessionId: session.id,
+              queryText: userDisplayText || '图片内容回忆',
+              queryVec: rec.queryVec,
+              snapshots: rec.exposureSnapshots,
+            });
+          } catch (err) {
+            console.warn(`[feedback] 曝光快照落库跳过：${errorMessage(err)}`);
+          }
+        }
+        if (rec.payload && rec.payload.blocks.length > 0) {
+          saveTurnRecall(userNode.id, session.id, rec.payload);
+          recallBlock = rec.promptBlock;
+          for (const bid of rec.blockIds) autoInjectedBlockIds.add(bid);
+          trySend({
+            type: 'recall',
+            userNodeId: userNode.id,
+            learnerModel: rec.learnerModel,
+            items: rec.items,
+            blocks: rec.payload.blocks,
+          });
+        }
       }
     }
 
@@ -516,23 +533,20 @@ export async function handleChat(req: Req, res: Res, { pathname, method }: Route
           send: trySend,
           signal: abort.signal,
         });
-        scheduleProfileExtraction(session.id);
-        if (recalledBlockIds.length || recalledFactIds.length) {
-          const latestSess = getSession(session.id);
-          const latestPath = latestSess ? pathOf(latestSess) : [];
-          const lastAssist = [...latestPath].reverse().find((n) => n.role === 'assistant');
-          if (lastAssist?.content) {
-            recordTurnRecallTrace({
-              sessionId: session.id,
-              turnId: lastAssist.id,
-              query1: userDisplayText,
-              answer1: lastAssist.content,
-              recalledBlockIds,
-              recalledFactIds,
-              createdAt: Date.now(),
-            });
-          }
+        if (queryImage) {
+          const fresh = getSession(session.id);
+          const leafNode = fresh?.leafId ? findNode(fresh, fresh.leafId) : null;
+          const targetBlockId = leafNode?.role === 'assistant' ? leafNode.id : userNode.id;
+          void indexBlockVisualVector({
+            sessionId: session.id,
+            blockId: targetBlockId,
+            image: queryImage,
+            imageName: firstTurnImage?.name || 'image',
+            caption: userDisplayText,
+            createdAt: leafNode?.createdAt || userNode.createdAt,
+          });
         }
+        scheduleStructExtraction(session.id);
       } finally {
         clearInterval(heartbeat);
         // 锁由 runDeepTurn 的 finally 按引用释放。这里绝不能无条件 delete：
@@ -544,15 +558,17 @@ export async function handleChat(req: Req, res: Res, { pathname, method }: Route
     const memoryBlock = activeCp && hasMemoryContent(activeCp.memory)
       ? formatWorkingMemoryForPrompt(activeCp.memory)
       : '';
-    const messages = toApiMessages(session, cfg.systemPrompt, userNode.parentId || null, {
+    const messages: any[] = toApiMessages(session, cfg.systemPrompt, userNode.parentId || null, {
       memoryBlock: memoryBlock || undefined,
       watermarkNodeId: activeCp?.watermarkNodeId || null,
-      recallBlock: recallBlock || undefined,
+      turnRecallEnvelopes: activeWindow.envelopeByUserNodeId,
     });
-    // 本轮提问带上图片 base64（只在这一次请求里），历史轮次靠 file_id
+    // 本轮增量记忆附着在当轮 user 消息前（绝不塞头部 system，最大化前缀 KV 缓存命中）
+    const baseUserText = regenFrom ? userNode.content : text;
+    const currentUserText = recallBlock ? `${recallBlock}\n\n${baseUserText}` : baseUserText;
     messages.push({
       role: 'user',
-      content: regenFrom ? userContent(userNode.content, userNode.files) : userContent(text, files),
+      content: regenFrom ? userContent(currentUserText, userNode.files) : userContent(currentUserText, files),
     });
 
     let content = '';
@@ -656,26 +672,131 @@ export async function handleChat(req: Req, res: Res, { pathname, method }: Route
         messages: msgs,
         model,
         cfg,                     // 带上本轮覆盖过的配置（useSearch 等）
+        sessionId: session.id,
         signal: abort.signal,
         emit: emitFn,
+        clientTools: body.recall !== false ? MEMORY_TOOLS : undefined,
       });
 
     try {
+      let workingMsgs = messages;
       let result;
       try {
-        result = await invokeChat(messages);
+        result = await invokeChat(workingMsgs);
       } catch (firstErr) {
         // 历史轮次的 file_id 可能已被删除、过期或属于另一把 API Key：
         // 若还没吐出任何内容，摘掉失效 file_id 降级为文本占位后自动重试一次。
         const missing = !content && !reasoning && !toolLog.length ? extractMissingFileIds(firstErr) : null;
         if (missing && missing.size) {
-          const cleaned = stripMissingFileIds(messages, missing);
+          workingMsgs = stripMissingFileIds(workingMsgs, missing);
           trySend({ type: 'notice', text: '部分历史附件已失效，已自动跳过并继续回答' });
-          result = await invokeChat(cleaned);
+          result = await invokeChat(workingMsgs);
         } else {
           throw firstErr;
         }
       }
+
+      // 轻量只读记忆工具循环（最多 4 轮）：主模型按需自主调 memory_search / memory_read_block / memory_read_attachment 等
+      let memToolRound = 0;
+      const rescuedBlockIds = new Set<string>();
+      const memToolScope = {
+        excludeBlockIds: activeWindow.visibleBlockIds,
+        excludeSessionId: activeWindow.entireSessionVisible ? session.id : null,
+      };
+      while (
+        result.finishReason === 'tool_calls'
+        && Array.isArray(result.toolCalls)
+        && result.toolCalls.length > 0
+        && memToolRound < 4
+      ) {
+        const memCalls = result.toolCalls.filter((tc) => MEMORY_TOOL_NAMES.has(tc.function.name));
+        if (!memCalls.length) break;
+        memToolRound += 1;
+        workingMsgs = [
+          ...workingMsgs,
+          { role: 'assistant', content: result.content || null, tool_calls: memCalls },
+        ];
+        for (const tc of memCalls) {
+          const t0 = Date.now();
+          const key = `mem:${memToolRound}:${tc.id}`;
+          const label = `记忆工具：${tc.function.name}`;
+          toolLog.push({ key, tool: tc.function.name, label, status: 'running', ts: t0 });
+          trySend({ type: 'tool_start', key, tool: tc.function.name, label });
+          const out = await executeMemoryTool(tc.function.name, tc.function.arguments, memToolScope);
+          const ms = Date.now() - t0;
+          const logItem = toolLog.find((x) => x.key === key);
+          if (logItem) {
+            logItem.status = out.ok ? 'ok' : 'fail';
+            logItem.ms = ms;
+          }
+          trySend({ type: 'tool_result', key, ok: out.ok, ms });
+          // FN 盲区探针：若主模型靠 memory_search / memory_timeline / memory_read_block 捞出了自动召回漏掉的块，记为 tool_rescue 弱正例并推前端
+          if (out.ok && userNode && rescuedBlockIds.size < 3) {
+            try {
+              const parsedOut = JSON.parse(out.text) as Record<string, unknown>;
+              const foundIds: string[] = [];
+              if (tc.function.name === 'memory_read_block' && typeof parsedOut.blockId === 'string') {
+                foundIds.push(parsedOut.blockId);
+              } else if (tc.function.name === 'memory_search' && Array.isArray(parsedOut.blocks)) {
+                for (const b of parsedOut.blocks.slice(0, 3)) {
+                  if (b && typeof (b as { blockId?: unknown }).blockId === 'string') {
+                    foundIds.push((b as { blockId: string }).blockId);
+                  }
+                }
+              } else if (tc.function.name === 'memory_timeline' && Array.isArray(parsedOut.entries)) {
+                for (const e of parsedOut.entries.slice(0, 2)) {
+                  if (e && typeof (e as { blockId?: unknown }).blockId === 'string') {
+                    foundIds.push((e as { blockId: string }).blockId);
+                  }
+                }
+              }
+              for (const bid of foundIds) {
+                if (rescuedBlockIds.size >= 3) break;
+                if (!bid || autoInjectedBlockIds.has(bid) || activeWindow.visibleBlockIds.has(bid) || rescuedBlockIds.has(bid)) continue;
+                const blk = getBlock(bid);
+                if (!blk || !blk.isActive) continue;
+                rescuedBlockIds.add(bid);
+                const feat = buildBlockFeatureForRescue(bid, turnQueryVec);
+                recordToolRescueFn({
+                  userNodeId: userNode.id,
+                  sessionId: session.id,
+                  blockId: bid,
+                  queryText: userDisplayText,
+                  queryVec: turnQueryVec,
+                  features: feat?.features,
+                  baseScore: feat?.baseScore ?? 0.25,
+                });
+                const refSess = getSession(blk.sessionId);
+                const uRef = blk.userNodeId ? refSess?.nodes?.find((x) => x.id === blk.userNodeId) : null;
+                const aRef = blk.assistantNodeId ? refSess?.nodes?.find((x) => x.id === blk.assistantNodeId) : null;
+                const rescueItem: RecallItem = {
+                  blockId: bid,
+                  sessionId: blk.sessionId,
+                  sessionTitle: refSess?.title || '历史对话',
+                  nodeId: blk.assistantNodeId || blk.userNodeId,
+                  snippet: String(uRef?.content || aRef?.content || '').replace(/\s+/g, ' ').slice(0, 140),
+                  score: feat?.baseScore ?? 0.25,
+                  baseScore: feat?.baseScore ?? 0.25,
+                  matchType: 'hybrid',
+                  sourceDate: formatDateYmd(blk.createdAt) || '',
+                  sourceCreatedAt: blk.createdAt,
+                  wasMissed: true,
+                  feedback: 2,
+                  feedbackReason: 'tool_rescue',
+                };
+                trySend({ type: 'recall_rescue', userNodeId: userNode.id, item: rescueItem });
+              }
+            } catch { /* 非 JSON 工具输出跳过 */ }
+          }
+          workingMsgs.push({
+            role: 'tool',
+            tool_call_id: tc.id,
+            content: out.text,
+          });
+        }
+        result = await invokeChat(workingMsgs);
+      }
+
       normalizedUsage = normalizeUsage(result.usage);
       trySend({ type: 'done', usage: normalizedUsage || undefined, finishReason: result.finishReason });
     } catch (err) {
@@ -724,45 +845,39 @@ export async function handleChat(req: Req, res: Res, { pathname, method }: Route
           : undefined,
       });
       setLeaf(session.id, assistantNode?.id || userNode.id);
-      // Tier 3 冷细节归档：快速模式联网搜索/读页结果与引用来源落入 blockDetails（绝不进原始 HTML 到向量池，只补 1 条极短回执切片）
+      // 多模态图片向量异步入库（不往 nodes 表存大体积 base64，但保留跨模态视觉召回能力）
+      if (assistantNode && queryImage) {
+        void indexBlockVisualVector({
+          sessionId: session.id,
+          blockId: assistantNode.id,
+          image: queryImage,
+          imageName: firstTurnImage?.name || 'image',
+          caption: userDisplayText,
+          createdAt: assistantNode.createdAt,
+        });
+      }
+      // 冷附件归档：快速模式联网搜索/读页结果与引用来源落入 blockAttachments + attachment_fts（零向量污染）
       const annList = Array.isArray(annotations) ? (annotations as import('./types.js').UrlCitation[]) : [];
       const scList = Array.isArray(serverCalls) ? (serverCalls as object[]) : [];
-      if (assistantNode && (toolLog.length || annList.length || scList.length)) {
+      const externalToolLog = toolLog.filter((t) => !MEMORY_TOOL_NAMES.has(t.tool));
+      if (assistantNode && (externalToolLog.length || annList.length || scList.length)) {
         try {
-          const searchLabels = toolLog.map((t) => t.label).filter(Boolean).slice(0, 3);
-          const sourceTitles: string[] = [];
-          for (const t of toolLog) {
-            for (const it of t.items || []) {
-              if (it.title) sourceTitles.push(String(it.title).slice(0, 50));
-              if (sourceTitles.length >= 4) break;
-            }
-          }
+          const searchLabels = externalToolLog.map((t) => t.label).filter(Boolean).slice(0, 3);
           const summaryTitle = searchLabels.join('、').slice(0, 120) || '联网检索与来源引用';
-          saveBlockDetail({
+          saveBlockAttachment({
             sessionId: session.id,
             blockId: assistantNode.id,
-            nodeId: assistantNode.id,
             kind: 'web_search',
-            toolName: toolLog[0]?.tool || 'deepseek_web_search',
             title: summaryTitle,
             payload: {
-              tools: toolLog,
+              tools: externalToolLog,
               annotations: annList,
               serverCalls: scList,
             },
-            sourceCreatedAt: assistantNode.createdAt,
-          });
-          const metaLine = `[工具回执] ${summaryTitle}${sourceTitles.length ? `（来源：${sourceTitles.join('；')}）` : ''}`;
-          indexDetailMetaSlice({
-            sessionId: session.id,
-            blockId: assistantNode.id,
-            nodeId: assistantNode.id,
-            title: session.title,
-            sourceCreatedAt: assistantNode.createdAt,
-            content: metaLine,
+            createdAt: assistantNode.createdAt,
           });
         } catch (err) {
-          console.warn(`[block-store] 快速模式工具细节归档跳过（${session.id}）：${errorMessage(err)}`);
+          console.warn(`[block-store] 快速模式工具附件归档跳过（${session.id}）：${errorMessage(err)}`);
         }
       }
       if (normalizedUsage) {
@@ -786,18 +901,7 @@ export async function handleChat(req: Req, res: Res, { pathname, method }: Route
         ...(freshForBudget ? { contextBudget: computeSessionContextBudget(freshForBudget, budgetHint) } : {}),
       });
       trySend({ type: 'title', title: getSession(session.id)?.title || '新对话' });
-      scheduleProfileExtraction(session.id);
-      if ((recalledBlockIds.length || recalledFactIds.length) && content) {
-        recordTurnRecallTrace({
-          sessionId: session.id,
-          turnId: assistantNode?.id || userNode.id,
-          query1: userDisplayText,
-          answer1: content,
-          recalledBlockIds,
-          recalledFactIds,
-          createdAt: Date.now(),
-        });
-      }
+      scheduleStructExtraction(session.id);
     } else {
       // 中止/失败：提问已经落库了，分支停在这条提问上，重试时可以复用它。
       // 但重新生成场景下 userNode 已有旧回答子节点——leaf 必须落到最深的

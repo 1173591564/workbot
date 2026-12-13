@@ -29,9 +29,19 @@ export class UserError extends Error {
   }
 }
 
-/** 联网工具与文件解析都只支持 deepseek-flash */
-export const MODELS = ['deepseek-flash', 'deepseek-v4-pro'];
-export function supportsServerTools(model: string): boolean {
+/** 联网工具与文件解析仅支持官方 DeepSeek API 的 deepseek-flash */
+export const MODELS = ['deepseek-flash', 'deepseek-v4-pro', 'deepseek-v4.1-flash'];
+export function isOpenCodeBaseUrl(baseUrl?: string | null): boolean {
+  if (!baseUrl) return false;
+  try {
+    const host = new URL(baseUrl).hostname.toLowerCase();
+    return host === 'opencode.ai' || host.endsWith('.opencode.ai');
+  } catch {
+    return false;
+  }
+}
+export function supportsServerTools(model: string, baseUrl?: string | null): boolean {
+  if (isOpenCodeBaseUrl(baseUrl)) return false;
   return model === 'deepseek-flash';
 }
 
@@ -40,8 +50,24 @@ function endpoint(baseUrl: string | undefined): string {
   return `${base}/chat/completions`;
 }
 
+export interface ClientToolCall {
+  id: string;
+  type: 'function';
+  function: { name: string; arguments: string };
+}
+
 /** 构造请求体：把设置翻译成官方参数 */
-export function buildBody({ messages, model, cfg }: { messages: unknown; model: string; cfg: any }) {
+export function buildBody({
+  messages,
+  model,
+  cfg,
+  clientTools,
+}: {
+  messages: unknown;
+  model: string;
+  cfg: any;
+  clientTools?: readonly object[];
+}) {
   const body = {
     model,
     messages,
@@ -51,7 +77,7 @@ export function buildBody({ messages, model, cfg }: { messages: unknown; model: 
     model: string; messages: unknown; stream: boolean;
     stream_options: { include_usage: boolean };
     thinking?: { type: string }; safety_check?: { level: string };
-    title?: { enabled: boolean }; tools?: { type: string }[]; tool_choice?: string;
+    title?: { enabled: boolean }; tools?: object[]; tool_choice?: string;
   };
 
   // 思考模式：新版模型默认开启思考，必须显式传 disabled 才能真正关闭
@@ -59,14 +85,25 @@ export function buildBody({ messages, model, cfg }: { messages: unknown; model: 
   if (cfg.safety) body.safety_check = { level: 'high' };
   if (cfg.title) body.title = { enabled: true };
 
-  if (supportsServerTools(model)) {
-    const tools = [];
-    if (cfg.webSearch !== false) tools.push({ type: 'deepseek_web_search' });
-    if (cfg.readUrl !== false) tools.push({ type: 'deepseek_read_url' });
-    if (tools.length) {
-      body.tools = tools;
-      body.tool_choice = 'auto';
+  const tools: object[] = [];
+  let hasServerWebTools = false;
+  if (supportsServerTools(model, cfg?.baseUrl)) {
+    if (cfg.webSearch !== false) {
+      tools.push({ type: 'deepseek_web_search' });
+      hasServerWebTools = true;
     }
+    if (cfg.readUrl !== false) {
+      tools.push({ type: 'deepseek_read_url' });
+      hasServerWebTools = true;
+    }
+  }
+  // DeepSeek 官方约束：非思考模式下禁止将 client function tools 与 deepseek_web_search 混发
+  if (Array.isArray(clientTools) && clientTools.length > 0 && (!hasServerWebTools || cfg.thinking === true)) {
+    tools.push(...clientTools);
+  }
+  if (tools.length) {
+    body.tools = tools;
+    body.tool_choice = 'auto';
   }
   return body;
 }
@@ -90,12 +127,16 @@ export async function runChat({
   signal,
   emit,
   cfg: cfgIn,
+  sessionId,
+  clientTools,
 }: {
   messages: unknown;
   model?: string;
   signal?: AbortSignal;
   emit: (evt: any) => void;
   cfg?: any;
+  sessionId?: string | null;
+  clientTools?: readonly object[];
 }) {
   // cfg 可以由调用方传入（本轮已按请求覆盖过），没传才回落到全局配置
   const cfg = cfgIn || getConfig();
@@ -103,7 +144,7 @@ export async function runChat({
     throw new UserError('还没有配置 DeepSeek API Key。点左下角「设置」填入以 sk- 开头的密钥即可开始聊天。', 400);
   }
 
-  const body = buildBody({ messages, model, cfg });
+  const body = buildBody({ messages, model, cfg, clientTools });
 
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), REQUEST_TIMEOUT_MS);
@@ -120,6 +161,14 @@ export async function runChat({
         'Content-Type': 'application/json',
         Accept: 'text/event-stream',
         Authorization: `Bearer ${cfg.apiKey}`,
+        ...(isOpenCodeBaseUrl(cfg.baseUrl)
+          ? {
+              'x-opencode-session': (() => {
+                const raw = String(sessionId || '').trim().replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 64);
+                return raw ? (raw.startsWith('ses_') ? raw : `ses_${raw}`) : 'ses_workbot';
+              })(),
+            }
+          : {}),
       },
       body: JSON.stringify(body),
     });
@@ -167,6 +216,7 @@ export async function runChat({
   let serverCalls: any[] | null = null;
   let annotations: any[] | null = null;
   let title = '';
+  const toolCallsByIdx = new Map<number, ClientToolCall>();
 
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
@@ -198,6 +248,19 @@ export async function runChat({
     if (delta.content) {
       content += delta.content;
       emit({ type: 'content', text: delta.content });
+    }
+    if (Array.isArray(delta.tool_calls)) {
+      for (const tc of delta.tool_calls) {
+        const idx = typeof tc.index === 'number' ? tc.index : toolCallsByIdx.size;
+        let slot = toolCallsByIdx.get(idx);
+        if (!slot) {
+          slot = { id: String(tc.id || `call_${idx}`), type: 'function', function: { name: '', arguments: '' } };
+          toolCallsByIdx.set(idx, slot);
+        }
+        if (typeof tc.id === 'string' && tc.id) slot.id = tc.id;
+        if (typeof tc.function?.name === 'string' && tc.function.name) slot.function.name += tc.function.name;
+        if (typeof tc.function?.arguments === 'string' && tc.function.arguments) slot.function.arguments += tc.function.arguments;
+      }
     }
 
     // 完整结构只在带 finish_reason 的最后一帧出现一次
@@ -293,6 +356,11 @@ export async function runChat({
     signal?.removeEventListener('abort', onAbort);
   }
 
+  const toolCalls = [...toolCallsByIdx.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([, tc]) => tc)
+    .filter((tc) => tc.function.name.trim().length > 0);
+
   emit({ type: 'done', usage, finishReason, serverCalls, annotations, title: title || undefined });
-  return { content, reasoning, usage, finishReason, serverCalls, annotations, title: title || undefined };
+  return { content, reasoning, usage, finishReason, serverCalls, annotations, title: title || undefined, toolCalls };
 }

@@ -195,13 +195,22 @@ test('R1/R2 单元：560 字中文块尾全保留、2.6 万字章节分块、停
     const sqliteMod = await import('node:sqlite').catch(() => null);
     if (sqliteMod) {
       const sdb = openSqliteEngine(join(tmpDir, 'sqlite-plan'), sqliteMod);
-      runMigrations(sdb);
-      const plan = sdb.queryRaw(
-        "EXPLAIN QUERY PLAN SELECT chunkIndex, kind, content FROM searchChunks WHERE nodeId = 'n1' AND chunkIndex IN (0, 2)",
-      );
-      const detail = plan.map((r) => String(r.detail || '')).join(' ');
-      assert.match(detail, /searchChunks_nodeId/, `邻块拼接必须走 searchChunks_nodeId 索引，严禁误选 searchChunks_kind（实际：${detail}）`);
-      sdb.close();
+      try {
+        runMigrations(sdb);
+        const planBlock = sdb.queryRaw(
+          "EXPLAIN QUERY PLAN SELECT id, kind, text FROM memoryIndex WHERE blockId = 'b1' AND kind = 'content'",
+        );
+        const detailBlock = planBlock.map((r) => String(r.detail || '')).join(' ');
+        assert.match(detailBlock, /memoryIndex_block/, `按 blockId 查切片必须走 memoryIndex_block 索引（实际：${detailBlock}）`);
+
+        const planEntity = sdb.queryRaw(
+          "EXPLAIN QUERY PLAN SELECT blockId, sessionId, createdAt FROM memoryIndex WHERE kind = 'entity' AND text = 'nginx' AND isActive = 1",
+        );
+        const detailEntity = planEntity.map((r) => String(r.detail || '')).join(' ');
+        assert.match(detailEntity, /memoryIndex_entity/, `实体精确检索必须走 memoryIndex_entity B-tree 索引（实际：${detailEntity}）`);
+      } finally {
+        sdb.close();
+      }
     }
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
@@ -279,7 +288,7 @@ test('R2/R3 HTTP E2E：同源复用 Key、侧栏+RAG 共用精排、假前提拒
   assert.equal(sideRes.sessions[0]?.reranked, true);
   assert.match(String(sideRes.sessions[0]?.sourceDate || ''), /^\d{4}-\d{2}-\d{2}$/);
 
-  // 5. 跨会话 RAG 召回：注入带 [YYYY-MM-DD] 日期、知识更新提示、以及邻块拼接出的「标准恢复步骤」
+  // 5. 跨会话 RAG 召回：v2 严格 7 字段同构 JSON 信封挂在 user 消息（不污染顶部 system），含精确 date、完整 Q↔A 恢复步骤
   const reqIdx = ds.requests.length;
   const ragEvts = await sseEvents(await bot.chat({
     message: '青铜熔断器触发之后的恢复流程是什么？',
@@ -290,12 +299,21 @@ test('R2/R3 HTTP E2E：同源复用 Key、侧栏+RAG 共用精排、假前提拒
   assert.ok(recallEvt && recallEvt.items.length >= 1, '应召回容灾切换剧本');
   assert.equal(recallEvt.items[0].reranked, true);
   assert.match(String(recallEvt.items[0].sourceDate || ''), /^\d{4}-\d{2}-\d{2}$/);
-  const sentPrompt = JSON.stringify(ds.requests[reqIdx].body.messages);
-  assert.match(sentPrompt, /\[\d{4}-\d{2}-\d{2}\]/, '注入提示词必须标明精确日期 [YYYY-MM-DD]');
-  assert.match(sentPrompt, /较新日期/, '提示词应引导模型按日期消解方案变更');
-  assert.match(sentPrompt, /标准恢复步骤/, '邻块扩展应补全跨块后的恢复步骤');
+  const sentMsgs = ds.requests[reqIdx].body.messages;
+  assert.ok(!sentMsgs.filter((m) => m.role === 'system').some((m) => String(m.content).includes('[MEMORY_CONTEXT]')), '不得把动态召回塞入顶部 system 破坏 KV 缓存');
+  const lastUserMsg = String(sentMsgs.at(-1)?.content || '');
+  assert.match(lastUserMsg, /\[MEMORY_CONTEXT\]/, '应以 [MEMORY_CONTEXT] 信封附着在当轮 user 消息');
+  const envMatch = lastUserMsg.match(/\[MEMORY_CONTEXT\]\n([\s\S]+?)\n\[\/MEMORY_CONTEXT\]/);
+  assert.ok(envMatch, '应解析出标准 JSON 信封');
+  const parsedEnv = JSON.parse(envMatch[1]);
+  assert.equal(parsedEnv.fetch?.truncatedBlock, 'memory_read_block(blockId)');
+  assert.equal(parsedEnv.fetch?.attachment, 'memory_read_attachment(attachmentId)');
+  assert.ok(Array.isArray(parsedEnv.blocks) && parsedEnv.blocks.length >= 1);
+  assert.match(parsedEnv.blocks[0].date, /^\d{4}-\d{2}-\d{2}$/, '注入块必须标明精确日期 YYYY-MM-DD');
+  assert.equal(parsedEnv.blocks[0].status, 'active');
+  assert.match(parsedEnv.blocks[0].a, /标准恢复步骤/, '整块返回应完整包含恢复步骤');
 
-  // 6. 假前提拒答：Reranker 打分 0.07 < 0.35 → 跨会话 RAG 返回 0 条不污染 prompt
+  // 6. 假前提拒答：Reranker 打分 0.07 < 0.15 → 跨会话 RAG 返回 0 条不污染 prompt
   const reqIdxAbst = ds.requests.length;
   const abstEvts = await sseEvents(await bot.chat({
     message: '上次聊的挪威极光冰岛破冰船攻略怎么安排',
@@ -303,7 +321,7 @@ test('R2/R3 HTTP E2E：同源复用 Key、侧栏+RAG 共用精排、假前提拒
     recall: true,
   }));
   assert.equal(abstEvts.some((e) => e.type === 'recall'), false, '假前提低分候选必须被 Reranker 拒答门控拦截');
-  assert.ok(!JSON.stringify(ds.requests[reqIdxAbst].body.messages).includes('跨会话历史参考'));
+  assert.ok(!JSON.stringify(ds.requests[reqIdxAbst].body.messages).includes('[MEMORY_CONTEXT]'));
 
   // 7. 偶发 429 自动短退避重试恢复：单次 429 后应重试成功且保持 reranked=true
   srv.state.failRerankOnce429 = true;

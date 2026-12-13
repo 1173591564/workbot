@@ -19,6 +19,7 @@ interface UrlCitationLike {
   url_citation?: UrlCitationLike;
 }
 import { api, toast } from './http.js';
+import { haptic } from './native.js';
 import { confirmDialog } from './confirm-ui.js';
 import { fmtTokens, formatMsgUsageText, renderContextMeter } from './usage-ui.js';
 import { syncMemoryBtn } from './memory-ui.js';
@@ -239,7 +240,7 @@ export async function openSession(id: string, opts?: { focusNodeId?: string | nu
   state.streamToken += 1;   // 让旧会话里在途的流作废
   const openToken = state.streamToken;
   try {
-    const { session, surfaces, pendingBriefs, contextBudget, sessionUsage, memoryCheckpoint } = await api(`/api/sessions/${id}`);
+    const { session, surfaces, pendingBriefs, contextBudget, sessionUsage, memoryCheckpoint, recalls } = await api(`/api/sessions/${id}`);
     // 等待期间又开了别的会话——这份迟到的响应不得覆盖更新的状态
     if (openToken !== state.streamToken) return;
     hooks.untrackDeepRun();
@@ -251,6 +252,12 @@ export async function openSession(id: string, opts?: { focusNodeId?: string | nu
     state.contextBudget = contextBudget || null;
     state.sessionUsage = sessionUsage || null;
     state.memoryCheckpoint = memoryCheckpoint || null;
+    state.recallByNode.clear();
+    if (recalls && typeof recalls === 'object') {
+      for (const [assistantId, recPayload] of Object.entries(recalls as Record<string, import('./store.js').NodeRecallPayload>)) {
+        if (recPayload?.items?.length) state.recallByNode.set(assistantId, recPayload);
+      }
+    }
     renderContextMeter(state.contextBudget);
     syncMemoryBtn();
     syncSessionSurfaces(surfaces);
@@ -824,8 +831,11 @@ export function addAssistantMessage(text = '', reasoning = '', tools: ToolCard[]
       const normalized: import('./store.js').NodeRecallPayload = Array.isArray(payload)
         ? { items: payload }
         : payload;
-      if (!normalized.items?.length && !normalized.profileFacts?.length) return;
-      renderRecallBar(recallSlot, normalized);
+      if (!normalized.items?.length) return;
+      const fallbackUserId = nodeId
+        ? (state.messages.find((m) => m.id === nodeId)?.parentId || undefined)
+        : undefined;
+      renderRecallBar(recallSlot, normalized, fallbackUserId);
     },
     tools: toolStack,
     actions,
@@ -1042,87 +1052,269 @@ export function fillToolResult(handle: { card: HTMLElement; head: HTMLElement; b
   }
 }
 
-const PROFILE_BADGE_LABELS: Record<string, string> = {
-  preference: '偏好',
-  equipment: '设备',
-  habit: '习惯',
-  constraint: '约束',
-  identity: '身份',
-  project: '项目',
+const RECALL_CHANNEL_LABELS: Record<string, string> = {
+  trigger: '场景',
+  hybrid: '混合',
+  vector: '语义',
+  fts: '词法',
+  entity: '实体',
+  timeline: '时间线',
 };
 
-/** 渲染跨会话主动 RAG 召回、长期用户画像与深度回忆轨迹的可折叠引用条 */
-function renderRecallBar(slot: HTMLElement, payload: import('./store.js').NodeRecallPayload) {
+const SVG_THUMB_UP = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 10v10"/><path d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3.13 3.13 0 0 1 3 3.88Z"/></svg>';
+const SVG_THUMB_DOWN = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 14V4"/><path d="M9 18.12 10 14H4.17a2 2 0 0 1-1.92-2.56l2.33-8A2 2 0 0 1 6.5 2H20a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2.76a2 2 0 0 0-1.79 1.11L12 22a3.13 3.13 0 0 1-3-3.88Z"/></svg>';
+const SVG_CHEVRON = '<svg class="rc-chev" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>';
+
+/** 渲染精修纸墨风格的「记忆召回卡片组」，内置 👍/👎/已过时 实时反馈与全文预览 */
+function renderRecallBar(
+  slot: HTMLElement,
+  payload: import('./store.js').NodeRecallPayload,
+  fallbackUserNodeId?: string,
+) {
+  const prevOpen = slot.querySelector('.recall-box')?.classList.contains('open') || false;
   slot.innerHTML = '';
   const items = payload.items || [];
-  const profileFacts = payload.profileFacts || [];
-  const trace = payload.trace || [];
-  if (!items.length && !profileFacts.length) return;
+  if (!items.length) return;
+  const userNodeId = payload.userNodeId || fallbackUserNodeId || '';
 
-  const box = el('div', 'recall-box');
+  const box = el('div', `recall-box${prevOpen ? ' open' : ''}`);
   const head = el('button', 'recall-head');
   head.type = 'button';
-  head.innerHTML = `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2Z"/></svg>`;
-  const titleParts: string[] = [];
-  if (items.length) titleParts.push(`${items.length} 条历史记忆`);
-  if (profileFacts.length) titleParts.push(`${profileFacts.length} 条用户画像`);
-  head.append(el('strong', '', `已参考 ${titleParts.join(' · ')}`));
-  if (payload.agentic) {
-    head.append(el('span', 's-match-tag is-agentic', '深度回忆'));
+  head.setAttribute('aria-expanded', String(prevOpen));
+
+  const headLeft = el('span', 'recall-head-left');
+  headLeft.innerHTML = `<span class="recall-ico" aria-hidden="true"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2Z"/></svg></span>`;
+  headLeft.append(el('strong', 'recall-title', `已参考 ${items.length} 条历史记忆`));
+
+  const rescuedCount = items.filter((x) => x.wasMissed).length;
+  if (payload.learnerModel && payload.learnerModel !== 'baseline') {
+    headLeft.append(el('span', 'rc-head-pill is-calibrated', payload.learnerModel === 'residual_mlp' ? 'L2 已校准' : 'L1 已校准'));
   }
-  const more = el('span', 'recall-more', '展开查看');
-  head.append(more);
+  if (rescuedCount > 0) {
+    headLeft.append(el('span', 'rc-head-pill is-rescue', `含 ${rescuedCount} 条补捞`));
+  }
+
+  const headRight = el('span', 'recall-head-right');
+  const tally = el('span', 'recall-tally');
+  const more = el('span', 'recall-more');
+  more.innerHTML = `<span class="recall-more-txt">${prevOpen ? '收起' : '展开评价'}</span>${SVG_CHEVRON}`;
+  headRight.append(tally, more);
+  head.append(headLeft, headRight);
+
+  const syncHeaderTally = () => {
+    const up = items.filter((x) => x.feedback === 1).length;
+    const down = items.filter((x) => x.feedback === -1).length;
+    tally.innerHTML = '';
+    if (up > 0) tally.append(el('span', 'rt-chip is-up', `👍 ${up}`));
+    if (down > 0) tally.append(el('span', 'rt-chip is-down', `👎 ${down}`));
+  };
+  syncHeaderTally();
+
   head.addEventListener('click', () => {
     const opened = box.classList.toggle('open');
-    more.textContent = opened ? '收起' : '展开查看';
+    head.setAttribute('aria-expanded', String(opened));
+    const txt = more.querySelector('.recall-more-txt');
+    if (txt) txt.textContent = opened ? '收起' : '展开评价';
   });
 
   const list = el('div', 'recall-list');
 
-  if (profileFacts.length) {
-    const pWrap = el('div', 'recall-profile-group');
-    for (const pf of profileFacts) {
-      const row = el('div', 'recall-profile-chip');
-      const catTag = el('span', 'profile-cat-tag', `${pf.pinned ? '★' : ''}${PROFILE_BADGE_LABELS[pf.category] || '偏好'}`);
-      row.append(catTag, el('span', 'recall-profile-text', pf.fact));
-      pWrap.append(row);
-    }
-    list.append(pWrap);
-  }
-
-  if (trace.length) {
-    const tWrap = el('div', 'recall-trace-group');
-    for (const st of trace) {
-      const desc = st.tool === 'search_history'
-        ? `第 ${st.round} 轮 · 搜「${st.query || ''}」${st.dateFrom ? ` (${st.dateFrom}~)` : ''} → 命中 ${st.hitCount} 条`
-        : st.tool === 'read_detail'
-          ? `第 ${st.round} 轮 · 查阅外部细节快照 (${st.detailId || ''})`
-          : `第 ${st.round} 轮 · 核对会话原文 (${st.hitCount} 轮)`;
-      tWrap.append(el('div', 'recall-trace-line', desc));
-    }
-    list.append(tWrap);
-  }
-
   for (const it of items) {
-    const btn = el('button', 'recall-item');
-    btn.type = 'button';
-    const itemHead = el('div', 'recall-item-head');
-    itemHead.append(el('span', 'recall-item-title', it.sessionTitle || '历史对话'));
-    if (it.sourceDate) {
-      itemHead.append(el('span', 'recall-date', it.sourceDate));
-    }
-    const tagText = it.kind === 'memory' ? '工作记忆' : (MATCH_BADGES[it.matchType] || '历史');
-    itemHead.append(el('span', `s-match-tag is-${it.matchType}`, tagText));
-    if (it.reranked) {
-      itemHead.append(el('span', 's-match-tag is-rerank', '精排'));
-    }
-    btn.append(itemHead);
-    btn.append(el('span', 'recall-item-snip', it.snippet || ''));
-    btn.addEventListener('click', () => {
-      void openSession(it.sessionId, { focusNodeId: it.nodeId || null });
+    const card = el('article', `recall-card is-${it.wasMissed ? 'rescue' : (it.matchType || 'hybrid')}`);
+    card.dataset.blockId = it.blockId;
+
+    const top = el('div', 'rc-top');
+    const srcBtn = el('button', 'rc-source recall-item');
+    srcBtn.type = 'button';
+    srcBtn.title = '跳转到来源对话';
+    srcBtn.append(el('span', 'rc-source-title', it.sessionTitle || '历史对话'));
+    srcBtn.append(el('span', 'rc-source-go', '↗'));
+    srcBtn.addEventListener('click', () => {
+      if (it.sessionId) void openSession(it.sessionId, { focusNodeId: it.nodeId || null });
     });
-    list.append(btn);
+
+    const meta = el('div', 'rc-meta');
+    if (it.sourceDate) meta.append(el('span', 'recall-date', it.sourceDate));
+    if (it.wasMissed) {
+      meta.append(el('span', 's-match-tag is-rescue', '工具补捞'));
+    } else {
+      const tagText = RECALL_CHANNEL_LABELS[it.matchType] || '历史';
+      meta.append(el('span', `s-match-tag is-${it.matchType}`, tagText));
+    }
+    if (it.reranked) meta.append(el('span', 's-match-tag is-rerank', '精排'));
+    if (it.hasImage) meta.append(el('span', 's-match-tag is-vision', '视觉'));
+    if (typeof it.score === 'number' && Number.isFinite(it.score) && it.score > 0) {
+      const pct = Math.min(99, Math.max(1, Math.round(it.score * 100)));
+      const scoreEl = el('span', 'rc-score', `${pct}%`);
+      const tipParts = [`综合匹配 ${it.score.toFixed(2)}`];
+      if (typeof it.baseScore === 'number') tipParts.push(`基线 ${it.baseScore.toFixed(2)}`);
+      if (typeof it.utilityQ === 'number' && it.utilityQ !== 0) {
+        tipParts.push(`效用 Q ${it.utilityQ > 0 ? '+' : ''}${it.utilityQ.toFixed(2)}`);
+      }
+      scoreEl.title = tipParts.join(' · ');
+      meta.append(scoreEl);
+    }
+    top.append(srcBtn, meta);
+
+    const body = el('div', 'rc-body');
+    const snip = el('p', 'rc-snippet', it.snippet || '（无正文摘要）');
+    const outdatedNote = el('span', 'rc-outdated-note', '已标为过时，后续不再召回');
+    const preview = el('div', 'rc-preview');
+    preview.hidden = true;
+    body.append(snip, outdatedNote, preview);
+
+    const foot = el('div', 'rc-foot');
+    const footLeft = el('div', 'rc-foot-left');
+    const expandBtn = el('button', 'rc-expand-btn');
+    expandBtn.type = 'button';
+    expandBtn.innerHTML = `<span>展开全文</span>${SVG_CHEVRON}`;
+    let previewLoaded = false;
+    expandBtn.addEventListener('click', async () => {
+      const nextOpen = Boolean(preview.hidden);
+      preview.hidden = !nextOpen;
+      expandBtn.classList.toggle('is-open', nextOpen);
+      const lbl = expandBtn.querySelector('span');
+      if (lbl) lbl.textContent = nextOpen ? '收起全文' : '展开全文';
+      if (nextOpen && !previewLoaded) {
+        preview.innerHTML = '<span class="rc-preview-loading">正在读取完整问答…</span>';
+        try {
+          const full = await api(`/api/memory/blocks/${encodeURIComponent(it.blockId)}?limit=2400`);
+          previewLoaded = true;
+          preview.innerHTML = '';
+          const rawText = String(full.text || it.snippet || '').replace(/^\[Block 原文[^\n]*\]\s*/i, '').trim();
+          const qaMatch = rawText.match(/^\[Q\]\s*([\s\S]*?)(?:\n+\[A\]\s*([\s\S]*))?$/);
+          if (qaMatch) {
+            const qBody = (qaMatch[1] || '').trim();
+            const aBody = (qaMatch[2] || '').trim();
+            if (qBody) {
+              const row = el('div', 'rc-qa-row');
+              row.append(el('span', 'rc-qa-lbl', '问'), el('div', 'rc-qa-val', qBody));
+              preview.append(row);
+            }
+            if (aBody) {
+              const row = el('div', 'rc-qa-row');
+              row.append(el('span', 'rc-qa-lbl is-a', '答'), el('div', 'rc-qa-val', aBody));
+              preview.append(row);
+            }
+          } else {
+            preview.append(el('div', 'rc-preview-text', rawText));
+          }
+          if (Array.isArray(full.attachments) && full.attachments.length) {
+            const attRow = el('div', 'rc-preview-atts', `附件：${full.attachments.map((a: { title?: string }) => a.title || '附件').join(' · ')}`);
+            preview.append(attRow);
+          }
+        } catch {
+          preview.innerHTML = '<span class="rc-preview-loading">无法读取完整内容</span>';
+        }
+      }
+    });
+    footLeft.append(expandBtn);
+    if (it.attachmentsCount && it.attachmentsCount > 0) {
+      footLeft.append(el('span', 'rc-att-chip', `${it.attachmentsCount} 附件`));
+    }
+
+    const fbGroup = el('div', 'rc-fb-group');
+    const outdatedBtn = el('button', 'rc-outdated-btn', '标为已过时');
+    outdatedBtn.type = 'button';
+    const undoOutdatedBtn = el('button', 'rc-undo-outdated', '撤销过时');
+    undoOutdatedBtn.type = 'button';
+
+    const seg = el('div', 'rc-seg');
+    seg.setAttribute('role', 'group');
+    seg.setAttribute('aria-label', '评价这条记忆是否有用');
+    const btnUp = el('button', 'rc-fb-btn is-up');
+    btnUp.type = 'button';
+    btnUp.innerHTML = `${SVG_THUMB_UP}<span>有用</span>`;
+    const btnDown = el('button', 'rc-fb-btn is-down');
+    btnDown.type = 'button';
+    btnDown.innerHTML = `${SVG_THUMB_DOWN}<span>无用</span>`;
+    seg.append(btnUp, el('span', 'rc-seg-div'), btnDown);
+    fbGroup.append(outdatedBtn, undoOutdatedBtn, seg);
+    foot.append(footLeft, fbGroup);
+
+    const syncCardState = () => {
+      const fb = it.feedback ?? null;
+      const isUp = fb === 1;
+      const isDown = fb === -1;
+      const isOutdated = Boolean(isDown && it.feedbackReason === 'outdated');
+      card.classList.toggle('is-rated-up', isUp);
+      card.classList.toggle('is-rated-down', isDown && !isOutdated);
+      card.classList.toggle('is-outdated', isOutdated);
+      btnUp.classList.toggle('is-active', isUp);
+      btnUp.setAttribute('aria-pressed', String(isUp));
+      btnDown.classList.toggle('is-active', isDown);
+      btnDown.setAttribute('aria-pressed', String(isDown));
+      outdatedBtn.classList.toggle('is-visible', isDown && !isOutdated);
+      undoOutdatedBtn.hidden = !isOutdated;
+      outdatedNote.hidden = !isOutdated;
+      syncHeaderTally();
+    };
+    syncCardState();
+
+    let busy = false;
+    const submitFeedback = async (nextLabel: 1 | -1 | 0, nextReason: '' | 'irrelevant' | 'outdated' = '') => {
+      if (busy) return;
+      if (!userNodeId) {
+        toast('等待回答落库后再评价', true);
+        return;
+      }
+      busy = true;
+      haptic('toggle');
+      const prevLabel = it.feedback ?? null;
+      const prevReason = it.feedbackReason || '';
+      // Optimistic update
+      it.feedback = nextLabel === 0 ? null : nextLabel;
+      it.feedbackReason = nextLabel === 0 ? '' : nextReason;
+      syncCardState();
+
+      try {
+        const res = await api('/api/memory/feedback', {
+          method: 'POST',
+          body: JSON.stringify({
+            userNodeId,
+            sessionId: state.sessionId || '',
+            blockId: it.blockId,
+            label: nextLabel,
+            reason: nextReason,
+          }),
+        });
+        if (nextLabel === 1) {
+          toast(res.triggerAdded ? '已标记有用 · 已补入触发场景' : '已标记有用');
+        } else if (nextLabel === -1 && nextReason === 'outdated') {
+          toast('已标为过时并下线该记忆，随时可撤销');
+        } else if (nextLabel === -1) {
+          toast('已标记无用 · 后续相似场景将压低权重');
+        } else {
+          toast(res.blockReactivated ? '已撤销 · 该记忆已重新启用' : '已撤销评价');
+        }
+      } catch (err) {
+        // Rollback on failure
+        it.feedback = prevLabel;
+        it.feedbackReason = prevReason;
+        syncCardState();
+        toast(errorMessage(err, '提交反馈失败'), true);
+      } finally {
+        busy = false;
+      }
+    };
+
+    btnUp.addEventListener('click', () => {
+      void submitFeedback(it.feedback === 1 ? 0 : 1, '');
+    });
+    btnDown.addEventListener('click', () => {
+      void submitFeedback(it.feedback === -1 ? 0 : -1, 'irrelevant');
+    });
+    outdatedBtn.addEventListener('click', () => {
+      void submitFeedback(-1, 'outdated');
+    });
+    undoOutdatedBtn.addEventListener('click', () => {
+      void submitFeedback(0, '');
+    });
+
+    card.append(top, body, foot);
+    list.append(card);
   }
+
   box.append(head, list);
   slot.append(box);
 }

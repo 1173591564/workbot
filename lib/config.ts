@@ -48,11 +48,15 @@ const defaults = {
   embeddingBaseUrl: process.env.EMBEDDING_BASE_URL || '',
   embeddingApiKey: process.env.EMBEDDING_API_KEY || '',
   embeddingModel: process.env.EMBEDDING_MODEL || '',
+  embeddingDimension: (() => {
+    const raw = Number(process.env.EMBEDDING_DIMENSION);
+    return Number.isFinite(raw) && raw >= 128 && raw <= 4096 ? Math.floor(raw) : 0;
+  })(),
   rerankBaseUrl: process.env.RERANK_BASE_URL || '',
   rerankApiKey: process.env.RERANK_API_KEY || '',
   rerankModel: process.env.RERANK_MODEL || '',
-  profileAutoExtract: process.env.PROFILE_AUTO_EXTRACT !== '0',
-  agenticRecall: process.env.AGENTIC_RECALL !== '0',
+  fastModel: process.env.FAST_MODEL || '',
+  structAutoExtract: process.env.STRUCT_AUTO_EXTRACT !== '0',
   systemPrompt:
     process.env.SYSTEM_PROMPT ||
     [
@@ -86,9 +90,9 @@ function pick(obj: Record<string, unknown>): Record<string, unknown> {
   for (const k of [
     'apiKey', 'baseUrl', 'webSearch', 'readUrl', 'thinking', 'safety', 'title', 'systemPrompt',
     'autoCompact', 'autoCompactThreshold',
-    'embeddingBaseUrl', 'embeddingApiKey', 'embeddingModel',
+    'embeddingBaseUrl', 'embeddingApiKey', 'embeddingModel', 'embeddingDimension',
     'rerankBaseUrl', 'rerankApiKey', 'rerankModel',
-    'profileAutoExtract', 'agenticRecall',
+    'fastModel', 'structAutoExtract',
   ]) {
     if (obj[k] !== undefined && obj[k] !== null && obj[k] !== '') out[k] = obj[k];
   }
@@ -157,6 +161,10 @@ export function setConfig(patch: Partial<typeof defaults> & { systemPrompt?: str
   if (typeof patch.embeddingModel === 'string') {
     current.embeddingModel = patch.embeddingModel.trim().slice(0, 120);
   }
+  if (typeof patch.embeddingDimension === 'number' && Number.isFinite(patch.embeddingDimension)) {
+    const dim = Math.floor(patch.embeddingDimension);
+    current.embeddingDimension = dim === 0 ? 0 : (dim >= 128 && dim <= 4096 ? dim : current.embeddingDimension);
+  }
   if (typeof patch.rerankBaseUrl === 'string') {
     const u = patch.rerankBaseUrl.trim().replace(/\/+$/, '');
     if (u && !/^https?:\/\/[^\s]+$/i.test(u)) {
@@ -173,8 +181,8 @@ export function setConfig(patch: Partial<typeof defaults> & { systemPrompt?: str
   if (typeof patch.rerankModel === 'string') {
     current.rerankModel = patch.rerankModel.trim().slice(0, 120);
   }
-  if (typeof patch.profileAutoExtract === 'boolean') current.profileAutoExtract = patch.profileAutoExtract;
-  if (typeof patch.agenticRecall === 'boolean') current.agenticRecall = patch.agenticRecall;
+  if (typeof patch.fastModel === 'string') current.fastModel = patch.fastModel.trim().slice(0, 120);
+  if (typeof patch.structAutoExtract === 'boolean') current.structAutoExtract = patch.structAutoExtract;
   // 允许清空：留空表示「不要系统提示词」。以前这里判了 trim() 非空，
   // 用户把内容全删掉点保存，看到的却是旧提示词还在。
   if (typeof patch.systemPrompt === 'string') {
@@ -213,6 +221,7 @@ export function publicConfig() {
     autoCompactThreshold: current.autoCompact ? current.autoCompactThreshold : 0,
     embeddingBaseUrl: current.embeddingBaseUrl,
     embeddingModel: current.embeddingModel,
+    embeddingDimension: current.embeddingDimension || 0,
     hasEmbeddingKey: embKey.length > 4,
     embeddingKeyHint: embKey ? `${embKey.slice(0, 3)}••••${embKey.slice(-4)}` : '',
     rerankBaseUrl: current.rerankBaseUrl,
@@ -220,8 +229,8 @@ export function publicConfig() {
     hasRerankKey: rrKey.length > 4,
     rerankKeyHint: rrKey ? `${rrKey.slice(0, 3)}••••${rrKey.slice(-4)}` : '',
     rerankKeyReused,
-    profileAutoExtract: current.profileAutoExtract !== false,
-    agenticRecall: current.agenticRecall !== false,
+    fastModel: current.fastModel || '',
+    structAutoExtract: current.structAutoExtract !== false,
     // 脚本岛动作的确认策略（confirm/auto）——前端据此决定是否弹确认条
     scriptActions: SCRIPT_ACTIONS_MODE,
     // 脚本岛能读多少数据（strict = 只发 reads ∪ edits；legacy = 整份 data）

@@ -177,16 +177,16 @@ test('M3 HTTP E2E：零配置 FTS5 中文短词、中英混排、工作记忆检
   const rGhost = await (await fetch(`${bot.base}/api/sessions?q=${encodeURIComponent('绝密旧分支幽灵词')}`, { headers: bot.headers })).json();
   assert.equal(rGhost.sessions.length, 0, '非当前活跃分支上的消息绝不可被搜出');
 
-  // 5. 工作记忆写入后立即可被检索（matchType=memory）
-  await fetch(`${bot.base}/api/sessions/${sid1}/memory`, {
-    method: 'PUT',
+  // 5. 标题搜索命中时也附带可跳转的 hitNodeId 与高亮词 matchedTerms
+  await fetch(`${bot.base}/api/sessions/${sid1}`, {
+    method: 'PATCH',
     headers: bot.headers,
-    body: JSON.stringify({ memory: { constraints: ['优先住双廊独栋海景庭院'] } }),
+    body: JSON.stringify({ title: '云南大理行程与双廊独栋民宿' }),
   });
-  const rMem = await (await fetch(`${bot.base}/api/search?q=${encodeURIComponent('双廊独栋')}`, { headers: bot.headers })).json();
-  assert.equal(rMem.hits[0]?.sessionId, sid1);
-  assert.equal(rMem.hits[0]?.kind, 'memory');
-  assert.equal(rMem.hits[0]?.matchType, 'memory');
+  const rTitle = await (await fetch(`${bot.base}/api/sessions?q=${encodeURIComponent('双廊独栋')}`, { headers: bot.headers })).json();
+  assert.equal(rTitle.sessions[0]?.id, sid1);
+  assert.equal(rTitle.sessions[0]?.matchType, 'title');
+  assert.ok(Array.isArray(rTitle.sessions[0]?.matchedTerms) && rTitle.sessions[0].matchedTerms.length >= 1);
 });
 
 test('M3 HTTP E2E：OpenAI 兼容 Embedding 向量化与 RRF 混合语义召回（含零字面重叠命中）', async (t) => {
@@ -229,8 +229,8 @@ test('M3 HTTP E2E：OpenAI 兼容 Embedding 向量化与 RRF 混合语义召回�
   })).json();
   assert.equal(reidx.ok, true);
   assert.equal(reidx.embeddingConfigured, true);
-  assert.equal(reidx.vectorizedChunks, reidx.totalChunks, '所有分块应完成向量化');
-  assert.ok(reidx.totalChunks >= 4);
+  assert.equal(reidx.embeddedChunks, reidx.totalChunks, '所有分块应完成向量化');
+  assert.ok(reidx.totalChunks >= 2, `至少应有 2 个 Q↔A 块索引，实际 ${reidx.totalChunks}`);
 
   // 1. 纯语义零字面重叠查询：「海边度假民宿」与「苍山洱海湖景客栈」零共享字，但向量同簇！
   const semRes = await (await fetch(`${bot.base}/api/search?q=${encodeURIComponent('海边度假民宿')}`, { headers: bot.headers })).json();

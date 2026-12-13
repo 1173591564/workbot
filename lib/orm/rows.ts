@@ -110,14 +110,14 @@ export function dropNodes(db: Db, ids: Iterable<string>): void {
 }
 
 export function dropSessionRows(db: Db, sessionId: string): void {
-  db.delete('blockDetails', { sessionId });
+  db.delete('turnRecalls', { sessionId });
+  db.delete('blockAttachments', { sessionId });
+  db.delete('memoryIndex', { sessionId });
   db.delete('blocks', { sessionId });
-  db.delete('searchChunks', { sessionId });
   db.delete('memoryCheckpoints', { sessionId });
   if (db.kind === 'sqlite' && db.runRaw) {
-    try {
-      db.runRaw('DELETE FROM search_fts WHERE session_id = ?', sessionId);
-    } catch { /* FTS 表尚未建立或已清理 */ }
+    try { db.runRaw('DELETE FROM memory_fts WHERE session_id = ?', sessionId); } catch { /* ignore */ }
+    try { db.runRaw('DELETE FROM attachment_fts WHERE session_id = ?', sessionId); } catch { /* ignore */ }
   }
   db.delete('nodes', { sessionId });
   db.delete('sessions', { id: sessionId });

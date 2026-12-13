@@ -25,6 +25,22 @@ const MAX_SESSIONS = 200;
 let store: { sessions: SessionTree[] } = { sessions: [] };
 let sessionById = new Map<string, SessionTree>();
 let hermesFloors: Record<string, number> = {};
+/** vNext 边界心像播种标记：新会话 / 压缩提交 / 切分支 / 深度回退后置 true，实质首问触发后清零 */
+const boundarySeedPending = new Set<string>();
+
+export function markBoundarySeedNeeded(sessionId: string): void {
+  if (sessionId) boundarySeedPending.add(sessionId);
+}
+
+export function setBoundarySeedNeeded(sessionId: string, needed: boolean): void {
+  if (!sessionId) return;
+  if (needed) boundarySeedPending.add(sessionId);
+  else boundarySeedPending.delete(sessionId);
+}
+
+export function isBoundarySeedNeeded(sessionId: string): boolean {
+  return !!sessionId && boundarySeedPending.has(sessionId);
+}
 
 function rebuildSessionIndex(): void {
   sessionById = new Map();
@@ -358,6 +374,7 @@ export function createSession({ title = '新对话', model = 'deepseek-flash' }:
   };
   store.sessions.unshift(session);
   sessionById.set(session.id, session);
+  boundarySeedPending.add(session.id);
   write((db) => persistSessionHead(db, session));
   evictOverflow();
   return session;
@@ -403,6 +420,7 @@ export function deleteSession(id: string): boolean {
   const before = store.sessions.length;
   store.sessions = store.sessions.filter((s) => s.id !== id);
   sessionById.delete(id);
+  boundarySeedPending.delete(id);
   if (store.sessions.length !== before) {
     write((db) => {
       if (target && (target.hermesId || target.hermesGen)) {
@@ -505,7 +523,10 @@ function evictOverflow() {
   if (!victims.length) return [];
   const victimIds = new Set(victims.map((v) => v.id));
   store.sessions = store.sessions.filter((s) => !victimIds.has(s.id));
-  for (const vid of victimIds) sessionById.delete(vid);
+  for (const vid of victimIds) {
+    sessionById.delete(vid);
+    boundarySeedPending.delete(vid);
+  }
   write((db) => {
     for (const v of victims) dropSessionRows(db, v.id);
   });
@@ -625,7 +646,11 @@ export function toApiMessages(
   session: SessionTree,
   systemPrompt: string | null,
   upToId?: string | null,
-  opts?: { memoryBlock?: string; watermarkNodeId?: string | null; recallBlock?: string },
+  opts?: {
+    memoryBlock?: string;
+    watermarkNodeId?: string | null;
+    turnRecallEnvelopes?: ReadonlyMap<string, string> | null;
+  },
 ) {
   const out = [];
   // 模型不知道"今天"是几号，必须客户端注入——否则问时效性问题它按训练数据里的旧日期答
@@ -633,7 +658,6 @@ export function toApiMessages(
   if (systemPrompt) out.push({ role: 'system', content: systemPrompt });
   // 结构化工作记忆紧贴系统提示词之后（前缀位置稳定，最大化 DeepSeek KV 缓存命中）
   if (opts?.memoryBlock) out.push({ role: 'system', content: opts.memoryBlock });
-  if (opts?.recallBlock) out.push({ role: 'system', content: opts.recallBlock });
 
   const fullPath = pathOf(session, upToId);
   let slice = fullPath;
@@ -646,10 +670,16 @@ export function toApiMessages(
     if (m.role !== 'user' && m.role !== 'assistant') continue;
     if (!m.content && !(m.files && m.files.length)) continue;
 
-    if (m.role === 'user' && m.files && m.files.length) {
-      // 历史轮次不回放图片 base64（落盘时已经剥掉，这里再兜一层），
-      // 否则每轮请求体都会被历史图片撑大
-      out.push({ role: 'user', content: userContent(m.content, m.files) });
+    if (m.role === 'user') {
+      const env = opts?.turnRecallEnvelopes?.get(m.id);
+      const textWithRecall = env ? `${env}\n\n${m.content || ''}` : (m.content || '');
+      if (m.files && m.files.length) {
+        // 历史轮次不回放图片 base64（落盘时已经剥掉，这里再兜一层），
+        // 否则每轮请求体都会被历史图片撑大
+        out.push({ role: 'user', content: userContent(textWithRecall, m.files) });
+      } else {
+        out.push({ role: 'user', content: textWithRecall });
+      }
       continue;
     }
 
@@ -661,10 +691,7 @@ export function toApiMessages(
       if (m.serverCalls) am.server_tool_calls = m.serverCalls;
       if (m.annotations) am.annotations = m.annotations;
       out.push(am);
-      continue;
     }
-
-    out.push({ role: 'user', content: m.content });
   }
   return out;
 }

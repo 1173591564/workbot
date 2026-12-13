@@ -94,7 +94,7 @@ test('M1 单元：normalizeUsage / estimateTokens / estimateCostCny / 1M 默认�
   assert.ok(Math.abs(cost - 3.56) < 0.001, `期望约 3.56，实际 ${cost}`);
 });
 
-test('M1 单元：ORM v3 迁移与 blob 向量列在 File / SQLite 双引擎下完全同构', () => {
+test('M1 单元：ORM v8 迁移与 memoryIndex blob 向量列在 File / SQLite 双引擎下完全同构', () => {
   const engines = [openFileEngine];
   let sqliteMod = null;
   try { sqliteMod = require('node:sqlite'); } catch { /* Node 20 无内置 sqlite */ }
@@ -103,40 +103,45 @@ test('M1 单元：ORM v3 迁移与 blob 向量列在 File / SQLite 双引擎下�
   for (const open of engines) {
     const dir = join(tmpdir(), `m1-orm-${Date.now()}-${Math.random().toString(16).slice(2)}`);
     const db = open(dir);
-    assert.equal(runMigrations(db), SCHEMA_VERSION);
-    assert.equal(currentSchemaVersion(db), SCHEMA_VERSION);
-    assert.equal(runMigrations(db), SCHEMA_VERSION);
+    try {
+      assert.equal(runMigrations(db), SCHEMA_VERSION);
+      assert.equal(currentSchemaVersion(db), SCHEMA_VERSION);
+      assert.equal(runMigrations(db), SCHEMA_VERSION);
 
-    db.insert('sessions', { id: 's1', title: '测试', model: 'deepseek-flash', createdAt: 1, updatedAt: 1 });
-    const vec = new Float32Array([0.25, -0.5, 0.75, 0.125]);
-    const bytes = new Uint8Array(vec.buffer, vec.byteOffset, vec.byteLength);
-    db.insert('searchChunks', {
-      id: 'c1',
-      sessionId: 's1',
-      nodeId: 'n1',
-      kind: 'message',
-      role: 'user',
-      title: '测试',
-      content: '云南大理',
-      tokens: '云南 大理',
-      contentHash: 'h1',
-      vecModel: 'bge-m3',
-      vecDim: 4,
-      vec: bytes,
-      updatedAt: 100,
-    });
-    const row = db.get('searchChunks', { id: 'c1' });
-    assert.ok(row.vec instanceof Uint8Array, `${db.kind}: blob 应还原为 Uint8Array`);
-    const back = new Float32Array(row.vec.buffer, row.vec.byteOffset, row.vec.byteLength / 4);
-    assert.deepEqual([...back], [0.25, -0.5, 0.75, 0.125]);
+      db.insert('sessions', { id: 's1', title: '测试', model: 'deepseek-flash', createdAt: 1, updatedAt: 1 });
+      const vec = new Float32Array([0.25, -0.5, 0.75, 0.125]);
+      const bytes = new Uint8Array(vec.buffer, vec.byteOffset, vec.byteLength);
+      db.insert('memoryIndex', {
+        id: 'cnt:b1:0',
+        blockId: 'b1',
+        sessionId: 's1',
+        kind: 'content',
+        text: '云南大理',
+        isActive: 1,
+        vec: bytes,
+        createdAt: 100,
+      });
+      const row = db.get('memoryIndex', { id: 'cnt:b1:0' });
+      assert.ok(row.vec instanceof Uint8Array, `${db.kind}: blob 应还原为 Uint8Array`);
+      const back = new Float32Array(row.vec.buffer, row.vec.byteOffset, row.vec.byteLength / 4);
+      assert.deepEqual([...back], [0.25, -0.5, 0.75, 0.125]);
 
-    if (db.kind === 'sqlite' && db.queryRaw && db.runRaw) {
-      db.runRaw('INSERT INTO search_fts (chunk_id, session_id, title_tok, content_tok) VALUES (?, ?, ?, ?)', 'c1', 's1', '测试', '云南 大理');
-      const hits = db.queryRaw('SELECT chunk_id FROM search_fts WHERE search_fts MATCH ?', '"大理"');
-      assert.equal(hits.length, 1);
-      assert.equal(hits[0].chunk_id, 'c1');
+      if (db.kind === 'sqlite' && db.queryRaw && db.runRaw) {
+        db.runRaw(
+          'INSERT INTO memory_fts (index_id, block_id, session_id, kind, tokens) VALUES (?, ?, ?, ?, ?)',
+          'cnt:b1:0',
+          'b1',
+          's1',
+          'content',
+          '云南 大理',
+        );
+        const hits = db.queryRaw('SELECT index_id FROM memory_fts WHERE memory_fts MATCH ?', '"大理"');
+        assert.equal(hits.length, 1);
+        assert.equal(hits[0].index_id, 'cnt:b1:0');
+      }
+    } finally {
+      db.close();
     }
-    db.close();
   }
 });
 

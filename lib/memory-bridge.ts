@@ -10,11 +10,13 @@ import { configureMemoryHost, hasMemoryHost } from './memory-engine/host.js';
 import type { SurfaceLike } from './memory-engine/types.js';
 import { getDb, inTx, loadSurfacesFromDb } from './orm/index.js';
 import { getConfig, paths } from './config.js';
+import { isOpenCodeBaseUrl } from './deepseek.js';
 import {
   bumpHermesFloor,
   exportSessions,
   getSession,
   listSessionHeads,
+  markBoundarySeedNeeded,
   onSessionChange,
   onSessionDrop,
   pathOf,
@@ -30,13 +32,37 @@ export function ensureMemoryBridge(): void {
     getDb: () => getDb(),
     inTx: <T>(fn: () => T) => inTx(fn),
     getDetailsDir: () => path.join(paths.DATA_DIR, 'details'),
-    getConfig: () => getConfig(),
+    getConfig: () => {
+      const cfg = getConfig();
+      const fastModel = cfg.fastModel
+        || (isOpenCodeBaseUrl(cfg.baseUrl) ? 'deepseek-v4.1-flash' : 'deepseek-flash');
+      return {
+        ...cfg,
+        fastModel,
+        disableThinking: true,
+        structAutoExtract: cfg.structAutoExtract !== false,
+      };
+    },
     getSession: (id: string) => getSession(id),
     listSessionHeads: () => listSessionHeads(),
     exportSessions: () => exportSessions(),
     pathOf: (session, upToId) => pathOf(session, upToId),
     updateSession: (id, patch) => updateSession(id, patch),
-    bumpHermesFloor: (sessionId, minGen) => bumpHermesFloor(sessionId, minGen),
+    onCompactionCommitted: (sessionId: string) => {
+      markBoundarySeedNeeded(sessionId);
+      const live = getSession(sessionId);
+      if (live?.hermesId) {
+        // 深度模式同步换代 Hermes 线程以释放服务端上下文，但保留全部本地消息与活跃工作台
+        const nextGen = (live.hermesGen || 0) + 1;
+        updateSession(live.id, {
+          hermesId: `cb-${live.id}-r${nextGen}`,
+          hermesGen: nextGen,
+          forceHermes: true,
+          deepSeedPending: true,
+        });
+        bumpHermesFloor(live.id, nextGen);
+      }
+    },
     onSessionChange: (fn) => onSessionChange(fn),
     onSessionDrop: (fn) => onSessionDrop(fn),
     onSurfaceChange: (fn) => onSurfaceChange((evt) => {

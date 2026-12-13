@@ -76,10 +76,10 @@ export interface Attachment {
 }
 
 export interface NodeRecallPayload {
+  userNodeId?: string;
+  learnerModel?: 'baseline' | 'linear_bayes' | 'residual_mlp';
   items: import('../lib/types.js').RecallItem[];
-  profileFacts?: import('../lib/types.js').ProfileRecallItem[];
-  agentic?: boolean;
-  trace?: import('../lib/types.js').RecallTraceStep[];
+  blocks?: import('../lib/types.js').InjectedMemoryBlock[];
 }
 
 export const state = {
@@ -181,6 +181,8 @@ export const els = {
   embedBaseUrlInput: $<HTMLInputElement>('#embedBaseUrlInput'),
   embedApiKeyInput: $<HTMLInputElement>('#embedApiKeyInput'),
   embedModelInput: $<HTMLInputElement>('#embedModelInput'),
+  embedDimSelect: $<HTMLSelectElement>('#embedDimSelect'),
+  embedPresets: $('#embedPresets'),
   embedStatusPill: $('#embedStatusPill'),
   btnTestEmbed: $<HTMLButtonElement>('#btnTestEmbed'),
   btnReindexSearch: $<HTMLButtonElement>('#btnReindexSearch'),
@@ -189,14 +191,13 @@ export const els = {
   rerankModelInput: $<HTMLInputElement>('#rerankModelInput'),
   rerankStatusPill: $('#rerankStatusPill'),
   btnTestRerank: $<HTMLButtonElement>('#btnTestRerank'),
-  profileAutoExtractCheck: $<HTMLInputElement>('#profileAutoExtractCheck'),
-  agenticRecallCheck: $<HTMLInputElement>('#agenticRecallCheck'),
-  profileCountPill: $('#profileCountPill'),
-  profileCatSelect: $<HTMLSelectElement>('#profileCatSelect'),
-  profileFactInput: $<HTMLInputElement>('#profileFactInput'),
-  btnAddProfileFact: $<HTMLButtonElement>('#btnAddProfileFact'),
-  btnExtractProfileRecent: $<HTMLButtonElement>('#btnExtractProfileRecent'),
-  profileFactsList: $('#profileFactsList'),
+  structAutoExtractCheck: $<HTMLInputElement>('#structAutoExtractCheck'),
+  structIndexPill: $('#structIndexPill'),
+  btnExtractStructNow: $<HTMLButtonElement>('#btnExtractStructNow'),
+  learnerModelPill: $('#learnerModelPill'),
+  learnerStudioBody: $('#learnerStudioBody'),
+  btnTrainLearner: $<HTMLButtonElement>('#btnTrainLearner'),
+  btnResetLearner: $<HTMLButtonElement>('#btnResetLearner'),
   hintText: $('#hintText'),
   settingsModal: $('#settingsModal'),
   apiKeyInput: $<HTMLInputElement>('#apiKeyInput'),

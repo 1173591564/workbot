@@ -102,53 +102,116 @@ export interface MemoryCheckpoint {
   updatedAt: number;
 }
 
+export type BlockTruncatedPart = false | 'q' | 'a' | 'qa';
+
+export type AttachmentKind = 'tool_output' | 'mcp_output' | 'web_search' | 'file' | 'surface';
+
+export interface InjectedAttachmentRef {
+  attachmentId: string;
+  kind: AttachmentKind;
+  title: string;
+}
+
+export interface InjectedMemoryBlock {
+  blockId: string;
+  date: string;
+  status: string;
+  q: string;
+  a: string;
+  truncated: BlockTruncatedPart;
+  attachments: InjectedAttachmentRef[];
+}
+
+export interface TurnMemoryContextPayload {
+  fetch: {
+    truncatedBlock: 'memory_read_block(blockId)';
+    attachment: 'memory_read_attachment(attachmentId)';
+  };
+  blocks: InjectedMemoryBlock[];
+}
+
+export type FeedbackLabel = 1 | -1 | 2;
+export type FeedbackReason = '' | 'irrelevant' | 'outdated' | 'tool_rescue';
+
 export interface RecallItem {
-  chunkId: string;
+  blockId: string;
   sessionId: string;
   sessionTitle: string;
   nodeId: string | null;
-  blockId?: string | null;
-  turnIndex?: number | null;
-  kind: 'message' | 'memory' | 'surface';
   snippet: string;
   score: number;
-  matchType: 'fts' | 'vector' | 'hybrid' | 'memory';
-  /** 历史消息/记忆的真实记录日期 YYYY-MM-DD */
+  matchType: 'trigger' | 'fts' | 'vector' | 'hybrid' | 'entity' | 'timeline';
   sourceDate?: string;
-  /** 所属 Markdown 章节标题（若有） */
-  section?: string;
-  /** 是否经过 Cross-Encoder Reranker 精排 */
+  sourceCreatedAt?: number;
   reranked?: boolean;
-  /** Reranker 校准相关性分数（0~1） */
   rerankScore?: number;
+  supersededBy?: string | null;
+  baseScore?: number;
+  learnedScore?: number;
+  calibrated?: boolean;
+  utilityQ?: number;
+  wasMissed?: boolean;
+  hasImage?: boolean;
+  attachmentsCount?: number;
+  feedback?: FeedbackLabel | null;
+  feedbackReason?: FeedbackReason;
 }
 
-export type BlockDetailKind = 'web_search' | 'tool_call' | 'mcp_tool' | 'attachment' | 'surface' | 'reasoning';
+export interface ConfusionMatrixMetrics {
+  tp: number;
+  fp: number;
+  fn: number;
+  tn: number;
+  tpr: number;
+  fpr: number;
+  precision: number;
+  f15: number;
+  mcc: number;
+  auc: number;
+  pairwiseAcc: number | null;
+}
+
+export type LearnerTier = 0 | 1 | 2;
+
+export interface LearnerStatus {
+  tier: LearnerTier;
+  activeModel: 'baseline' | 'linear_bayes' | 'residual_mlp';
+  alpha: number;
+  gateThreshold: number;
+  labeledCount: number;
+  posCount: number;
+  negCount: number;
+  outdatedCount: number;
+  toolRescueCount: number;
+  totalExposures: number;
+  toolRescueRate: number;
+  lastTrainedAt: number;
+  promoted: boolean;
+  rejectReason?: string;
+  baselineMetrics: ConfusionMatrixMetrics | null;
+  learnedMetrics: ConfusionMatrixMetrics | null;
+  nextTierThreshold: number;
+}
 
 export interface BlockRecord {
   id: string;
   sessionId: string;
   userNodeId: string | null;
   assistantNodeId: string | null;
-  turnIndex: number;
   isActive: boolean;
-  hasDetails: boolean;
-  detailSummary: string;
+  supersededBy: string | null;
+  indexed: 0 | 1 | 2;
   createdAt: number;
-  updatedAt: number;
 }
 
-export interface BlockDetailMeta {
+export interface BlockAttachmentMeta {
   id: string;
   sessionId: string;
   blockId: string;
-  nodeId: string | null;
-  kind: BlockDetailKind;
-  toolName: string;
+  kind: AttachmentKind;
   title: string;
   filePath: string;
   bytes: number;
-  sourceCreatedAt: number;
   createdAt: number;
 }
 
@@ -171,53 +234,18 @@ export interface SseMemoryCompactEndEvt {
   error?: string;
 }
 
-export type UserProfileCategory = 'preference' | 'equipment' | 'habit' | 'constraint' | 'identity' | 'project';
-
-export interface UserProfileFact {
-  id: string;
-  category: UserProfileCategory;
-  fact: string;
-  sourceSessionId: string | null;
-  sourceBlockId?: string | null;
-  pinned: boolean;
-  confidence: number;
-  createdAt: number;
-  updatedAt: number;
-}
-
-export interface ProfileRecallItem {
-  id: string;
-  category: UserProfileCategory;
-  fact: string;
-  sourceSessionId?: string | null;
-  sourceBlockId?: string | null;
-  pinned?: boolean;
-  score?: number;
-}
-
-export interface RecallTraceStep {
-  round: number;
-  tool: 'search_history' | 'read_session' | 'read_detail' | 'search_details';
-  query?: string;
-  dateFrom?: string;
-  dateTo?: string;
-  sessionId?: string;
-  blockId?: string;
-  detailId?: string;
-  hitCount: number;
-}
-
-export interface SseRecallTraceEvt {
-  type: 'recall_trace';
-  step: RecallTraceStep;
-}
-
 export interface SseRecallEvt {
   type: 'recall';
+  userNodeId?: string;
+  learnerModel?: 'baseline' | 'linear_bayes' | 'residual_mlp';
   items: RecallItem[];
-  profileFacts?: ProfileRecallItem[];
-  agentic?: boolean;
-  trace?: RecallTraceStep[];
+  blocks?: InjectedMemoryBlock[];
+}
+
+export interface SseRecallRescueEvt {
+  type: 'recall_rescue';
+  userNodeId: string;
+  item: RecallItem;
 }
 
 export interface SseDoneEvt { type: 'done'; usage?: Usage; finishReason?: string }
@@ -323,7 +351,7 @@ export type ServerEvent =
   | SseToolStartEvt | SseToolResultEvt | SseNoticeEvt | SseDoneEvt | SseErrorEvt
   | SseEndEvt | SseTitleEvt | SseActionEvt | SseActionEndEvt | SseStepDoneEvt | SseBrowserPreviewEvt
   | SseSurfaceStartEvt | SseSurfaceOpEvt | SseSurfaceTraceEvt | SseSurfaceEndEvt
-  | SseMemoryCompactStartEvt | SseMemoryCompactEndEvt | SseRecallTraceEvt | SseRecallEvt;
+  | SseMemoryCompactStartEvt | SseMemoryCompactEndEvt | SseRecallEvt | SseRecallRescueEvt;
 
 /* ---------- 领域对象（内存形态，orm/rows.ts 负责与表行互转） ---------- */
 

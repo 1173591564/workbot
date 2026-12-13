@@ -347,13 +347,27 @@
 
       <div class="field embed-box">
         <div class="embed-box-head">
-          <span class="field-label">混合语义检索（Embedding · 可选）</span>
+          <span class="field-label">多模态语义检索（Embedding · 可选）</span>
           <span class="embed-status-pill" id="embedStatusPill">零配置 FTS5</span>
         </div>
-        <span class="field-hint">默认零配置已启用中文 FTS5 全文检索；填入任意 OpenAI 兼容 Embedding（如硅基流动 <code>BAAI/bge-m3</code>、通义或本机 Ollama）即可开启向量语义 + RRF 混合检索。</span>
+        <span class="field-hint">默认零配置已启用中文 FTS5 全文检索；推荐接入多模态 <code>Qwen/Qwen3-VL-Embedding-8B</code>（硅基流动）或 <code>qwen3-vl-embedding</code>（通义百炼），同时支持文字与截图跨模态回忆。</span>
+        <div class="preset-bar" id="embedPresets" role="group" aria-label="快捷模型预设">
+          <button class="preset-chip" type="button" data-preset="sf-qwen3-vl">硅基流动 Qwen3-VL 多模态</button>
+          <button class="preset-chip" type="button" data-preset="ds-qwen3-vl">通义百炼 Qwen3-VL</button>
+          <button class="preset-chip" type="button" data-preset="ollama">本机 Ollama</button>
+        </div>
         <input type="text" id="embedBaseUrlInput" placeholder="https://api.siliconflow.cn/v1（留空=零配置 FTS5）" spellcheck="false">
         <input type="password" id="embedApiKeyInput" placeholder="Embedding API Key（本机 Ollama 可留空）" autocomplete="off" spellcheck="false">
-        <input type="text" id="embedModelInput" placeholder="BAAI/bge-m3" spellcheck="false">
+        <div class="embed-model-row">
+          <input type="text" id="embedModelInput" placeholder="Qwen/Qwen3-VL-Embedding-8B" spellcheck="false">
+          <select id="embedDimSelect" class="field-select embed-dim-select" aria-label="MRL 向量维度" title="Matryoshka 弹性向量维度（Qwen3 系列默认 1024 维，省 75% 内存且精度几乎无损）">
+            <option value="0">自动维度 (1024)</option>
+            <option value="512">512 维 · 极省</option>
+            <option value="1024">1024 维 · 推荐</option>
+            <option value="2048">2048 维 · 精细</option>
+            <option value="2560">2560 维 · 高维</option>
+          </select>
+        </div>
         <div class="backup-row">
           <button class="btn-ghost small" id="btnTestEmbed" type="button">测试 Embedding</button>
           <button class="btn-ghost small" id="btnReindexSearch" type="button">重建搜索索引</button>
@@ -362,13 +376,13 @@
 
       <div class="field embed-box">
         <div class="embed-box-head">
-          <span class="field-label">语义精排（Cross-Encoder Reranker · 可选）</span>
+          <span class="field-label">多模态语义精排（Reranker · 可选）</span>
           <span class="embed-status-pill" id="rerankStatusPill">未启用</span>
         </div>
-        <span class="field-hint">侧栏搜索与跨会话召回共用精排，大幅提升大库 Top-3 精度并过滤无关历史（推荐硅基流动 <code>BAAI/bge-reranker-v2-m3</code>、Jina 或本机 Xinference）。与 Embedding 同域名且 Key 留空时自动复用 Embedding Key。</span>
+        <span class="field-hint">侧栏搜索与跨会话召回共用精排，大幅提升 Top-3 精度并支持图文交叉重排（推荐 <code>Qwen/Qwen3-VL-Reranker-8B</code> 或 <code>qwen3-vl-rerank</code>）。与 Embedding 同域名且 Key 留空时自动复用 Embedding Key。</span>
         <input type="text" id="rerankBaseUrlInput" placeholder="https://api.siliconflow.cn/v1（留空=关闭精排）" spellcheck="false">
         <input type="password" id="rerankApiKeyInput" placeholder="Rerank API Key（同域名留空自动复用 Embedding Key）" autocomplete="off" spellcheck="false">
-        <input type="text" id="rerankModelInput" placeholder="BAAI/bge-reranker-v2-m3" spellcheck="false">
+        <input type="text" id="rerankModelInput" placeholder="Qwen/Qwen3-VL-Reranker-8B" spellcheck="false">
         <div class="backup-row">
           <button class="btn-ghost small" id="btnTestRerank" type="button">测试 Reranker</button>
         </div>
@@ -376,40 +390,33 @@
 
       <div class="field embed-box profile-box">
         <div class="embed-box-head">
-          <span class="field-label">长期用户画像与深度回忆</span>
-          <span class="embed-status-pill" id="profileCountPill">0 条画像</span>
+          <span class="field-label">结构化长期记忆索引（v2）</span>
+          <span class="embed-status-pill" id="structIndexPill">0 触发 · 0 实体</span>
         </div>
-        <span class="field-hint">跨会话沉淀你的设备、偏好、习惯与硬性约束，独立低延迟匹配不走聊天大池；置顶项（★）永远保留且绝不被自动覆写。</span>
+        <span class="field-hint">自动为有跨会话复用价值的问答块异步提取专名实体与未来提问触发场景，前置纯算法低延迟增量注入，未压缩前不重复注入。</span>
         <label class="field switch-row profile-switch">
           <span>
-            <span class="field-label">自动提炼长期画像</span>
-            <span class="field-hint">会话满 2 轮用户发言后在后台仅读用户发言静默提炼（不阻塞回复）。</span>
+            <span class="field-label">自动提取实体与触发场景</span>
+            <span class="field-hint">回答落盘后在后台静默提取高价值块的结构化索引（不阻塞主回复）。</span>
           </span>
-          <input type="checkbox" id="profileAutoExtractCheck">
+          <input type="checkbox" id="structAutoExtractCheck">
         </label>
-        <label class="field switch-row profile-switch">
-          <span>
-            <span class="field-label">多步深度回忆（Agentic 检索）</span>
-            <span class="field-hint">开启「跨会话召回」且问及盘点/计数/多跳时间比较时，自动多轮拆词检索并核对原文。</span>
-          </span>
-          <input type="checkbox" id="agenticRecallCheck">
-        </label>
-        <div class="profile-add-row">
-          <select id="profileCatSelect" class="field-select profile-cat-select" aria-label="画像分类">
-            <option value="preference">偏好</option>
-            <option value="equipment">设备</option>
-            <option value="habit">习惯</option>
-            <option value="constraint">约束</option>
-            <option value="identity">身份</option>
-            <option value="project">项目</option>
-          </select>
-          <input type="text" id="profileFactInput" placeholder="手动添加一条长期偏好或约束（如：不吃折耳根、主力相机 Sony A7R IV）" maxlength="200">
-          <button class="btn-ghost small" id="btnAddProfileFact" type="button">添加</button>
-        </div>
         <div class="backup-row">
-          <button class="btn-ghost small" id="btnExtractProfileRecent" type="button">从近期对话提炼</button>
+          <button class="btn-ghost small" id="btnExtractStructNow" type="button">立即补提待处理块</button>
         </div>
-        <div class="profile-facts-list" id="profileFactsList"></div>
+      </div>
+
+      <div class="field embed-box learner-studio" id="learnerStudioBox">
+        <div class="embed-box-head">
+          <span class="field-label">持续学习与个人校准（v2.1）</span>
+          <span class="embed-status-pill" id="learnerModelPill">L0 效用原型</span>
+        </div>
+        <span class="field-hint">基于你在记忆卡片上的「有用 / 无用 / 已过时」反馈与工具补捞信号，渐进校准排序与入窗门控；仅在时序验证集 AUC 与 MCC 严格胜过基线时上线。</span>
+        <div id="learnerStudioBody" class="learner-studio-body"></div>
+        <div class="backup-row">
+          <button class="btn-ghost small" id="btnTrainLearner" type="button">立即重训评估</button>
+          <button class="btn-ghost small" id="btnResetLearner" type="button">重置旁路权重</button>
+        </div>
       </div>
 
       <div class="field">

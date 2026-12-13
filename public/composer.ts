@@ -745,29 +745,36 @@ export async function send(regenNodeId: string | null = null, artifactResponse: 
           break;
         case 'step_done':
           break;
-        case 'recall_trace': {
-          const st = evt.step;
-          if (st) {
-            els.hintText.textContent = st.tool === 'search_history'
-              ? `深度回忆第 ${st.round} 轮：检索「${(st.query || '').slice(0, 22)}」（命中 ${st.hitCount} 条）…`
-              : st.tool === 'read_detail'
-                ? `深度回忆第 ${st.round} 轮：查阅历史外部细节快照…`
-                : `深度回忆第 ${st.round} 轮：核对历史会话原文…`;
-          }
-          break;
-        }
         case 'recall': {
           const items = Array.isArray(evt.items) ? evt.items : [];
-          const profileFacts = Array.isArray(evt.profileFacts) ? evt.profileFacts : [];
-          if (items.length || profileFacts.length) {
+          const blocks = Array.isArray(evt.blocks) ? evt.blocks : undefined;
+          if (items.length) {
             recallPayload = {
+              userNodeId: evt.userNodeId || localUser.id || undefined,
+              learnerModel: evt.learnerModel,
               items,
-              ...(profileFacts.length ? { profileFacts } : {}),
-              ...(evt.agentic ? { agentic: true, trace: evt.trace } : {}),
+              ...(blocks ? { blocks } : {}),
             };
             handle.setRecall(recallPayload);
           }
-          if (evt.agentic) els.hintText.textContent = '历史证据已核对，正在生成回答…';
+          break;
+        }
+        case 'recall_rescue': {
+          if (evt.item) {
+            if (!recallPayload) {
+              recallPayload = {
+                userNodeId: evt.userNodeId || localUser.id || undefined,
+                items: [evt.item],
+              };
+            } else if (!recallPayload.items.some((x) => x.blockId === evt.item.blockId)) {
+              recallPayload = {
+                ...recallPayload,
+                userNodeId: recallPayload.userNodeId || evt.userNodeId || localUser.id || undefined,
+                items: [...recallPayload.items, evt.item],
+              };
+            }
+            handle.setRecall(recallPayload);
+          }
           break;
         }
         case 'memory_compact_start':

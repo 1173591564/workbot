@@ -13,6 +13,7 @@ import { onSessionDrop,
   exportSessions,
   truncatePathFrom,
   bumpHermesFloor,
+  markBoundarySeedNeeded,
 } from './sessions.js';
 import { isSessionBusy } from './session-lock.js';
 import {
@@ -36,8 +37,11 @@ import {
   updateManualMemory,
 } from './memory.js';
 import { compactSessionMemory } from './memory-compactor.js';
-import { exportAllProfileFacts, importProfileFacts, syncProfileFactVectors } from './user-profile.js';
 import { searchSessionsHybrid } from './search.js';
+import { getBlocksBatch, getTurnRecallsMap } from './block-store.js';
+import { listFeedbackForSession } from './feedback.js';
+import { formatDateYmd } from './tokenizer.js';
+import type { RecallItem } from './types.js';
 import {
   json,
   readJsonBody,
@@ -69,7 +73,6 @@ export async function handleSessions(req: Req, res: Res, { pathname, method }: R
       sessions: exportSessions(),
       surfaces: surfaces.exportAll(),
       memoryCheckpoints: exportAllCheckpoints(),
-      userProfileFacts: exportAllProfileFacts(),
     });
   }
 
@@ -81,7 +84,6 @@ export async function handleSessions(req: Req, res: Res, { pathname, method }: R
         skipped: number;
         surfaces?: unknown;
         memoryCheckpoints?: unknown;
-        userProfileFacts?: { imported: number; skipped: number };
         orphanedSurfaces?: number;
       } = importSessions(body.sessions);
       // 孤儿工作台预过滤：宿主会话既不在库也不在本次导入里——
@@ -100,15 +102,9 @@ export async function handleSessions(req: Req, res: Res, { pathname, method }: R
       if (Array.isArray(body.memoryCheckpoints)) {
         out.memoryCheckpoints = importCheckpoints(body.memoryCheckpoints, validIds);
       }
-      if (Array.isArray(body.userProfileFacts)) {
-        out.userProfileFacts = importProfileFacts(body.userProfileFacts, validIds);
-      }
       if (orphaned) out.orphanedSurfaces = orphaned;
       return out;
     });
-    if (r.userProfileFacts && r.userProfileFacts.imported > 0) {
-      void syncProfileFactVectors();
-    }
     // 导入文件里若有孤儿工作台（会话没一起导入），当场归档，别等下次重启
     for (const sf of surfaces.all()) {
       if (sf.status === 'active' && !getSession(sf.sessionId)) await surfaces.archive(sf.id, 'session-missing');
@@ -160,18 +156,26 @@ export async function handleSessions(req: Req, res: Res, { pathname, method }: R
         .filter((sf) => sf.status === 'active')
         .map((sf) => sf.title)
         .filter(Boolean);
+      const prevGen = s.hermesGen || 0;
       const result = await compactSessionMemory({
         session: s,
         trigger: 'manual',
         focus,
         keepRecentTurns,
         activeSurfaceTitles: activeTitles,
-        onHermesRotate: (sid, nextGen) => surfaces.migrateHermesGen(sid, nextGen),
+        onCompactionCommitted: (sid: string) => {
+          const live = getSession(sid);
+          if (live?.hermesId && live.hermesGen) surfaces.migrateHermesGen(sid, live.hermesGen);
+        },
       });
       const fresh = getSession(id) || s;
+      const nextGen = fresh.hermesGen || 0;
+      const hermesRotated = !!fresh.hermesId && nextGen > prevGen;
       return json(res, 200, {
         ok: true,
         ...result,
+        hermesRotated,
+        hermesGen: nextGen,
         contextBudget: computeSessionContextBudget(fresh, toBudgetCheckpointHint(result.checkpoint)),
       });
     }
@@ -194,6 +198,99 @@ export async function handleSessions(req: Req, res: Res, { pathname, method }: R
       // 工作台跟着锚点消息走：只给当前分支上的，前端按 anchorNodeId 挂载
       const onPath = new Set(path.map((n) => n.id));
       const activeCp = activeCheckpointForPath(s);
+
+      // 还原当前路径上每条回答的跨会话记忆卡片与 👍/👎/已过时/工具补捞状态
+      const recalls: Record<string, { userNodeId: string; items: RecallItem[] }> = {};
+      try {
+        const userIdsOnPath = path.filter((n) => n.role === 'user').map((n) => n.id);
+        const turnRecallMap = userIdsOnPath.length ? getTurnRecallsMap(userIdsOnPath) : new Map();
+        const fbRows = listFeedbackForSession(s.id);
+        const fbByTurnAndBlock = new Map<string, (typeof fbRows)[number]>();
+        const rescuedByTurn = new Map<string, Array<(typeof fbRows)[number]>>();
+        const allReferencedBlockIds = new Set<string>();
+        for (const rec of turnRecallMap.values()) {
+          for (const bid of rec.blockIds) allReferencedBlockIds.add(bid);
+        }
+        for (const fb of fbRows) {
+          fbByTurnAndBlock.set(`${fb.userNodeId}::${fb.blockId}`, fb);
+          if (fb.wasMissed) {
+            let list = rescuedByTurn.get(fb.userNodeId);
+            if (!list) { list = []; rescuedByTurn.set(fb.userNodeId, list); }
+            list.push(fb);
+            allReferencedBlockIds.add(fb.blockId);
+          }
+        }
+        if (allReferencedBlockIds.size > 0) {
+          const blockMeta = getBlocksBatch([...allReferencedBlockIds]);
+          const sessTitleCache = new Map<string, string>();
+          const titleOf = (sid: string) => {
+            if (sessTitleCache.has(sid)) return sessTitleCache.get(sid)!;
+            const t = getSession(sid)?.title || '历史对话';
+            sessTitleCache.set(sid, t);
+            return t;
+          };
+          for (const n of path) {
+            if (n.role !== 'assistant' || !n.parentId) continue;
+            const uid = n.parentId;
+            const tr = turnRecallMap.get(uid);
+            const rescued = rescuedByTurn.get(uid) || [];
+            if (!tr && !rescued.length) continue;
+            const items: RecallItem[] = [];
+            const seen = new Set<string>();
+            if (tr?.payload?.blocks?.length) {
+              for (const b of tr.payload.blocks) {
+                seen.add(b.blockId);
+                const meta = blockMeta.get(b.blockId);
+                const fb = fbByTurnAndBlock.get(`${uid}::${b.blockId}`);
+                const sid = meta?.sessionId || '';
+                items.push({
+                  blockId: b.blockId,
+                  sessionId: sid,
+                  sessionTitle: sid ? titleOf(sid) : '历史对话',
+                  nodeId: meta?.assistantNodeId || meta?.userNodeId || null,
+                  snippet: (b.q || b.a || '').replace(/\s+/g, ' ').slice(0, 140),
+                  score: fb ? fb.baseScore : 0.7,
+                  matchType: 'hybrid',
+                  sourceDate: b.date || (meta ? formatDateYmd(meta.createdAt) || '' : ''),
+                  sourceCreatedAt: meta?.createdAt,
+                  attachmentsCount: b.attachments?.length || undefined,
+                  supersededBy: meta?.supersededBy ?? null,
+                  feedback: fb?.label ?? null,
+                  feedbackReason: fb?.reason || '',
+                  wasMissed: fb?.wasMissed || undefined,
+                });
+              }
+            }
+            for (const rf of rescued) {
+              if (seen.has(rf.blockId)) continue;
+              seen.add(rf.blockId);
+              const meta = blockMeta.get(rf.blockId);
+              const sid = meta?.sessionId || '';
+              const refSess = sid ? getSession(sid) : null;
+              const uRef = meta?.userNodeId ? refSess?.nodes?.find((x) => x.id === meta.userNodeId) : null;
+              const aRef = meta?.assistantNodeId ? refSess?.nodes?.find((x) => x.id === meta.assistantNodeId) : null;
+              const snip = String(uRef?.content || aRef?.content || '').replace(/\s+/g, ' ').slice(0, 140);
+              items.push({
+                blockId: rf.blockId,
+                sessionId: sid,
+                sessionTitle: refSess?.title || '历史对话',
+                nodeId: meta?.assistantNodeId || meta?.userNodeId || null,
+                snippet: snip || '由记忆工具补召回的历史块',
+                score: rf.baseScore,
+                matchType: 'hybrid',
+                sourceDate: meta ? formatDateYmd(meta.createdAt) || '' : '',
+                sourceCreatedAt: meta?.createdAt,
+                supersededBy: meta?.supersededBy ?? null,
+                feedback: rf.label ?? 2,
+                feedbackReason: rf.reason || 'tool_rescue',
+                wasMissed: true,
+              });
+            }
+            if (items.length) recalls[n.id] = { userNodeId: uid, items };
+          }
+        }
+      } catch { /* 持久化记忆卡片还原失败不阻断会话打开 */ }
+
       return json(res, 200, {
         surfaces: surfaces.bySession(s.id)
           .filter((sf) => onPath.has(sf.anchorNodeId))
@@ -202,6 +299,7 @@ export async function handleSessions(req: Req, res: Res, { pathname, method }: R
         sessionUsage: getSessionUsageSummary(s.id),
         memoryCheckpoint: activeCp,
         contextBudget: computeSessionContextBudget(s, toBudgetCheckpointHint(activeCp)),
+        recalls,
         session: {
           id: s.id,
           title: s.title,
@@ -263,6 +361,9 @@ export async function handleSessions(req: Req, res: Res, { pathname, method }: R
           updateSession(id, allowed);
         }
         const fresh = getSession(id);
+        if (body.leafId !== undefined && fresh && fresh.leafId !== s.leafId) {
+          markBoundarySeedNeeded(id);
+        }
         // 切分支后，锚点不在当前分支上的工作台归档：旧工作台不能再执行动作
         return surfaces.archiveDetached(id, new Set(pathOf(fresh).map((n) => n.id)));
       });
@@ -299,6 +400,7 @@ export async function handleSessions(req: Req, res: Res, { pathname, method }: R
         const gen = (s.hermesGen || 0) + 1;
         updateSession(id, { hermesId: `${base}-r${gen}`, hermesGen: gen, forceHermes: true, deepSeedPending: true });
         bumpHermesFloor(id, gen);
+        markBoundarySeedNeeded(id);
         surfaceQueue.delete(id);
         // 被回退掉的消息上的工作台随之归档（含还在排队的动作）
         const freshAfterRewind = getSession(id);

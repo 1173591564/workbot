@@ -15,9 +15,9 @@
 | **M1 Token 账本与 1M 水位计** | ORM Migration v3（`lib/orm/schema.ts`、`lib/orm/migrations.ts` 新增 `usageLogs` / `memoryCheckpoints` / `searchChunks` + `search_fts` FTS5 虚表）、`lib/token-budget.ts`（1M 默认窗口 + 上游实测锚定）、`lib/usage.ts`（5 类通道全覆盖 + 缓存命中率 + 参考费用）、`lib/http-usage.ts`、`public/usage-ui.ts`、`tests/usage-budget.test.mjs` | ✅ 已完成 |
 | **M2 结构化工作记忆与压缩** | `lib/memory.ts`（`WorkingMemory` 7 维结构 + `pinnedNotes` 压缩零篡改保护 + 分支感知 `watermarkNodeId`）、`lib/memory-compactor.ts`（默认 `256K` 自动压缩 + `128K/256K/512K/关闭` 可调 + 深度模式换代保留活跃工作台）、右侧「工作记忆」编辑页（`public/memory-ui.ts`、`public/panel.ts`）与 `/compact` 快捷指令、`tests/memory-compaction.test.mjs` | ✅ 已完成 |
 | **M3 SQLite FTS5 + Embedding + RRF 混合检索** | `lib/tokenizer.ts`（零依赖 CJK Bigram+Unigram+ASCII 分词）、`lib/embeddings.ts`（可插拔 OpenAI 兼容 `/embeddings` + 归一化向量）、`lib/search-index.ts`（写穿透 FTS5 + 后台限流向量化）、`lib/search.ts`（RRF $k=60$ 融合 + 活跃分支过滤 + File 引擎同构 BM25）、`lib/http-search.ts`、侧栏 `<mark>` 高亮直达、`tests/hybrid-search.test.mjs` | ✅ 已完成 |
-| **M4 跨会话主动 RAG 召回** | `lib/rag-recall.ts`（跨会话召回自 `1cd9008` 起**默认开启**，聊天栏支持随时按需切换；发射可折叠 `recall` / `recall_trace` 引用条）、`scripts/eval-memory-rag.mjs`（`npm run eval:memory`）、`tests/rag-recall.test.mjs` | ✅ 已完成 |
-| **Retrieval v2 → v3.2** | ORM v4/v5（Int8 常驻向量板 + `userProfileFacts` 独立画像表）、Cross-Encoder Reranker（`lib/reranker.ts`，12s 超时 + 2× 重试降级）、流前 Agentic 多步召回（`lib/agentic-recall.ts`）、高保真宽原文注入与无锁并发过滤、`tests/retrieval-v3.test.mjs` | ✅ 已完成 |
-| **Retrieval v4（`memory-manage@mvp-3` 集成）** | 独立引擎 `packages/memory-manage/` + `lib/memory-bridge.ts` 宿主桥接；ORM Migration v6（`blocks` / `blockDetails` / `detail_fts` 零重算升级）；4 路 Tier 3 冷细节落盘 `data/details/`；`/api/memory/*` 四个只读 API + Hermes 逃生口插件（`plugins/workbot-memory/__init__.py`）、`tests/block-memory-v4.test.mjs` | ✅ 已完成 |
+| **M4 跨会话主动 RAG 召回** | 原 `lib/rag-recall.ts`（已移除并演进为 v2 `lib/recall.ts`；跨会话召回自 `1cd9008` 起**默认开启**，聊天栏支持随时按需切换）、`scripts/eval-memory-rag.mjs`（`npm run eval:memory`）、`tests/rag-recall.test.mjs` | ✅ 已完成 |
+| **Retrieval v2 → v3.2** | ORM v4/v5、Cross-Encoder Reranker（`lib/reranker.ts`）、原流前 Agentic 多步召回（`lib/agentic-recall.ts`，已移除并收口为 v2 主模型 5 工具）、`tests/retrieval-v3.test.mjs` | ✅ 已完成 |
+| **Retrieval v4 → v2 结构化收口** | 独立引擎 `packages/memory-manage/`（[CONTRACT-V2.md](../../packages/memory-manage/docs/CONTRACT-V2.md)）+ `lib/memory-bridge.ts` 宿主桥接；ORM Migration v8（4 张核心表 `blocks` / `memoryIndex` / `blockAttachments` / `turnRecalls`）；`/api/memory/*` 5 个统一只读工具端点 + Hermes 5 工具插件（`plugins/workbot-memory/__init__.py`）、`tests/block-memory-v4.test.mjs` | ✅ 已完成 |
 
 ---
 
@@ -46,7 +46,7 @@
 ## 4. 检索与记忆演进摘要（v2 → v3.2）
 
 - **Retrieval v2（ORM v4）**：两阶段 1600-token 中文分词 + Markdown 标题/代码围栏感知分块（上限 128 块 ≈ 6 万字）+ `[会话标题 · YYYY-MM-DD · 章节]` 上下文前缀；`isActive` 写穿透 + `rowid` 对齐 FTS5 更新 + 对称 Int8 常驻向量板（内存 -75%，向下兼容 Float32）；可选 Cross-Encoder Reranker（`lib/reranker.ts`，12s 超时 + 2× 退避重试，失败自动回退 RRF）。早期完整设计稿已归档至 [docs/archive/RETRIEVAL-V2-2026-12-07.md](../archive/RETRIEVAL-V2-2026-12-07.md)。
-- **Retrieval v3（ORM v5，`3230364`）**：粗排扩池至 `topK=150, maxPerSession=3` + 每会话保底 1 槽给 `role='user'` + 原生 `dateFrom/dateTo/role` 过滤；新增独立 `userProfileFacts` 表（写时仅喂用户发言增量提炼，读时本地 Int8 独立检索绕过 QA `0.20` 门控，对抗评测隐式偏好 `R@5` `46.7% → 73.3%`）；新增流前 Agentic 多步子循环（`lib/agentic-recall.ts`，全通道兼容 Fast / V4-Pro / Hermes，940 会话最难 25 道多会话计数题全收齐率 `16.0% → 76.0%`）。
+- **Retrieval v3（ORM v5，`3230364`，历史演进；旧 `lib/agentic-recall.ts` 已移除）**：粗排扩池 + 原生 `dateFrom/dateTo` 过滤；早期实验确立了短触发句必须与长原文物理隔离且不可套 QA Reranker 硬门控的核心不变式。
 - **Retrieval v3.1 → v3.2**：落地 `getSession` $O(1)$ 哈希索引（`lib/sessions.ts`）、宽松 OR 词法覆盖率降权、跨节点问答对拼接、信号驱动自适应升级 `shouldEscalateFromStage0`、高保真宽原文注入、首条锚点 + 次级互补放行、完整中英相对时间锚点以及无锁只读 `allowedSessionIds` 并发隔离。`LongMemEval_S` 全 500 题端到端准确率从 `74.6%`（v3 非思考）跃升至 **`88.2%`**（v3.2 高思考，Hold-out 465 盲测 **`89.0%`**）。
 
 ---
@@ -57,7 +57,7 @@
 
 1. **宿主桥接与编译链路**：
    - `npm run build:memory` 编译 `packages/memory-manage/tsconfig.json`，产物统一由 `lib/memory-bridge.ts` 通过 `configureMemoryHost(...)` 注入 Workbot 的配置、会话存储、ORM 数据库、事件推送与文件读写能力；
-   - `lib/tokenizer.ts`、`lib/vector-slab.ts`、`lib/embeddings.ts`、`lib/reranker.ts`、`lib/search-index.ts`、`lib/search.ts`、`lib/user-profile.ts`、`lib/rag-recall.ts`、`lib/agentic-recall.ts` 等保持稳定导出面，零破坏上层业务与测试。
+   - `lib/tokenizer.ts`、`lib/vector-slab.ts`、`lib/embeddings.ts`、`lib/reranker.ts`、`lib/search-index.ts`、`lib/search.ts`、`lib/struct-extractor.ts`、`lib/recall.ts`、`lib/memory-tools.ts` 保持简洁一致的导出面。
 2. **ORM Migration v6 与 Zero-Re-Embed 升级**：
    - `lib/orm/schema.ts` 与 `lib/orm/migrations.ts` 升级至 Schema v6，新增 `blocks`（L2 问答对话块 / 状态变迁块）、`blockDetails`（L3 冷细节元数据）与纯词法 FTS5 虚表 `detail_fts`（`detail_id UNINDEXED, block_id UNINDEXED, session_id UNINDEXED, title_tokens, body_tokens`）；
    - 既有 v5 历史会话原位补建 `blocks` 映射并复用全部 Int8 向量，**零失效、零重算费用**（615,728 块实测 `missingBlockChunks = 0`, `pendingVec = 0`）。
