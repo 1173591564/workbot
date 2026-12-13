@@ -532,7 +532,7 @@ export function syncDeepUI() {
   }
   if (els.btnBrowserPreview.hidden) els.btnBrowserPreview.setAttribute('aria-pressed', 'false');
   if (els.input) {
-    els.input.placeholder = on ? '描述一个复杂任务，agent 会自主执行到底…' : '给 DeepSeek 发消息…';
+    els.input.placeholder = on ? '描述一个复杂任务，agent 会自主执行到底…' : '给 Kova 发消息…';
   }
 }
 

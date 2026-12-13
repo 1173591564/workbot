@@ -73,7 +73,7 @@ export function applyTheme(theme: unknown) {
   document.documentElement.dataset.theme = t;
   LS.set('theme', t);
   const meta = document.querySelector('meta[name=theme-color]');
-  if (meta) meta.setAttribute('content', t === 'dark' ? '#17150f' : '#f7f5f0');
+  if (meta) meta.setAttribute('content', t === 'dark' ? '#141416' : '#ffffff');
   // 安卓壳的状态栏/导航栏图标与系统栏底色只在收到这个回调时才会跟着变
   notifyTheme(t);
 }

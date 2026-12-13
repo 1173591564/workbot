@@ -8,7 +8,7 @@ import { toast } from './http.js';
 import { inShell } from './native.js';
 
 const ASKED_KEY = 'ds.notifyAsked';
-const BASE_TITLE = typeof document !== 'undefined' ? (document.title || 'Workbot') : 'Workbot';
+const BASE_TITLE = typeof document !== 'undefined' ? (document.title || 'Kova') : 'Kova';
 let titleFlashed = false;
 
 function restoreTitle() {

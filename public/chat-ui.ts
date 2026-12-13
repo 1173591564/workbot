@@ -324,13 +324,7 @@ export function renderWelcome() {
 
   const wrap = el('div', 'welcome');
   wrap.innerHTML = `
-    <div class="welcome-mark">
-      <svg viewBox="0 0 28 28" width="40" height="40" fill="none">
-        <path d="M4.5 17.5c0-5.2 4.2-9.4 9.4-9.4 3.9 0 7.3 2.4 8.7 5.8" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>
-        <path d="M4.5 17.5c2.6 0 3.7 1.7 5 3.1 1.4 1.4 3 2.6 5.7 2.6 3.1 0 5.1-1.6 6.3-3.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>
-        <circle cx="19.6" cy="11.4" r="1.05" fill="currentColor"/>
-      </svg>
-    </div>
+    <div class="welcome-mark"><img src="/icon-192.png" alt="Kova" width="48" height="48"></div>
     <h1>今天想聊点什么？</h1>
     <p class="welcome-sub">问问题、查资料、读文档，或让它帮你写代码。${state.config?.webSearch ? '需要最新消息时会自动联网。' : ''}</p>
     <div class="suggests"></div>`;
@@ -733,13 +727,9 @@ export function addAssistantMessage(text = '', reasoning = '', tools: ToolCard[]
   if (state.deepLocked) msg.classList.add('deep-linear');   // 线性线程: 隐藏重生成入口
   if (nodeId) msg.dataset.id = nodeId;
   msg.innerHTML = `
-    <div class="msg-avatar" aria-hidden="true"><svg viewBox="0 0 28 28" width="19" height="19" fill="none">
-      <path d="M4.5 17.5c0-5.2 4.2-9.4 9.4-9.4 3.9 0 7.3 2.4 8.7 5.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
-      <path d="M4.5 17.5c2.6 0 3.7 1.7 5 3.1 1.4 1.4 3 2.6 5.7 2.6 3.1 0 5.1-1.6 6.3-3.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
-      <circle cx="19.6" cy="11.4" r="1.3" fill="currentColor"/>
-    </svg></div>
+    <div class="msg-avatar" aria-hidden="true"><img src="/icon-192.png" alt="" width="24" height="24"></div>
     <div class="msg-body">
-      <div class="msg-role"><span>DeepSeek</span>${model === 'deepseek-v4-pro' ? '<span class="model-tag">V4 Pro</span>' : '<span class="model-tag">Flash</span>'}</div>
+      <div class="msg-role"><span>Kova</span>${model === 'deepseek-v4-pro' ? '<span class="model-tag">V4 Pro</span>' : '<span class="model-tag">Flash</span>'}</div>
       <div class="recall-slot"></div>
       <div class="process-box open" hidden>
         <button class="process-head" type="button">

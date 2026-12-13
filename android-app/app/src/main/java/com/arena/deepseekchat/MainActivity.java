@@ -76,7 +76,7 @@ public class MainActivity extends AppCompatActivity {
 
         boolean night = (getResources().getConfiguration().uiMode
                 & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
-        int appBg = Color.parseColor(night ? "#17150F" : "#F7F5F0");
+        int appBg = Color.parseColor(night ? "#141416" : "#FFFFFF");
 
         webView = new WebView(this);
         webView.setBackgroundColor(appBg);
@@ -258,7 +258,7 @@ public class MainActivity extends AppCompatActivity {
         int dim = Color.parseColor(night ? "#A29A8B" : "#6A6358");
 
         FrameLayout box = new FrameLayout(this);
-        box.setBackgroundColor(Color.parseColor(night ? "#17150F" : "#F7F5F0"));
+        box.setBackgroundColor(Color.parseColor(night ? "#141416" : "#FFFFFF"));
         box.setClickable(true);
 
         LinearLayout col = new LinearLayout(this);
@@ -397,7 +397,7 @@ public class MainActivity extends AppCompatActivity {
         boolean light = !"dark".equals(theme);
         runOnUiThread(() -> {
             setLightBars(light);
-            int bg = Color.parseColor(light ? "#F7F5F0" : "#17150F");
+            int bg = Color.parseColor(light ? "#FFFFFF" : "#141416");
             webView.setBackgroundColor(bg);
             // 状态栏区域露的是 root 背景，必须跟着换色
             root.setBackgroundColor(bg);

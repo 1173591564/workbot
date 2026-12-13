@@ -1,4 +1,4 @@
-# Workbot · Android 客户端
+# Kova · Android 客户端
 
 一个**很薄的 WebView 壳**：里面装的是 `../public/` 那套前端（部署在 `https://shixizhi.asia`），
 壳只负责三件事——承载页面、提供原生能力（状态栏/键盘/文件选择/剪贴板/外链）、把返回键和

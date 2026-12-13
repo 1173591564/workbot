@@ -132,7 +132,7 @@ try {
     files.push(`lib/${rel}`);
   }
 
-  const publicStatic = ['index.html', 'style.css', 'Temml-Local.css'];
+  const publicStatic = ['index.html', 'style.css', 'Temml-Local.css', 'favicon.png', 'icon-192.png'];
   for (const name of publicStatic) files.push(`public/${name}`);
   for (const entry of fs.readdirSync(path.join(ROOT, 'public'), { withFileTypes: true })) {
     if (entry.isFile() && entry.name.endsWith('.js')) {

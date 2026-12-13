@@ -1,5 +1,5 @@
 /* =========================================================
-   DeepSeek 聊天助手 — 前端入口：初始化与事件绑定。
+   Kova — 前端入口：初始化与事件绑定。
    ========================================================= */
 
 import { errorMessage } from './errors.js';
@@ -139,8 +139,8 @@ function bindEvents() {
   const modelBtnLabel = document.getElementById('modelBtnLabel');
   const modelPopover = document.getElementById('modelPopover');
   const MODEL_LABELS: Record<string, string> = {
-    'deepseek-flash': 'DeepSeek Flash',
-    'deepseek-v4-pro': 'DeepSeek V4 Pro',
+    'deepseek-flash': 'Kova Flash',
+    'deepseek-v4-pro': 'Kova V4 Pro',
   };
   const syncModelPopoverUI = () => {
     const val = els.modelSelect.value || 'deepseek-flash';

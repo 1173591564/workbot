@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-<meta name="theme-color" content="#faf9f6">
+<meta name="theme-color" content="#ffffff">
 <script>
   // 主题必须在首帧前确定，避免闪白/闪黑
   (function () {
@@ -13,15 +13,16 @@
                      : matchMedia('(prefers-color-scheme: dark)').matches;
     var t = dark ? 'dark' : 'light';
     document.documentElement.dataset.theme = t;
-    document.querySelector('meta[name=theme-color]').setAttribute('content', t === 'dark' ? '#141413' : '#faf9f6');
+    document.querySelector('meta[name=theme-color]').setAttribute('content', t === 'dark' ? '#141416' : '#ffffff');
     /* 安卓壳：系统栏图标明暗要跟着「应用主题」而不是系统夜间模式——
        用户在应用里选了浅色、系统是深色时，不叫这一声就是白底白图标。
        壳的 AndroidBridge 在文档创建时就已注入，首帧这里调得到。 */
     try { window.AndroidBridge && window.AndroidBridge.setTheme(t); } catch (e) {}
   })();
 </script>
-<title>DeepSeek 聊天助手</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ctext y='26' font-size='26'%3E%F0%9F%90%8B%3C/text%3E%3C/svg%3E">
+<title>Kova · 个人 AI 工作台</title>
+<link rel="icon" type="image/png" href="/favicon.png">
+<link rel="apple-touch-icon" href="/icon-192.png">
 <link rel="stylesheet" href="/style.css">
 <link rel="stylesheet" href="/Temml-Local.css">
 </head>
@@ -32,19 +33,10 @@
   <aside class="sidebar" id="sidebar">
     <div class="sidebar-head">
       <div class="brand">
-        <div class="brand-mark" aria-hidden="true">
-          <svg viewBox="0 0 24 24" width="22" height="22" fill="none">
-            <path d="M4 9.5C7 5.6 13.5 4.6 17 8.4c1.4 1.5 1.9 3.6 1.2 5.5"
-                  stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
-            <path d="M18.6 8.6 21 9.9l-2.1 1.6" stroke="currentColor" stroke-width="1.4"
-                  stroke-linecap="round" stroke-linejoin="round"/>
-            <path d="M4 9.5c1.9 3.9 6 6.6 10.5 6.3" stroke="currentColor" stroke-width="1.4"
-                  stroke-linecap="round"/>
-          </svg>
-        </div>
+        <div class="brand-mark" aria-hidden="true"><img src="/icon-192.png" alt="" width="28" height="28"></div>
         <div class="brand-text">
-          <strong>DeepSeek</strong>
-          <span>聊天助手</span>
+          <strong>Kova</strong>
+          <span>个人工作台</span>
         </div>
       </div>
       <button type="button" class="btn-ghost icon-btn" id="btnCollapse" title="收起侧栏" aria-label="收起侧栏">
@@ -110,11 +102,11 @@
 
       <div class="model-pick" id="modelPick">
         <select id="modelSelect" class="sr-only" aria-label="选择模型" tabindex="-1">
-          <option value="deepseek-flash">DeepSeek Flash · 快速</option>
-          <option value="deepseek-v4-pro">DeepSeek V4 Pro · 复杂推理</option>
+          <option value="deepseek-flash">Flash · 快速</option>
+          <option value="deepseek-v4-pro">V4 Pro · 复杂推理</option>
         </select>
         <button class="model-btn" id="modelMenuBtn" type="button" aria-haspopup="listbox" aria-expanded="false" aria-label="切换模型">
-          <span class="model-btn-label" id="modelBtnLabel">DeepSeek Flash</span>
+          <span class="model-btn-label" id="modelBtnLabel">Kova Flash</span>
           <svg class="chev" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
             <path d="m6 9 6 6 6-6"/>
           </svg>
@@ -122,14 +114,14 @@
         <div class="model-popover" id="modelPopover" role="listbox" aria-label="选择模型" hidden>
           <button class="model-opt is-active" type="button" role="option" aria-selected="true" data-model="deepseek-flash">
             <span class="model-opt-main">
-              <strong>DeepSeek Flash</strong>
+              <strong>Kova Flash</strong>
               <span>响应更快 · 支持联网搜索、读链接与文件解析</span>
             </span>
             <svg class="model-opt-check" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 13l4 4L19 7"/></svg>
           </button>
           <button class="model-opt" type="button" role="option" aria-selected="false" data-model="deepseek-v4-pro">
             <span class="model-opt-main">
-              <strong>DeepSeek V4 Pro</strong>
+              <strong>Kova V4 Pro</strong>
               <span>复杂推理与长上下文架构分析</span>
             </span>
             <svg class="model-opt-check" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 13l4 4L19 7"/></svg>
@@ -199,7 +191,7 @@
             <span class="attach-menu-hint">PDF / 图片…</span>
           </button>
         </div>
-        <textarea id="input" rows="1" placeholder="给 DeepSeek 发消息…" autocomplete="off"></textarea>
+        <textarea id="input" rows="1" placeholder="给 Kova 发消息…" autocomplete="off"></textarea>
         <div class="composer-tools">
           <button class="icon-btn attach-btn" id="btnAttach" type="button" title="添加内容（拍照 / 文件）" aria-label="添加内容" aria-haspopup="menu" aria-expanded="false">
             <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
@@ -317,7 +309,7 @@
           <div class="settings-group">
             <div class="settings-group-title">连接凭据</div>
             <label class="field">
-              <span class="field-label">DeepSeek API Key</span>
+              <span class="field-label">模型服务 API Key</span>
               <div class="input-row">
                 <input type="password" id="apiKeyInput" placeholder="sk-…" autocomplete="off" spellcheck="false">
                 <button class="btn-ghost small" id="btnToggleKey" type="button">显示</button>
