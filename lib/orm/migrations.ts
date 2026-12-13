@@ -137,22 +137,24 @@ export const MIGRATIONS = [
     name: 'memory_v2_four_tables',
     up(engine: Db) {
       if (engine.kind !== 'sqlite') return;
-      // 1. Create v2 core tables & indexes first (works identically on fresh DBs and upgrades from v5/v6/v7)
-      for (const sql of sqliteCreateStatements(['blocks', 'memoryIndex', 'blockAttachments', 'turnRecalls'])) {
-        engine.exec(sql);
+      // 1. Ensure v2 `blocks` columns (`supersededBy`, `indexed`) exist BEFORE creating indexes on older v6/v7 `blocks` tables
+      if (tableExists(engine, 'blocks')) {
+        const blockCols: Array<[string, string]> = [
+          ['supersededBy', 'TEXT'],
+          ['indexed', 'INTEGER DEFAULT 0'],
+        ];
+        for (const [col, defSql] of blockCols) {
+          try {
+            engine.exec(`ALTER TABLE blocks ADD COLUMN ${ident(col)} ${defSql}`);
+          } catch (err) {
+            if (!/duplicate column/i.test(errorMessage(err))) throw err;
+          }
+        }
       }
 
-      // 2. Ensure v2 `blocks` columns (`supersededBy`, `indexed`) exist on older v6/v7 `blocks` tables
-      const blockCols: Array<[string, string]> = [
-        ['supersededBy', 'TEXT'],
-        ['indexed', 'INTEGER DEFAULT 0'],
-      ];
-      for (const [col, defSql] of blockCols) {
-        try {
-          engine.exec(`ALTER TABLE blocks ADD COLUMN ${ident(col)} ${defSql}`);
-        } catch (err) {
-          if (!/duplicate column/i.test(errorMessage(err))) throw err;
-        }
+      // 2. Create v2 core tables & indexes (works identically on fresh DBs and upgrades from v5/v6/v7)
+      for (const sql of sqliteCreateStatements(['blocks', 'memoryIndex', 'blockAttachments', 'turnRecalls'])) {
+        engine.exec(sql);
       }
       if (engine.queryRaw) {
         const cols = (engine.queryRaw('PRAGMA table_info(blocks)') as Array<{ name?: string }>).map((r) => String(r.name || ''));

@@ -195,16 +195,19 @@ test('V2 单元：ORM v7→v8 老库无损迁移（blockDetails→blockAttachmen
       const v7Dir = join(tmpDir, 'v7-upgrade');
       const sdb = openSqliteEngine(v7Dir, sqlite);
       try {
-        // 构造真实 v7 老库：含 blockDetails、searchChunks、userProfileFacts
+        // 构造真实 v7 老库：含老版 blocks（无 supersededBy / indexed 列）、blockDetails、searchChunks、userProfileFacts
         sdb.exec(`
           CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
           CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, model TEXT, createdAt INTEGER, updatedAt INTEGER, leafId TEXT, hermesId TEXT, hermesGen INTEGER, deepSeedPending INTEGER);
           CREATE TABLE nodes (id TEXT PRIMARY KEY, sessionId TEXT, parentId TEXT, role TEXT, content TEXT, reasoning TEXT, tools TEXT, annotations TEXT, files TEXT, usage TEXT, createdAt INTEGER);
+          CREATE TABLE blocks (id TEXT PRIMARY KEY, sessionId TEXT, userNodeId TEXT, assistantNodeId TEXT, turnIndex INTEGER, isActive INTEGER, hasDetails INTEGER, detailSummary TEXT, createdAt INTEGER, updatedAt INTEGER);
           CREATE TABLE searchChunks (id TEXT PRIMARY KEY, sessionId TEXT, nodeId TEXT, blockId TEXT, kind TEXT, role TEXT, title TEXT, section TEXT, chunkIndex INTEGER, sourceCreatedAt INTEGER, isActive INTEGER, content TEXT, tokens TEXT, contentHash TEXT, vec BLOB, vecModel TEXT, vecDim INTEGER, vecCodec TEXT, vecScale REAL, updatedAt INTEGER);
           CREATE TABLE userProfileFacts (id TEXT PRIMARY KEY, category TEXT, fact TEXT, sourceSessionId TEXT, sourceBlockId TEXT, pinned INTEGER, confidence REAL, vec BLOB, vecModel TEXT, vecDim INTEGER, vecCodec TEXT, vecScale REAL, createdAt INTEGER, updatedAt INTEGER);
           CREATE TABLE blockDetails (id TEXT PRIMARY KEY, sessionId TEXT, blockId TEXT, kind TEXT, title TEXT, summary TEXT, filePath TEXT, bytes INTEGER, createdAt INTEGER);
           INSERT INTO meta(key, value) VALUES ('schema_version', '7');
           INSERT INTO sessions(id, title, model, createdAt, updatedAt, leafId) VALUES ('s-old', '老库会话', 'deepseek-flash', 1000, 1000, 'a1');
+          INSERT INTO blocks(id, sessionId, userNodeId, assistantNodeId, turnIndex, isActive, hasDetails, detailSummary, createdAt, updatedAt)
+            VALUES ('a1', 's-old', 'u1', 'a1', 0, 1, 1, 'old detail', 1000, 1000);
           INSERT INTO blockDetails(id, sessionId, blockId, kind, title, summary, filePath, bytes, createdAt)
             VALUES ('dt-legacy-1', 's-old', 'a1', 'mcp_tool', '查询异常订单', 'old summary', 's-old/dt-legacy-1.json', 512, 1000);
           INSERT INTO blockDetails(id, sessionId, blockId, kind, title, summary, filePath, bytes, createdAt)
