@@ -56,11 +56,17 @@ export function updateSendState() {
 }
 
 export function autosize() {
-  els.input.style.height = 'auto';
+  if (!els.input.value) {
+    els.input.style.height = '';
+    els.input.style.overflowY = 'hidden';
+    return;
+  }
+  els.input.style.height = '0px';
   const maxH = 200;
-  const h = Math.min(els.input.scrollHeight, maxH);
+  const sh = els.input.scrollHeight;
+  const h = Math.max(32, Math.min(sh, maxH));
   els.input.style.height = `${h}px`;
-  els.input.style.overflowY = els.input.scrollHeight > maxH ? 'auto' : 'hidden';
+  els.input.style.overflowY = sh > maxH ? 'auto' : 'hidden';
 }
 
 export function scrollToBottom(force = false) {
