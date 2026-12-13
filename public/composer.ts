@@ -122,7 +122,16 @@ export function renderAttachments() {
   }
   els.attachStrip.hidden = false;
   state.attachments.forEach((f, idx) => {
-    const chip = el('div', `chip${f.uploading ? ' uploading' : ''}${f.error ? ' is-error' : ''}`);
+    const thumbSrc = typeof f.image === 'string' && f.image.startsWith('data:image/') ? f.image : '';
+    const hasThumb = Boolean(thumbSrc);
+    const chip = el('div', `chip${hasThumb ? ' has-thumb' : ''}${f.uploading ? ' uploading' : ''}${f.error ? ' is-error' : ''}`);
+    if (hasThumb) {
+      const img = document.createElement('img');
+      img.className = 'chip-thumb';
+      img.src = thumbSrc;
+      img.alt = f.name || '图片附件';
+      chip.append(img);
+    }
     chip.append(el('span', 'c-name', f.name));
     chip.append(el('span', 'c-size', f.error ? '失败' : f.uploading ? '解析中…' : fmtSize(f.size)));
     const x = el('button', 'c-x');

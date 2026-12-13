@@ -149,11 +149,18 @@ export function renderSessionList() {
   // 搜索态按服务端 RRF 相关度排序（不再按「今天/更早」打散相关度顺序）
   const groups: Record<string, typeof state.sessions> = state.sessionQuery
     ? { [`相关对话 · ${state.sessions.length}`]: state.sessions }
-    : { 今天: [], 更早: [] };
+    : { 今天: [], 昨天: [], '近 7 天': [], 更早: [] };
   if (!state.sessionQuery) {
-    const today = new Date().toDateString();
+    const now = new Date();
+    const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const startYesterday = startToday - 86400_000;
+    const start7Days = startToday - 7 * 86400_000;
     for (const s of state.sessions) {
-      (new Date(s.updatedAt).toDateString() === today ? groups['今天'] : groups['更早']).push(s);
+      const ts = new Date(s.updatedAt).getTime();
+      if (ts >= startToday) groups['今天'].push(s);
+      else if (ts >= startYesterday) groups['昨天'].push(s);
+      else if (ts >= start7Days) groups['近 7 天'].push(s);
+      else groups['更早'].push(s);
     }
   }
   for (const [label, list] of Object.entries(groups)) {
@@ -348,7 +355,8 @@ export function renderWelcome() {
       els.input.value = text;
       autosize();
       updateSendState();
-      hooks.send();
+      els.input.focus();
+      els.input.setSelectionRange(els.input.value.length, els.input.value.length);
     });
     box.append(b);
   }
@@ -640,22 +648,39 @@ export function startEdit(nodeId: string) {
   for (let n = msgEl.nextElementSibling; n; n = n.nextElementSibling) n.classList.add('dim-edit');
 
   bubble.innerHTML = `
-    <textarea class="edit-input" rows="1"></textarea>
-    <div class="edit-actions">
-      <button class="edit-cancel" type="button">取消</button>
-      <button class="edit-send" type="button">发送</button>
+    <textarea class="edit-input" rows="1" aria-label="编辑历史提问"></textarea>
+    <div class="edit-foot">
+      <span class="edit-hint">将创建新分支，原回答仍可切换保留</span>
+      <div class="edit-actions">
+        <button class="edit-cancel" type="button">取消</button>
+        <button class="edit-send" type="button" disabled>保存并发送</button>
+      </div>
     </div>`;
   const ta = bubble.querySelector<HTMLTextAreaElement>('.edit-input');
+  const sendBtn = bubble.querySelector<HTMLButtonElement>('.edit-send');
   ta.value = m.content;
-  const grow = () => { ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight, 300) + 'px'; };
+  const syncEditBtn = () => {
+    const trimmed = ta.value.trim();
+    if (sendBtn) sendBtn.disabled = !trimmed || trimmed === m.content.trim();
+  };
+  const grow = () => {
+    ta.style.height = 'auto';
+    ta.style.height = Math.min(ta.scrollHeight, 320) + 'px';
+    syncEditBtn();
+  };
   ta.addEventListener('input', grow);
   const coarse = matchMedia('(pointer: coarse)').matches;
   ta.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && !e.shiftKey && !coarse) { e.preventDefault(); confirmEdit(); }
-    else if (e.key === 'Escape') { e.preventDefault(); cancelEdit(); }
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !coarse) {
+      e.preventDefault();
+      if (!sendBtn?.disabled) confirmEdit();
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      cancelEdit();
+    }
   });
   bubble.querySelector('.edit-cancel').addEventListener('click', cancelEdit);
-  bubble.querySelector('.edit-send').addEventListener('click', confirmEdit);
+  sendBtn.addEventListener('click', confirmEdit);
   grow();
   ta.focus();
   ta.setSelectionRange(ta.value.length, ta.value.length);
@@ -678,14 +703,24 @@ export function confirmEdit() {
   const text = (ta?.value || '').trim();
   if (!text) { toast('内容不能为空', true); return; }
   const { nodeId, parentId, files, text: orig } = ui.editSession;
-  if (text === orig) { cancelEdit(); return; }   // 没改动 = 取消，不制造重复分支
-  // 确认的这一瞬才把编辑上下文注入发送管道；DOM 由管道里的 renderMessages 重画
+  if (text === orig.trim()) { cancelEdit(); return; }   // 没改动 = 取消，不制造重复分支
+  // 保护底部输入框里用户写了一半的草稿，避免编辑历史消息时被静默覆盖
+  const savedDraft = els.input.value;
   state.editing = { nodeId, parentId };
   // 旧实现编辑会丢附件：chips 就在气泡下方，确认时原样带上
   state.attachments = (files || []).filter((f) => f.fileId).map((f) => ({ ...f }));
   els.input.value = text;
   ui.editSession = null;
   hooks.send();
+  if (savedDraft && savedDraft !== text) {
+    queueMicrotask(() => {
+      if (!els.input.value) {
+        els.input.value = savedDraft;
+        autosize();
+        updateSendState();
+      }
+    });
+  }
 }
 
 /**
@@ -693,7 +728,8 @@ export function confirmEdit() {
  */
 export function addAssistantMessage(text = '', reasoning = '', tools: ToolCard[] = [], model = '', nodeId = '', annotationList: UrlCitationLike[] | null = null, usage: import('../lib/types.js').Usage | null = null) {
   els.messages.querySelector('.welcome')?.remove();
-  const msg = el('div', 'msg assistant');
+  const isFreshStream = !text && !reasoning && !(tools?.length);
+  const msg = el('div', `msg assistant${isFreshStream ? ' is-streaming is-waiting' : ''}`);
   if (state.deepLocked) msg.classList.add('deep-linear');   // 线性线程: 隐藏重生成入口
   if (nodeId) msg.dataset.id = nodeId;
   msg.innerHTML = `
@@ -725,7 +761,7 @@ export function addAssistantMessage(text = '', reasoning = '', tools: ToolCard[]
           <div class="tool-stack"></div>
         </div>
       </div>
-      <div class="prose"><p class="caret-blink"></p></div>
+      <div class="prose">${isFreshStream ? '<div class="stream-loader" aria-label="正在思考并生成回答"><span class="sl-dots"><i></i><i></i><i></i></span><span class="sl-text">正在组织回答…</span></div>' : '<p class="caret-blink"></p>'}</div>
       <div class="sources-slot"></div>
       <div class="msg-actions">
         <button class="act-copy" type="button" title="复制回答" aria-label="复制回答">
@@ -778,6 +814,7 @@ export function addAssistantMessage(text = '', reasoning = '', tools: ToolCard[]
   const api = {
     node: msg,
     setContent(t: string) {
+      if (t) msg.classList.remove('is-waiting');
       raw = t;
       schedule();
     },
@@ -799,7 +836,9 @@ export function addAssistantMessage(text = '', reasoning = '', tools: ToolCard[]
       finalizeProcess();
     },
     fail(msg2: string) {
+      msg.classList.remove('is-streaming', 'is-waiting');
       prose.querySelector('.caret-blink')?.remove();
+      prose.querySelector('.stream-loader')?.remove();
       const box = el('div', 'err-box', msg2);
       // 手动重试：重新生成语义复用已有提问节点（幂等），普通发送则回填重发
       const retryBtn = el('button', 'err-retry', '重试');
@@ -892,6 +931,50 @@ export function addAssistantMessage(text = '', reasoning = '', tools: ToolCard[]
     renderTimer = window.setTimeout(flush, 60);
   }
 
+  function patchProseBlocks(target: HTMLElement, html: string) {
+    const tpl = document.createElement('template');
+    tpl.innerHTML = html || '<p class="caret-blink"></p>';
+    const nextNodes = Array.from(tpl.content.childNodes);
+    const curNodes = Array.from(target.childNodes);
+    // 保留前方已稳定闭合的块节点，避免流式期间打断用户选字或重置代码块横向滚动条
+    let i = 0;
+    while (i < curNodes.length - 1 && i < nextNodes.length - 1) {
+      const a = curNodes[i];
+      const b = nextNodes[i];
+      if (a.nodeType === b.nodeType && a.nodeType === 1 && (a as Element).outerHTML === (b as Element).outerHTML) {
+        i += 1;
+      } else {
+        break;
+      }
+    }
+    while (target.childNodes.length > i) target.lastChild?.remove();
+    for (let j = i; j < nextNodes.length; j += 1) {
+      target.appendChild(nextNodes[j]);
+    }
+  }
+
+  function enhanceLongCodeBlocks(target: HTMLElement) {
+    if (state.streaming) return;
+    for (const pre of target.querySelectorAll<HTMLElement>('pre')) {
+      if (pre.dataset.collapsibleBound) continue;
+      const code = pre.querySelector('code');
+      if (!code) continue;
+      const lines = (code.textContent || '').split('\n').length;
+      if (lines <= 26) continue;
+      pre.dataset.collapsibleBound = '1';
+      pre.classList.add('is-collapsible', 'is-collapsed');
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'code-expand-btn';
+      btn.textContent = `展开全部 ${lines} 行代码`;
+      btn.addEventListener('click', () => {
+        const collapsed = pre.classList.toggle('is-collapsed');
+        btn.textContent = collapsed ? `展开全部 ${lines} 行代码` : '收起代码';
+      });
+      pre.append(btn);
+    }
+  }
+
   function flush() {
     if (!dirty) return;
     dirty = false;
@@ -905,9 +988,14 @@ export function addAssistantMessage(text = '', reasoning = '', tools: ToolCard[]
       });
       renderSourcesTrigger(sourcesSlot as HTMLElement, sources, nodeId || null);
     } else {
-      prose.innerHTML = renderMarkdown(raw) || '<p class="caret-blink"></p>';
+      patchProseBlocks(prose, renderMarkdown(raw));
     }
-    if (!state.streaming) prose.querySelector('.caret-blink')?.remove();
+    if (!state.streaming) {
+      msg.classList.remove('is-streaming', 'is-waiting');
+      prose.querySelector('.caret-blink')?.remove();
+      prose.querySelector('.stream-loader')?.remove();
+      enhanceLongCodeBlocks(prose);
+    }
   }
 
   if (reasoning) {

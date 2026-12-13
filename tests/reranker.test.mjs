@@ -387,6 +387,7 @@ test('R3 浏览器 E2E：设置页 Reranker 卡片、复用 Key 徽章、侧栏/
       await page.waitForSelector('#app.mobile-open', { timeout: 5_000 });
     }
     await page.click('#btnSettings');
+    await page.click('[data-settings-tab="memory"]');
     await page.waitForSelector('#rerankStatusPill', { timeout: 5_000 });
     await page.waitForFunction(() => (document.getElementById('rerankStatusPill')?.textContent || '').includes('精排已启用'), { timeout: 5_000 });
     const pillText = await page.textContent('#rerankStatusPill');

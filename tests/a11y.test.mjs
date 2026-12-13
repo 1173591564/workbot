@@ -36,8 +36,22 @@ async function openPage(t, bot, viewport) {
 }
 
 const bootBot = async (t) => {
+  const http = await import('node:http');
+  const { once } = await import('node:events');
+  const upstream = http.createServer(async (req, res) => {
+    for await (const chunk of req) chunk;
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: '好的，这是回答。' } }] })}\n\n`);
+    res.end('data: [DONE]\n\n');
+  });
+  upstream.listen(0, '127.0.0.1');
+  await once(upstream, 'listening');
+  t.after(() => { upstream.close(); upstream.closeAllConnections(); });
   const hermes = await startFakeHermes(t, async (entry, i, res) => streamText(res, '好的，这是回答。'));
-  return startChatbot(t, { hermesUrl: hermes.url });
+  return startChatbot(t, {
+    hermesUrl: hermes.url,
+    env: { DEEPSEEK_BASE_URL: `http://127.0.0.1:${upstream.address().port}` },
+  });
 };
 
 test('横屏手机：侧栏变浮层、菜单能开关、输入框仍在视野里', { skip, timeout: 90_000 }, async (t) => {
@@ -166,8 +180,8 @@ test('键盘焦点看得见；次要文字对比度过线', { skip, timeout: 60_
   const bot = await bootBot(t);
   const { page } = await openPage(t, bot, { width: 1100, height: 800 });
 
-  await page.focus('#btnMenu');
-  const ring = await page.$eval('#btnMenu', (el) => {
+  await page.focus('#btnCollapse');
+  const ring = await page.$eval('#btnCollapse', (el) => {
     const cs = getComputedStyle(el);
     return { width: cs.outlineWidth, style: cs.outlineStyle, color: cs.outlineColor };
   });

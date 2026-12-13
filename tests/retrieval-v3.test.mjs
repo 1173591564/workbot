@@ -411,6 +411,7 @@ test('V2 浏览器 E2E：设置页结构化索引卡片、手动提取、召回�
 
   // 1. 打开设置页：校验结构化记忆索引状态徽章并点击「立即提取」
   await page.click('#btnSettings');
+  await page.click('[data-settings-tab="memory"]');
   await page.waitForSelector('#structIndexPill', { state: 'visible' });
   await page.waitForSelector('#btnExtractStructNow', { state: 'visible' });
   await page.click('#btnExtractStructNow');

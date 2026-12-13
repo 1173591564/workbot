@@ -57,7 +57,10 @@ export function updateSendState() {
 
 export function autosize() {
   els.input.style.height = 'auto';
-  els.input.style.height = `${Math.min(els.input.scrollHeight, 200)}px`;
+  const maxH = 200;
+  const h = Math.min(els.input.scrollHeight, maxH);
+  els.input.style.height = `${h}px`;
+  els.input.style.overflowY = els.input.scrollHeight > maxH ? 'auto' : 'hidden';
 }
 
 export function scrollToBottom(force = false) {
@@ -85,9 +88,16 @@ export function anchorQuestion(msgEl: HTMLElement | null) {
     msgEl.getBoundingClientRect().top - sc.getBoundingClientRect().top + sc.scrollTop - 12);
   ui.streamAnchor = { top: target };
   updateAnchorSpacer();
-  sc.scrollTop = target;
+  const reduceMotion = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (typeof sc.scrollTo === 'function' && !reduceMotion) {
+    sc.scrollTo({ top: target, behavior: 'smooth' });
+  } else {
+    sc.scrollTop = target;
+  }
   syncJumpLatest();
 }
+
+let lastSpacerHeight = 0;
 
 export function updateAnchorSpacer() {
   if (!ui.streamAnchor) return;
@@ -97,16 +107,24 @@ export function updateAnchorSpacer() {
     sp = document.createElement('div');
     sp.className = 'stream-spacer';
     sp.style.pointerEvents = 'none';
+    lastSpacerHeight = 0;
   }
-  // 必须在末尾：上一轮的残留补位可能夹在消息中间，appendChild 兼具移动语义
-  els.messages.appendChild(sp);
-  sp.style.height = '0px';
-  const deficit = ui.streamAnchor.top + sc.clientHeight - sc.scrollHeight;
-  sp.style.height = `${Math.max(0, deficit)}px`;
+  // 仅当补位不在末尾时才移动，避免无意义 DOM 变更
+  if (sp.parentElement !== els.messages || els.messages.lastElementChild !== sp) {
+    els.messages.appendChild(sp);
+  }
+  // 单次读布局后计算净高度，彻底消除「写 0px -> 读 scrollHeight -> 写新值」强制同步重排
+  const contentHeight = sc.scrollHeight - lastSpacerHeight;
+  const nextH = Math.max(0, Math.round(ui.streamAnchor.top + sc.clientHeight - contentHeight));
+  if (nextH !== lastSpacerHeight) {
+    lastSpacerHeight = nextH;
+    sp.style.height = `${nextH}px`;
+  }
   syncJumpLatest();
 }
 
 export function clearStreamAnchor() {
   ui.streamAnchor = null;
+  lastSpacerHeight = 0;
   els.messages.querySelector('.stream-spacer')?.remove();
 }

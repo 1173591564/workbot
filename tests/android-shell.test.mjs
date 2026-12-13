@@ -109,6 +109,7 @@ test('shell contract: 首屏顶栏可点、主题上报给壳', { skip, timeout:
   // 版本三元组：壳版本来自 AndroidBridge.getVersionName()，服务端版本来自 /api/health。
   // 它们在设置弹层里（弹层关着时是 display:none，所以要先把设置打开）。
   await page.evaluate(() => document.querySelector('#btnSettings').click());
+  await page.click('[data-settings-tab="data"]');
   await page.waitForSelector('#serverVersion:not([hidden])', { timeout: 10_000 });
   assert.match(await page.textContent('#shellVersion'), /Android 客户端 1\.4\.0/);
   assert.match(await page.textContent('#serverVersion'), /服务端 v\d+\.\d+\.\d+/);

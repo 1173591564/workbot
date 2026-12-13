@@ -36,6 +36,7 @@ async function openSettings(page) {
   await page.click('#btnMenu');
   await page.waitForSelector('#app.mobile-open');
   await page.click('#btnSettings');
+  await page.click('[data-settings-tab="data"]');
   await page.waitForSelector('#btnExport', { state: 'visible' });
 }
 

@@ -331,6 +331,7 @@ test('M1 浏览器 E2E：底栏上下文水位条、气泡用量标尺、用量�
 
   // 检查设置页的自动压缩阈值下拉框
   await page.click('#btnSettings');
+  await page.click('[data-settings-tab="memory"]');
   await page.waitForSelector('#settingsModal:not([hidden]) #autoCompactSelect');
   assert.equal(await page.inputValue('#autoCompactSelect'), '256000');
   await page.selectOption('#autoCompactSelect', '512000');

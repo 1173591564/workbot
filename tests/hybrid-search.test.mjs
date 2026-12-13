@@ -297,6 +297,7 @@ test('M3 浏览器 E2E：侧栏混合搜索 <mark> 高亮、点击直达消息�
 
   // 打开设置检查 Embedding 状态与重建索引按钮
   await page.click('#btnSettings');
+  await page.click('[data-settings-tab="memory"]');
   await page.waitForSelector('#settingsModal:not([hidden]) #embedStatusPill', { timeout: 5_000 });
   const pill = await page.textContent('#embedStatusPill');
   assert.match(pill || '', /(SQLite FTS5|File BM25) · \d+ 块/, `应显示实时索引块数，实际：${pill}`);

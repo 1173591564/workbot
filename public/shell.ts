@@ -403,7 +403,33 @@ export async function reindexSearchFromSettings() {
   }
 }
 
+let settingsTabsBound = false;
+function ensureSettingsTabs() {
+  if (settingsTabsBound) return;
+  const nav = document.getElementById('settingsNav');
+  if (!nav) return;
+  settingsTabsBound = true;
+  nav.addEventListener('click', (e) => {
+    const btn = (e.target as Element | null)?.closest<HTMLButtonElement>('[data-settings-tab]');
+    if (!btn) return;
+    const target = btn.dataset.settingsTab;
+    if (!target) return;
+    for (const tab of nav.querySelectorAll<HTMLButtonElement>('[data-settings-tab]')) {
+      const on = tab.dataset.settingsTab === target;
+      tab.classList.toggle('is-active', on);
+      tab.setAttribute('aria-selected', String(on));
+    }
+    const modal = els.settingsModal;
+    for (const pane of modal.querySelectorAll<HTMLElement>('[data-settings-pane]')) {
+      const on = pane.dataset.settingsPane === target;
+      pane.hidden = !on;
+      pane.classList.toggle('is-active', on);
+    }
+  });
+}
+
 export function openSettings() {
+  ensureSettingsTabs();
   els.app?.classList.remove('mobile-open');
   fillSettingsForm();
   // 提示词框按内容自适应，避免内容被裁掉

@@ -299,13 +299,16 @@ test('v2.1 Playwright E2E：纸墨记忆反馈卡片（展开全文/👍/👎/�
   await page.click('.recall-card:first-child .rc-undo-outdated');
   await page.waitForFunction(() => !document.querySelector('.recall-card:first-child')?.classList.contains('is-outdated'), { timeout: 5_000 });
 
-  // 4. Open Settings -> verify Qwen3-VL presets & Memory Learner Studio
+  // 4. Open Settings -> verify Qwen3-VL presets (memory tab) & Memory Learner Studio (learner tab)
   await page.click('#btnSettings');
-  await page.waitForSelector('#learnerStudioBox .learner-stepper', { timeout: 5_000 });
+  await page.click('[data-settings-tab="memory"]');
+  await page.waitForSelector('[data-preset="sf-qwen3-vl"]', { state: 'visible', timeout: 5_000 });
   await page.click('[data-preset="sf-qwen3-vl"]');
   assert.equal(await page.inputValue('#embedModelInput'), 'Qwen/Qwen3-VL-Embedding-8B');
   assert.equal(await page.inputValue('#rerankModelInput'), 'Qwen/Qwen3-VL-Reranker-8B');
   assert.equal(await page.inputValue('#embedDimSelect'), '1024');
+  await page.click('[data-settings-tab="learner"]');
+  await page.waitForSelector('#learnerStudioBox .learner-stepper', { state: 'visible', timeout: 5_000 });
   await page.locator('#learnerStudioBox').scrollIntoViewIfNeeded();
   if (shotsDir) await page.screenshot({ path: join(shotsDir, '02-desktop-light-learner-studio.png') });
 

@@ -134,8 +134,60 @@ function bindEvents() {
     requestAnimationFrame(syncPillScrollFade);
   }
 
-  /* 斜杠快捷命令浮层：键入「/」弹出常用指令，手机端无需手敲英文命令 */
+  /* 顶栏自定义模型选择 Popover（与 #modelSelect 双向同步，兼容所有既有逻辑） */
+  const modelBtn = document.getElementById('modelMenuBtn') as HTMLButtonElement | null;
+  const modelBtnLabel = document.getElementById('modelBtnLabel');
+  const modelPopover = document.getElementById('modelPopover');
+  const MODEL_LABELS: Record<string, string> = {
+    'deepseek-flash': 'DeepSeek Flash',
+    'deepseek-v4-pro': 'DeepSeek V4 Pro',
+  };
+  const syncModelPopoverUI = () => {
+    const val = els.modelSelect.value || 'deepseek-flash';
+    if (modelBtnLabel) modelBtnLabel.textContent = MODEL_LABELS[val] || val;
+    if (modelPopover) {
+      for (const opt of modelPopover.querySelectorAll<HTMLButtonElement>('[data-model]')) {
+        const on = opt.dataset.model === val;
+        opt.classList.toggle('is-active', on);
+        opt.setAttribute('aria-selected', String(on));
+      }
+    }
+  };
+  const closeModelPopover = () => {
+    if (!modelPopover || modelPopover.hidden) return false;
+    modelPopover.hidden = true;
+    modelBtn?.setAttribute('aria-expanded', 'false');
+    return true;
+  };
+  if (modelBtn && modelPopover) {
+    syncModelPopoverUI();
+    modelBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const willOpen = modelPopover.hidden;
+      modelPopover.hidden = !willOpen;
+      modelBtn.setAttribute('aria-expanded', String(willOpen));
+      if (willOpen) syncModelPopoverUI();
+    });
+    modelPopover.addEventListener('click', (e) => {
+      const opt = (e.target as Element | null)?.closest<HTMLButtonElement>('[data-model]');
+      if (!opt?.dataset.model) return;
+      els.modelSelect.value = opt.dataset.model;
+      els.modelSelect.dispatchEvent(new Event('change'));
+      syncModelPopoverUI();
+      closeModelPopover();
+    });
+    els.modelSelect.addEventListener('change', syncModelPopoverUI);
+    document.addEventListener('click', (e) => {
+      if (!modelPopover.hidden && !(e.target as Element | null)?.closest('#modelPick')) {
+        closeModelPopover();
+      }
+    });
+  }
+
+  /* 斜杠快捷命令浮层：支持键盘 ↑/↓/Tab/Enter/Esc 全流程选择 */
   let slashMenu: HTMLElement | null = null;
+  let slashMatched: typeof slashCommands = [];
+  let slashActiveIdx = 0;
   const slashCommands = [
     {
       cmd: '/compact',
@@ -163,7 +215,18 @@ function bindEvents() {
   const closeSlashMenu = (): boolean => {
     if (!slashMenu || slashMenu.hidden) return false;
     slashMenu.hidden = true;
+    slashMatched = [];
+    slashActiveIdx = 0;
     return true;
+  };
+  const paintSlashActive = () => {
+    if (!slashMenu) return;
+    const btns = slashMenu.querySelectorAll<HTMLButtonElement>('.slash-menu-item');
+    btns.forEach((b, idx) => {
+      const on = idx === slashActiveIdx;
+      b.classList.toggle('is-active', on);
+      b.setAttribute('aria-selected', String(on));
+    });
   };
   const syncSlashMenu = () => {
     const val = els.input.value;
@@ -177,6 +240,8 @@ function bindEvents() {
       closeSlashMenu();
       return;
     }
+    slashMatched = matched;
+    slashActiveIdx = Math.min(slashActiveIdx, matched.length - 1);
     if (!slashMenu && els.composer) {
       slashMenu = document.createElement('div');
       slashMenu.className = 'slash-menu';
@@ -186,11 +251,12 @@ function bindEvents() {
     }
     if (!slashMenu) return;
     slashMenu.innerHTML = '';
-    for (const item of matched) {
+    matched.forEach((item, idx) => {
       const btn = document.createElement('button');
       btn.type = 'button';
-      btn.className = 'slash-menu-item';
+      btn.className = 'slash-menu-item' + (idx === slashActiveIdx ? ' is-active' : '');
       btn.setAttribute('role', 'option');
+      btn.setAttribute('aria-selected', String(idx === slashActiveIdx));
       const head = document.createElement('span');
       head.className = 'slash-menu-head';
       const code = document.createElement('code');
@@ -202,19 +268,20 @@ function bindEvents() {
       desc.className = 'slash-menu-desc';
       desc.textContent = item.desc;
       btn.append(head, desc);
+      btn.addEventListener('mouseenter', () => { slashActiveIdx = idx; paintSlashActive(); });
       btn.addEventListener('click', () => {
         haptic('tap');
         closeSlashMenu();
         item.run();
       });
-      slashMenu.append(btn);
-    }
+      slashMenu!.append(btn);
+    });
     slashMenu.hidden = false;
   };
   document.addEventListener('click', (e) => {
     const t = e.target as Element | null;
     if (slashMenu && !slashMenu.hidden && !t?.closest('.slash-menu') && t !== els.input) {
-      slashMenu.hidden = true;
+      closeSlashMenu();
     }
   });
 
@@ -226,7 +293,28 @@ function bindEvents() {
   });
   const coarse = matchMedia('(pointer: coarse)').matches;
   els.input.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && closeSlashMenu()) {
+    if (slashMenu && !slashMenu.hidden && slashMatched.length) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        slashActiveIdx = (slashActiveIdx + 1) % slashMatched.length;
+        paintSlashActive();
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        slashActiveIdx = (slashActiveIdx - 1 + slashMatched.length) % slashMatched.length;
+        paintSlashActive();
+        return;
+      }
+      if ((e.key === 'Enter' || e.key === 'Tab') && !e.shiftKey && !e.isComposing) {
+        e.preventDefault();
+        const chosen = slashMatched[slashActiveIdx];
+        closeSlashMenu();
+        chosen?.run();
+        return;
+      }
+    }
+    if (e.key === 'Escape' && (closeSlashMenu() || closeModelPopover())) {
       e.preventDefault();
       return;
     }

@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-<meta name="theme-color" content="#f7f5f0">
+<meta name="theme-color" content="#faf9f6">
 <script>
   // 主题必须在首帧前确定，避免闪白/闪黑
   (function () {
@@ -13,7 +13,7 @@
                      : matchMedia('(prefers-color-scheme: dark)').matches;
     var t = dark ? 'dark' : 'light';
     document.documentElement.dataset.theme = t;
-    document.querySelector('meta[name=theme-color]').setAttribute('content', t === 'dark' ? '#17150f' : '#f7f5f0');
+    document.querySelector('meta[name=theme-color]').setAttribute('content', t === 'dark' ? '#141413' : '#faf9f6');
     /* 安卓壳：系统栏图标明暗要跟着「应用主题」而不是系统夜间模式——
        用户在应用里选了浅色、系统是深色时，不叫这一声就是白底白图标。
        壳的 AndroidBridge 在文档创建时就已注入，首帧这里调得到。 */
@@ -47,14 +47,14 @@
           <span>聊天助手</span>
         </div>
       </div>
-      <button class="btn-ghost icon-btn" id="btnCollapse" title="收起侧栏" aria-label="收起侧栏">
+      <button type="button" class="btn-ghost icon-btn" id="btnCollapse" title="收起侧栏" aria-label="收起侧栏">
         <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
           <rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16"/>
         </svg>
       </button>
     </div>
 
-    <button class="new-chat" id="btnNew">
+    <button type="button" class="new-chat" id="btnNew">
       <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
         <path d="M12 5v14M5 12h14"/>
       </svg>
@@ -67,7 +67,7 @@
       </svg>
       <input id="sessionSearch" type="search" placeholder="搜索对话内容" autocomplete="off"
              spellcheck="false" aria-label="搜索对话内容" />
-      <button class="s-clear" id="sessionSearchClear" title="清除" aria-label="清除搜索" hidden>&times;</button>
+      <button type="button" class="s-clear" id="sessionSearchClear" title="清除" aria-label="清除搜索" hidden>&times;</button>
     </div>
 
     <div class="session-list" id="sessionList"></div>
@@ -102,20 +102,39 @@
       <button class="remote-notice-close" id="remoteNoticeClose" type="button" aria-label="忽略">&times;</button>
     </div>
     <header class="topbar">
-      <button class="btn-ghost icon-btn menu-btn" id="btnMenu" aria-label="菜单">
+      <button type="button" class="btn-ghost icon-btn menu-btn" id="btnMenu" aria-label="菜单">
         <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
           <path d="M4 6h16M4 12h16M4 18h16"/>
         </svg>
       </button>
 
-      <div class="model-pick">
-        <select id="modelSelect" aria-label="选择模型">
+      <div class="model-pick" id="modelPick">
+        <select id="modelSelect" class="sr-only" aria-label="选择模型" tabindex="-1">
           <option value="deepseek-flash">DeepSeek Flash · 快速</option>
           <option value="deepseek-v4-pro">DeepSeek V4 Pro · 复杂推理</option>
         </select>
-        <svg class="chev" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
-          <path d="m6 9 6 6 6-6"/>
-        </svg>
+        <button class="model-btn" id="modelMenuBtn" type="button" aria-haspopup="listbox" aria-expanded="false" aria-label="切换模型">
+          <span class="model-btn-label" id="modelBtnLabel">DeepSeek Flash</span>
+          <svg class="chev" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <path d="m6 9 6 6 6-6"/>
+          </svg>
+        </button>
+        <div class="model-popover" id="modelPopover" role="listbox" aria-label="选择模型" hidden>
+          <button class="model-opt is-active" type="button" role="option" aria-selected="true" data-model="deepseek-flash">
+            <span class="model-opt-main">
+              <strong>DeepSeek Flash</strong>
+              <span>响应更快 · 支持联网搜索、读链接与文件解析</span>
+            </span>
+            <svg class="model-opt-check" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 13l4 4L19 7"/></svg>
+          </button>
+          <button class="model-opt" type="button" role="option" aria-selected="false" data-model="deepseek-v4-pro">
+            <span class="model-opt-main">
+              <strong>DeepSeek V4 Pro</strong>
+              <span>复杂推理与长上下文架构分析</span>
+            </span>
+            <svg class="model-opt-check" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 13l4 4L19 7"/></svg>
+          </button>
+        </div>
       </div>
 
       <div class="topbar-title" id="chatTitle"></div>
@@ -129,12 +148,12 @@
           </svg>
           <span class="mem-dot" hidden></span>
         </button>
-        <button class="btn-ghost icon-btn newchat-top" id="btnNewTop" title="新对话" aria-label="新对话">
+        <button type="button" class="btn-ghost icon-btn newchat-top" id="btnNewTop" title="新对话" aria-label="新对话">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
             <path d="M12 5v14M5 12h14"/>
           </svg>
         </button>
-        <button class="btn-ghost icon-btn theme-btn" id="btnTheme" title="切换明暗" aria-label="切换明暗">
+        <button type="button" class="btn-ghost icon-btn theme-btn" id="btnTheme" title="切换明暗" aria-label="切换明暗">
           <svg class="ico-sun" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
             <circle cx="12" cy="12" r="4"/>
             <path d="M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.2 5.2l1.4 1.4M17.4 17.4l1.4 1.4M18.8 5.2l-1.4 1.4M6.6 17.4l-1.4 1.4"/>
@@ -229,7 +248,7 @@
             </button>
           </div>
           <div class="composer-actions">
-            <button class="send-btn" id="btnSend" disabled aria-label="发送">
+            <button type="button" class="send-btn" id="btnSend" disabled aria-label="发送">
               <svg class="ico-send" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M12 19V5M5 12l7-7 7 7"/>
               </svg>
@@ -252,7 +271,7 @@
         </button>
       </div>
     </div>
-    <button class="jump-latest" id="btnJumpLatest" hidden aria-label="回到最新">
+    <button type="button" class="jump-latest" id="btnJumpLatest" hidden aria-label="回到最新">
       <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12l7 7 7-7"/></svg>
       <span>回到最新</span>
     </button>
@@ -262,185 +281,233 @@
 
 <!-- ================= 设置弹窗 ================= -->
 <div class="modal-mask" id="settingsModal" hidden>
-  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
+  <div class="modal modal-settings" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
     <div class="modal-head">
       <h2 id="settingsTitle">设置</h2>
-      <button class="btn-ghost icon-btn" id="btnCloseSettings" aria-label="关闭">
+      <button type="button" class="btn-ghost icon-btn" id="btnCloseSettings" aria-label="关闭">
         <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
           <path d="M6 6l12 12M18 6 6 18"/>
         </svg>
       </button>
     </div>
 
-    <div class="modal-body">
-      <label class="field">
-        <span class="field-label">DeepSeek API Key</span>
-        <div class="input-row">
-          <input type="password" id="apiKeyInput" placeholder="sk-…" autocomplete="off" spellcheck="false">
-          <button class="btn-ghost small" id="btnToggleKey">显示</button>
-        </div>
-        <span class="field-hint">在 platform.deepseek.com →「API keys」创建。密钥只保存在本机 <code>data/config.json</code>，不会发往第三方。</span>
-      </label>
+    <div class="settings-layout">
+      <nav class="settings-nav" id="settingsNav" role="tablist" aria-label="设置分类">
+        <button class="settings-tab is-active" type="button" role="tab" aria-selected="true" data-settings-tab="general">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.03 1.56V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 8.9 19.3a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.7 15a1.7 1.7 0 0 0-1.56-1.03H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.7 8.9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.7h.09A1.7 1.7 0 0 0 10.1 3.14V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1.03 1.56 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.3 9v.09a1.7 1.7 0 0 0 1.56 1.03H21a2 2 0 1 1 0 4h-.09A1.7 1.7 0 0 0 19.4 15Z"/></svg>
+          <span>基础与模型</span>
+        </button>
+        <button class="settings-tab" type="button" role="tab" aria-selected="false" data-settings-tab="memory">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 3 7.5 12 12l9-4.5L12 3Z"/><path d="M3 12l9 4.5 9-4.5"/><path d="M3 16.5 12 21l9-4.5"/></svg>
+          <span>记忆与检索</span>
+        </button>
+        <button class="settings-tab" type="button" role="tab" aria-selected="false" data-settings-tab="learner">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19h16M7 16V9M12 16V5M17 16v-4"/></svg>
+          <span>持续学习</span>
+        </button>
+        <button class="settings-tab" type="button" role="tab" aria-selected="false" data-settings-tab="data">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m0 0-4-4m4 4 4-4"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
+          <span>数据与关于</span>
+        </button>
+      </nav>
 
-      <label class="field">
-        <span class="field-label">API 地址</span>
-        <input type="text" id="baseUrlInput" placeholder="https://api.deepseek.com" spellcheck="false">
-        <span class="field-hint">官方地址默认即可。用中转/自建服务时改成对应的 base URL。</span>
-      </label>
+      <div class="modal-body settings-content">
+        <!-- Pane 1: 基础与模型 -->
+        <section class="settings-pane is-active" data-settings-pane="general" role="tabpanel">
+          <div class="settings-group">
+            <div class="settings-group-title">连接凭据</div>
+            <label class="field">
+              <span class="field-label">DeepSeek API Key</span>
+              <div class="input-row">
+                <input type="password" id="apiKeyInput" placeholder="sk-…" autocomplete="off" spellcheck="false">
+                <button class="btn-ghost small" id="btnToggleKey" type="button">显示</button>
+              </div>
+              <span class="field-hint">在 platform.deepseek.com →「API keys」创建。密钥只保存在本机 <code>data/config.json</code>，不会发往第三方。</span>
+            </label>
 
-      <label class="field switch-row">
-        <span>
-          <span class="field-label">联网搜索</span>
-          <span class="field-hint">官方 <code>deepseek_web_search</code>，模型按需自主搜索并附引用。搜索/抓取各 5 元 / 1000 次。</span>
-        </span>
-        <input type="checkbox" id="searchCheck">
-      </label>
+            <label class="field">
+              <span class="field-label">API 地址</span>
+              <input type="text" id="baseUrlInput" placeholder="https://api.deepseek.com" spellcheck="false">
+              <span class="field-hint">官方地址默认即可。用中转/自建服务时改成对应的 base URL。</span>
+            </label>
+          </div>
 
-      <label class="field switch-row">
-        <span>
-          <span class="field-label">阅读链接</span>
-          <span class="field-hint">官方 <code>deepseek_read_url</code>，消息里出现网址时自动读取。</span>
-        </span>
-        <input type="checkbox" id="readUrlCheck">
-      </label>
+          <div class="settings-group">
+            <div class="settings-group-title">默认能力开关</div>
+            <label class="field switch-row">
+              <span>
+                <span class="field-label">联网搜索</span>
+                <span class="field-hint">官方 <code>deepseek_web_search</code>，模型按需自主搜索并附引用。</span>
+              </span>
+              <input type="checkbox" id="searchCheck">
+            </label>
 
-      <label class="field switch-row">
-        <span>
-          <span class="field-label">深度思考</span>
-          <span class="field-hint">开启后模型先推理再回答；配合联网即「深度思考搜索」。</span>
-        </span>
-        <input type="checkbox" id="thinkingCheck">
-      </label>
+            <label class="field switch-row">
+              <span>
+                <span class="field-label">阅读链接</span>
+                <span class="field-hint">官方 <code>deepseek_read_url</code>，消息里出现网址时自动读取。</span>
+              </span>
+              <input type="checkbox" id="readUrlCheck">
+            </label>
 
-      <label class="field switch-row">
-        <span>
-          <span class="field-label">内容安全审核</span>
-          <span class="field-hint">开启官方风控，命中风险时模型拒答。对外提供服务时建议开启。</span>
-        </span>
-        <input type="checkbox" id="safetyCheck">
-      </label>
+            <label class="field switch-row">
+              <span>
+                <span class="field-label">深度思考</span>
+                <span class="field-hint">开启后模型先推理再回答；配合联网即「深度思考搜索」。</span>
+              </span>
+              <input type="checkbox" id="thinkingCheck">
+            </label>
 
-      <label class="field switch-row">
-        <span>
-          <span class="field-label">自动生成会话标题</span>
-          <span class="field-hint">回答结束时由服务端生成简短标题。</span>
-        </span>
-        <input type="checkbox" id="titleCheck">
-      </label>
+            <label class="field switch-row">
+              <span>
+                <span class="field-label">内容安全审核</span>
+                <span class="field-hint">开启官方风控，命中风险时模型拒答。对外提供服务时建议开启。</span>
+              </span>
+              <input type="checkbox" id="safetyCheck">
+            </label>
 
-      <label class="field">
-        <span class="field-label">长对话自动记忆压缩</span>
-        <select id="autoCompactSelect" class="field-select">
-          <option value="256000">平衡 · 256K tokens（推荐）</option>
-          <option value="128000">紧凑 · 128K tokens</option>
-          <option value="512000">宽松 · 512K tokens</option>
-          <option value="0">关闭自动压缩（仅手动触发）</option>
-        </select>
-        <span class="field-hint">对话上下文超过阈值时，自动将较早轮次提炼为结构化工作记忆（原始消息完整保留不删除）。</span>
-      </label>
+            <label class="field switch-row">
+              <span>
+                <span class="field-label">自动生成会话标题</span>
+                <span class="field-hint">回答结束时由服务端生成简短标题。</span>
+              </span>
+              <input type="checkbox" id="titleCheck">
+            </label>
+          </div>
 
-      <label class="field">
-        <span class="field-label">系统提示词</span>
-        <textarea id="sysPromptInput" rows="5" spellcheck="false"></textarea>
-        <span class="field-hint">决定助手的语气和边界，改动立即生效于新消息。</span>
-      </label>
+          <div class="settings-group">
+            <div class="settings-group-title">系统提示词</div>
+            <label class="field">
+              <textarea id="sysPromptInput" rows="5" spellcheck="false"></textarea>
+              <span class="field-hint">决定助手的语气和边界，改动立即生效于新消息。</span>
+            </label>
+          </div>
+        </section>
 
-      <div class="field embed-box">
-        <div class="embed-box-head">
-          <span class="field-label">多模态语义检索（Embedding · 可选）</span>
-          <span class="embed-status-pill" id="embedStatusPill">零配置 FTS5</span>
-        </div>
-        <span class="field-hint">默认零配置已启用中文 FTS5 全文检索；推荐接入多模态 <code>Qwen/Qwen3-VL-Embedding-8B</code>（硅基流动）或 <code>qwen3-vl-embedding</code>（通义百炼），同时支持文字与截图跨模态回忆。</span>
-        <div class="preset-bar" id="embedPresets" role="group" aria-label="快捷模型预设">
-          <button class="preset-chip" type="button" data-preset="sf-qwen3-vl">硅基流动 Qwen3-VL 多模态</button>
-          <button class="preset-chip" type="button" data-preset="ds-qwen3-vl">通义百炼 Qwen3-VL</button>
-          <button class="preset-chip" type="button" data-preset="ollama">本机 Ollama</button>
-        </div>
-        <input type="text" id="embedBaseUrlInput" placeholder="https://api.siliconflow.cn/v1（留空=零配置 FTS5）" spellcheck="false">
-        <input type="password" id="embedApiKeyInput" placeholder="Embedding API Key（本机 Ollama 可留空）" autocomplete="off" spellcheck="false">
-        <div class="embed-model-row">
-          <input type="text" id="embedModelInput" placeholder="Qwen/Qwen3-VL-Embedding-8B" spellcheck="false">
-          <select id="embedDimSelect" class="field-select embed-dim-select" aria-label="MRL 向量维度" title="Matryoshka 弹性向量维度（Qwen3 系列默认 1024 维，省 75% 内存且精度几乎无损）">
-            <option value="0">自动维度 (1024)</option>
-            <option value="512">512 维 · 极省</option>
-            <option value="1024">1024 维 · 推荐</option>
-            <option value="2048">2048 维 · 精细</option>
-            <option value="2560">2560 维 · 高维</option>
-          </select>
-        </div>
-        <div class="backup-row">
-          <button class="btn-ghost small" id="btnTestEmbed" type="button">测试 Embedding</button>
-          <button class="btn-ghost small" id="btnReindexSearch" type="button">重建搜索索引</button>
-        </div>
+        <!-- Pane 2: 记忆与检索 -->
+        <section class="settings-pane" data-settings-pane="memory" role="tabpanel" hidden>
+          <div class="settings-group">
+            <div class="settings-group-title">上下文压缩</div>
+            <label class="field">
+              <span class="field-label">长对话自动记忆压缩</span>
+              <select id="autoCompactSelect" class="field-select">
+                <option value="256000">平衡 · 256K tokens（推荐）</option>
+                <option value="128000">紧凑 · 128K tokens</option>
+                <option value="512000">宽松 · 512K tokens</option>
+                <option value="0">关闭自动压缩（仅手动触发）</option>
+              </select>
+              <span class="field-hint">对话上下文超过阈值时，自动将较早轮次提炼为结构化工作记忆（原始消息完整保留不删除）。</span>
+            </label>
+          </div>
+
+          <div class="field embed-box">
+            <div class="embed-box-head">
+              <span class="field-label">多模态语义检索（Embedding · 可选）</span>
+              <span class="embed-status-pill" id="embedStatusPill">零配置 FTS5</span>
+            </div>
+            <span class="field-hint">默认零配置已启用中文 FTS5 全文检索；推荐接入多模态 <code>Qwen/Qwen3-VL-Embedding-8B</code>（硅基流动）或 <code>qwen3-vl-embedding</code>（通义百炼），同时支持文字与截图跨模态回忆。</span>
+            <div class="preset-bar" id="embedPresets" role="group" aria-label="快捷模型预设">
+              <button class="preset-chip" type="button" data-preset="sf-qwen3-vl">硅基流动 Qwen3-VL 多模态</button>
+              <button class="preset-chip" type="button" data-preset="ds-qwen3-vl">通义百炼 Qwen3-VL</button>
+              <button class="preset-chip" type="button" data-preset="ollama">本机 Ollama</button>
+            </div>
+            <input type="text" id="embedBaseUrlInput" placeholder="https://api.siliconflow.cn/v1（留空=零配置 FTS5）" spellcheck="false">
+            <input type="password" id="embedApiKeyInput" placeholder="Embedding API Key（本机 Ollama 可留空）" autocomplete="off" spellcheck="false">
+            <div class="embed-model-row">
+              <input type="text" id="embedModelInput" placeholder="Qwen/Qwen3-VL-Embedding-8B" spellcheck="false">
+              <select id="embedDimSelect" class="field-select embed-dim-select" aria-label="MRL 向量维度" title="Matryoshka 弹性向量维度（Qwen3 系列默认 1024 维，省 75% 内存且精度几乎无损）">
+                <option value="0">自动维度 (1024)</option>
+                <option value="512">512 维 · 极省</option>
+                <option value="1024">1024 维 · 推荐</option>
+                <option value="2048">2048 维 · 精细</option>
+                <option value="2560">2560 维 · 高维</option>
+              </select>
+            </div>
+            <div class="backup-row">
+              <button class="btn-ghost small" id="btnTestEmbed" type="button">测试 Embedding</button>
+              <button class="btn-ghost small" id="btnReindexSearch" type="button">重建搜索索引</button>
+            </div>
+          </div>
+
+          <div class="field embed-box">
+            <div class="embed-box-head">
+              <span class="field-label">多模态语义精排（Reranker · 可选）</span>
+              <span class="embed-status-pill" id="rerankStatusPill">未启用</span>
+            </div>
+            <span class="field-hint">侧栏搜索与跨会话召回共用精排，大幅提升 Top-3 精度并支持图文交叉重排（推荐 <code>Qwen/Qwen3-VL-Reranker-8B</code> 或 <code>qwen3-vl-rerank</code>）。与 Embedding 同域名且 Key 留空时自动复用 Embedding Key。</span>
+            <input type="text" id="rerankBaseUrlInput" placeholder="https://api.siliconflow.cn/v1（留空=关闭精排）" spellcheck="false">
+            <input type="password" id="rerankApiKeyInput" placeholder="Rerank API Key（同域名留空自动复用 Embedding Key）" autocomplete="off" spellcheck="false">
+            <input type="text" id="rerankModelInput" placeholder="Qwen/Qwen3-VL-Reranker-8B" spellcheck="false">
+            <div class="backup-row">
+              <button class="btn-ghost small" id="btnTestRerank" type="button">测试 Reranker</button>
+            </div>
+          </div>
+
+          <div class="field embed-box profile-box">
+            <div class="embed-box-head">
+              <span class="field-label">结构化长期记忆索引（v2）</span>
+              <span class="embed-status-pill" id="structIndexPill">0 触发 · 0 实体</span>
+            </div>
+            <span class="field-hint">自动为有跨会话复用价值的问答块异步提取专名实体与未来提问触发场景，前置纯算法低延迟增量注入，未压缩前不重复注入。</span>
+            <label class="field switch-row profile-switch">
+              <span>
+                <span class="field-label">自动提取实体与触发场景</span>
+                <span class="field-hint">回答落盘后在后台静默提取高价值块的结构化索引（不阻塞主回复）。</span>
+              </span>
+              <input type="checkbox" id="structAutoExtractCheck">
+            </label>
+            <div class="backup-row">
+              <button class="btn-ghost small" id="btnExtractStructNow" type="button">立即补提待处理块</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Pane 3: 持续学习 -->
+        <section class="settings-pane" data-settings-pane="learner" role="tabpanel" hidden>
+          <div class="field embed-box learner-studio" id="learnerStudioBox">
+            <div class="embed-box-head">
+              <span class="field-label">持续学习与个人校准（v2.1）</span>
+              <span class="embed-status-pill" id="learnerModelPill">L0 效用原型</span>
+            </div>
+            <span class="field-hint">基于你在记忆卡片上的「有用 / 无用 / 已过时」反馈与工具补捞信号，渐进校准排序与入窗门控；仅在时序验证集 AUC 与 MCC 严格胜过基线时上线。</span>
+            <div id="learnerStudioBody" class="learner-studio-body"></div>
+            <div class="backup-row">
+              <button class="btn-ghost small" id="btnTrainLearner" type="button">立即重训评估</button>
+              <button class="btn-ghost small" id="btnResetLearner" type="button">重置旁路权重</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Pane 4: 数据与关于 -->
+        <section class="settings-pane" data-settings-pane="data" role="tabpanel" hidden>
+          <div class="settings-group">
+            <div class="settings-group-title">数据备份与迁移</div>
+            <div class="field">
+              <div class="backup-row">
+                <button class="btn-ghost small" id="btnExport" type="button">导出全部数据</button>
+                <button class="btn-ghost small" id="btnImport" type="button">从备份导入</button>
+                <input type="file" id="importFile" accept="application/json,.json" hidden>
+              </div>
+              <span class="field-hint">
+                导出的是全部对话与工作台（JSON）。浏览器里直接下载；手机上会复制到剪贴板，粘贴到备忘录保存即可。
+                导入按 id 去重，同一个文件重复导入不会产生重复对话。
+              </span>
+            </div>
+          </div>
+
+          <div class="search-status" id="searchStatus"></div>
+          <div class="settings-versions">
+            <span class="field-hint version-line" id="shellVersion" hidden></span>
+            <span class="field-hint version-line" id="serverVersion" hidden></span>
+          </div>
+        </section>
       </div>
-
-      <div class="field embed-box">
-        <div class="embed-box-head">
-          <span class="field-label">多模态语义精排（Reranker · 可选）</span>
-          <span class="embed-status-pill" id="rerankStatusPill">未启用</span>
-        </div>
-        <span class="field-hint">侧栏搜索与跨会话召回共用精排，大幅提升 Top-3 精度并支持图文交叉重排（推荐 <code>Qwen/Qwen3-VL-Reranker-8B</code> 或 <code>qwen3-vl-rerank</code>）。与 Embedding 同域名且 Key 留空时自动复用 Embedding Key。</span>
-        <input type="text" id="rerankBaseUrlInput" placeholder="https://api.siliconflow.cn/v1（留空=关闭精排）" spellcheck="false">
-        <input type="password" id="rerankApiKeyInput" placeholder="Rerank API Key（同域名留空自动复用 Embedding Key）" autocomplete="off" spellcheck="false">
-        <input type="text" id="rerankModelInput" placeholder="Qwen/Qwen3-VL-Reranker-8B" spellcheck="false">
-        <div class="backup-row">
-          <button class="btn-ghost small" id="btnTestRerank" type="button">测试 Reranker</button>
-        </div>
-      </div>
-
-      <div class="field embed-box profile-box">
-        <div class="embed-box-head">
-          <span class="field-label">结构化长期记忆索引（v2）</span>
-          <span class="embed-status-pill" id="structIndexPill">0 触发 · 0 实体</span>
-        </div>
-        <span class="field-hint">自动为有跨会话复用价值的问答块异步提取专名实体与未来提问触发场景，前置纯算法低延迟增量注入，未压缩前不重复注入。</span>
-        <label class="field switch-row profile-switch">
-          <span>
-            <span class="field-label">自动提取实体与触发场景</span>
-            <span class="field-hint">回答落盘后在后台静默提取高价值块的结构化索引（不阻塞主回复）。</span>
-          </span>
-          <input type="checkbox" id="structAutoExtractCheck">
-        </label>
-        <div class="backup-row">
-          <button class="btn-ghost small" id="btnExtractStructNow" type="button">立即补提待处理块</button>
-        </div>
-      </div>
-
-      <div class="field embed-box learner-studio" id="learnerStudioBox">
-        <div class="embed-box-head">
-          <span class="field-label">持续学习与个人校准（v2.1）</span>
-          <span class="embed-status-pill" id="learnerModelPill">L0 效用原型</span>
-        </div>
-        <span class="field-hint">基于你在记忆卡片上的「有用 / 无用 / 已过时」反馈与工具补捞信号，渐进校准排序与入窗门控；仅在时序验证集 AUC 与 MCC 严格胜过基线时上线。</span>
-        <div id="learnerStudioBody" class="learner-studio-body"></div>
-        <div class="backup-row">
-          <button class="btn-ghost small" id="btnTrainLearner" type="button">立即重训评估</button>
-          <button class="btn-ghost small" id="btnResetLearner" type="button">重置旁路权重</button>
-        </div>
-      </div>
-
-      <div class="field">
-        <span class="field-label">数据备份</span>
-        <div class="backup-row">
-          <button class="btn-ghost small" id="btnExport" type="button">导出全部数据</button>
-          <button class="btn-ghost small" id="btnImport" type="button">从备份导入</button>
-          <input type="file" id="importFile" accept="application/json,.json" hidden>
-        </div>
-        <span class="field-hint">
-          导出的是全部对话与工作台（JSON）。浏览器里直接下载；手机上会复制到剪贴板，粘贴到备忘录保存即可。
-          导入按 id 去重，同一个文件重复导入不会产生重复对话。
-        </span>
-      </div>
-
-      <div class="search-status" id="searchStatus"></div>
-      <span class="field-hint version-line" id="shellVersion" hidden></span>
-      <span class="field-hint version-line" id="serverVersion" hidden></span>
     </div>
 
     <div class="modal-foot">
-      <button class="btn-ghost" id="btnTestKey">测试连接</button>
+      <button class="btn-ghost" id="btnTestKey" type="button">测试连接</button>
       <span class="spacer"></span>
-      <button class="btn-primary" id="btnSaveSettings">保存</button>
+      <button class="btn-primary" id="btnSaveSettings" type="button">保存</button>
     </div>
   </div>
 </div>
@@ -456,7 +523,7 @@
         <button class="usage-range-btn" type="button" data-range="30d">近 30 天</button>
         <button class="usage-range-btn" type="button" data-range="all">全部</button>
       </div>
-      <button class="btn-ghost icon-btn" id="btnCloseUsage" aria-label="关闭">
+      <button type="button" class="btn-ghost icon-btn" id="btnCloseUsage" aria-label="关闭">
         <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
           <path d="M6 6l12 12M18 6 6 18"/>
         </svg>
@@ -471,7 +538,7 @@
     <div class="auth-title">输入访问令牌</div>
     <div class="auth-desc">这台服务器要求令牌才能访问。令牌在服务端 data/auth-token 文件里，或部署时的 AUTH_TOKEN 环境变量。</div>
     <input class="auth-input" id="authTokenInput" type="password" placeholder="粘贴令牌" autocomplete="off" />
-    <button class="btn-primary auth-btn" id="authTokenBtn">进入</button>
+    <button type="button" class="btn-primary auth-btn" id="authTokenBtn">进入</button>
   </div>
 </div>
 
