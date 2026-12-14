@@ -40,6 +40,8 @@ import {
   updateSendState,
   autosize,
   scrollToBottom,
+  syncJumpLatest,
+  scrollEditingIntoView,
   clearStreamAnchor,
 } from './layout.js';
 
@@ -360,6 +362,7 @@ export function renderWelcome() {
 
 export function renderMessages() {
   ui.editSession = null;   // 任何重画都会销毁编辑 UI，状态同步置空（切会话/新会话天然取消编辑）
+  document.body.classList.remove('is-editing');
   // 工作台视图跟着 DOM 一起销毁；草稿在草稿库里，重画后原样灌回
   for (const view of state.surfaceViews.values()) view.destroy();
   state.surfaceViews.clear();
@@ -638,8 +641,10 @@ export function startEdit(nodeId: string) {
   if (!bubble) return;
 
   ui.editSession = { nodeId, parentId: m.parentId || null, files: (m.files || []) as Attachment[], text: m.content, msgEl: msgEl as HTMLElement };
+  document.body.classList.add('is-editing');
   msgEl.classList.add('editing');
   for (let n = msgEl.nextElementSibling; n; n = n.nextElementSibling) n.classList.add('dim-edit');
+  syncJumpLatest();
 
   bubble.innerHTML = `
     <textarea class="edit-input" rows="1" aria-label="编辑历史提问"></textarea>
@@ -676,19 +681,23 @@ export function startEdit(nodeId: string) {
   bubble.querySelector('.edit-cancel').addEventListener('click', cancelEdit);
   sendBtn.addEventListener('click', confirmEdit);
   grow();
-  ta.focus();
+  // 先把编辑卡片瞬间滚进上半屏安全区（预留软键盘高度），再聚焦 textarea，
+  // 杜绝触屏设备在键盘弹起瞬间因编辑框仍在下半屏而触发 visualViewport.offsetTop 漂移
+  scrollEditingIntoView(msgEl as HTMLElement, !coarse, coarse);
+  ta.focus({ preventScroll: true });
   ta.setSelectionRange(ta.value.length, ta.value.length);
-  msgEl.scrollIntoView({ block: 'center', behavior: 'smooth' });
 }
 
 export function cancelEdit() {
   if (!ui.editSession) return;
   const { msgEl, text } = ui.editSession;
   ui.editSession = null;
+  document.body.classList.remove('is-editing');
   const bubble = msgEl.querySelector('.bubble');
   if (bubble) bubble.textContent = text;   // 气泡内容本来就是纯文本，直接恢复
   msgEl.classList.remove('editing');
   els.messages.querySelectorAll('.dim-edit').forEach((x) => x.classList.remove('dim-edit'));
+  syncJumpLatest();
 }
 
 export function confirmEdit() {
@@ -705,6 +714,8 @@ export function confirmEdit() {
   state.attachments = (files || []).filter((f) => f.fileId).map((f) => ({ ...f }));
   els.input.value = text;
   ui.editSession = null;
+  document.body.classList.remove('is-editing');
+  syncJumpLatest();
   hooks.send();
   if (savedDraft && savedDraft !== text) {
     queueMicrotask(() => {

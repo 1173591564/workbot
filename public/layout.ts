@@ -80,6 +80,45 @@ export function syncJumpLatest() {
   els.btnJumpLatest.hidden = !far || !!ui.editSession;
 }
 
+/**
+ * 把正在编辑的消息气泡滚入「顶栏与软键盘之间」的真实可见区。
+ * 只调整 .chat-scroll 的 scrollTop，绝不调用原生 scrollIntoView——
+ * 原生 scrollIntoView 会顺带滚动 visualViewport，在移动端 WebView 里把顶栏顶出屏外。
+ */
+export function scrollEditingIntoView(msgEl: HTMLElement | null, smooth = false, reserveKeyboard = false) {
+  if (!msgEl || !els.scroll) return;
+  const sc = els.scroll;
+  const scRect = sc.getBoundingClientRect();
+  const safeBottom = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--safe-bottom')) || 0;
+  const vvH = window.visualViewport ? window.visualViewport.height : window.innerHeight;
+  let visibleBottom = Math.min(scRect.bottom, window.innerHeight - safeBottom, vvH);
+  // 触屏端刚进入编辑、软键盘尚未完全弹出时，预留 46% 屏高作为键盘区，
+  // 在 focus() 前先把编辑卡片一次性摆到上半屏安全区，彻底避免 Chromium 因焦点落在下半屏而平移 visualViewport.offsetTop。
+  if (reserveKeyboard && safeBottom < 40 && typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches) {
+    visibleBottom = Math.min(visibleBottom, Math.round(window.innerHeight * 0.54));
+  }
+  const availH = Math.max(120, visibleBottom - scRect.top);
+  const msgRect = msgEl.getBoundingClientRect();
+  const msgTopInScroll = msgRect.top - scRect.top + sc.scrollTop;
+  let targetTop: number;
+  if (msgRect.height + 24 <= availH) {
+    // 整个编辑卡片（含「取消 / 保存并发送」）都能放进可见区：居中摆正
+    targetTop = msgTopInScroll - Math.round((availH - msgRect.height) / 2);
+  } else {
+    // 卡片本身比剩余视口更高：优先贴近顶栏留出 12px 呼吸，同时用户可向下滑点按钮
+    targetTop = msgTopInScroll - 12;
+  }
+  const maxScroll = Math.max(0, sc.scrollHeight - sc.clientHeight);
+  targetTop = Math.max(0, Math.min(maxScroll, targetTop));
+  const reduceMotion = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (smooth && typeof sc.scrollTo === 'function' && !reduceMotion) {
+    sc.scrollTo({ top: targetTop, behavior: 'smooth' });
+  } else {
+    sc.scrollTop = targetTop;
+  }
+  syncJumpLatest();
+}
+
 /* ---- 提问锚定：发送后把提问固定在视口顶部，流式期间不追滚 ----
    追滚会跟着 SSE 输出不停改 scrollTop，整个页面持续重排，观感就是抖。
    改为：发送时一次性把提问滚到顶部，回答在下方生长，滚动位置完全不动。

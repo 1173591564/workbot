@@ -15,6 +15,7 @@ import {
   scrollToBottom,
   applyAccurateCV,
   syncJumpLatest,
+  scrollEditingIntoView,
   isNarrowViewport,
 } from './layout.js';
 import {
@@ -537,16 +538,30 @@ function bindEvents() {
 
   // ===== 移动端交互层（移植自旧安卓前端） =====
   // 打字锁：键盘可见且焦点在主输入框时锁死滚动——否则下拉会把布局拖偏、输入框脱离键盘上沿。
-  // 判定必须看键盘实际可见(vv 高度差)，WebView 里按返回收键盘后 DOM focus 仍在，单信 focus 不可靠。
+  // 判定同时看壳注入的 --safe-bottom 与 vv 高度差（壳启用 overlays-content 后 vv 不再收缩）。
   function updateTypingLock() {
     const vv = window.visualViewport;
-    const kbOpen = vv ? (window.innerHeight - vv.height) > 100 : false;
+    const safeBottom = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--safe-bottom')) || 0;
+    const kbOpen = safeBottom > 100 || (vv ? (window.innerHeight - vv.height) > 100 : false);
     // 只锁主输入框：编辑态也是 textarea 聚焦，但编辑必须能滚动看上下文
     document.body.classList.toggle('typing', !!(kbOpen && document.activeElement === els.input));
+    // 防止 WebView 意外把 visualViewport / 根文档滚偏，把顶栏顶出屏幕或露出底部安全区白块
+    if (inShell() && (window.scrollY > 0 || (vv && vv.offsetTop > 0))) {
+      window.scrollTo(0, 0);
+    }
+  }
+  function keepEditingVisible() {
+    if (!ui.editSession) return;
+    const ed = document.querySelector<HTMLElement>('.msg.editing');
+    if (ed) scrollEditingIntoView(ed, false);
   }
   document.addEventListener('focusin', updateTypingLock);
   document.addEventListener('focusout', () => setTimeout(updateTypingLock, 0));
-  window.addEventListener('safearea', updateTypingLock);
+  window.addEventListener('safearea', () => {
+    updateTypingLock();
+    // 壳上报键盘高度后，把编辑卡片重新居中到顶栏与软键盘之间
+    requestAnimationFrame(keepEditingVisible);
+  });
   // 旋转/分屏改变宽度后立刻重测 cv 高度（不等下次渲染，估算失真期间滚动会跳）
   let cvResizeTimer = 0;
   window.addEventListener('resize', () => {
@@ -556,11 +571,7 @@ function bindEvents() {
   if (window.visualViewport) {
     window.visualViewport.addEventListener('resize', () => {
       updateTypingLock();
-      // 键盘弹收改变可视高度时，把编辑中的气泡重新送回可视区中部
-      // 编辑态是 ui.editSession（state.editing 只在点发送那一瞬短暂存在），
-      // 写成 state.editing 的话这段「把编辑中的气泡送回可视区」永远不会跑
-      const ed = ui.editSession && document.querySelector('.msg.editing');
-      if (ed) ed.scrollIntoView({ block: 'center' });
+      keepEditingVisible();
     });
     window.visualViewport.addEventListener('scroll', updateTypingLock);
   }
@@ -641,6 +652,7 @@ function bindEvents() {
     // 面板展开时聊天流被整块让位——不关它就等于「返回键把 app 退了，工作台/记忆还开着」
     if (state.panel?.open) { closePanel(); return true; }
     if (closeSlashMenu()) return true;
+    if (closeModelPopover()) return true;
     // 「+」的附件菜单优先于抽屉与编辑态
     if (attachMenuOpen()) { closeAttach(); return true; }
     if (els.app.classList.contains('mobile-open')) { els.app.classList.remove('mobile-open'); return true; }
@@ -692,6 +704,7 @@ function bindEvents() {
     if (e.key === 'Escape') {
       if (closeConfirmIfOpen()) return;
       if (closeSlashMenu()) return;
+      if (closeModelPopover()) return;
       if (ui.editSession) {
         cancelEdit();
         return;

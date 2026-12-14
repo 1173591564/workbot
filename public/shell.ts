@@ -419,6 +419,7 @@ function ensureSettingsTabs() {
       tab.classList.toggle('is-active', on);
       tab.setAttribute('aria-selected', String(on));
     }
+    btn.scrollIntoView({ inline: 'nearest', block: 'nearest' });
     const modal = els.settingsModal;
     for (const pane of modal.querySelectorAll<HTMLElement>('[data-settings-pane]')) {
       const on = pane.dataset.settingsPane === target;

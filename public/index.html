@@ -16,8 +16,20 @@
     document.querySelector('meta[name=theme-color]').setAttribute('content', t === 'dark' ? '#141416' : '#ffffff');
     /* 安卓壳：系统栏图标明暗要跟着「应用主题」而不是系统夜间模式——
        用户在应用里选了浅色、系统是深色时，不叫这一声就是白底白图标。
-       壳的 AndroidBridge 在文档创建时就已注入，首帧这里调得到。 */
-    try { window.AndroidBridge && window.AndroidBridge.setTheme(t); } catch (e) {}
+       壳的 AndroidBridge 在文档创建时就已注入，首帧这里调得到。
+       同时壳自身通过 --safe-bottom 精确上报键盘高度（adjustNothing），
+       这里把 viewport 设为 overlays-content，防止 WebView 缩小 visualViewport
+       导致聚焦输入框时 offsetTop 漂移、把顶栏顶出屏外并在键盘上方露出大片空白。 */
+    try {
+      var isAndroidShell = !!(window.AndroidBridge || /DeepSeekChat\//.test(navigator.userAgent || ''));
+      if (isAndroidShell) {
+        var vp = document.querySelector('meta[name=viewport]');
+        if (vp && !/interactive-widget/i.test(vp.content || '')) {
+          vp.setAttribute('content', vp.content + ', interactive-widget=overlays-content');
+        }
+      }
+      window.AndroidBridge && window.AndroidBridge.setTheme(t);
+    } catch (e) {}
   })();
 </script>
 <title>Kova · 个人 AI 工作台</title>
