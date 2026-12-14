@@ -263,6 +263,11 @@ export async function handleChat(req: Req, res: Res, { pathname, method }: Route
     // 不再写回全局配置——否则另一台设备/另一个标签页的偏好会被悄悄改掉。
     if (typeof body.useSearch === 'boolean') {
       cfg.webSearch = body.useSearch;
+      // 用户显式关掉本轮联网搜索且消息里未贴 URL 时，一并关闭 readUrl，
+      // 这样本轮可无冲突地启用客户端 MEMORY_TOOLS 主动检索逃生口。
+      if (!body.useSearch && !/https?:\/\//i.test(text)) {
+        cfg.readUrl = false;
+      }
     }
     // 深度思考同样可以按轮覆盖（输入框上的开关），不写回全局配置
     if (typeof body.thinking === 'boolean') {

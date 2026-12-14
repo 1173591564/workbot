@@ -183,12 +183,13 @@ test('v2.1 HTTP 闭环：曝光落库 → 👍/👎/已过时/撤销 → 工具�
   })).json();
   assert.equal(fbUndo.blockReactivated, true);
 
-  // 6. Tool-Rescue FN Probe: ask an unrelated phrasing with thinking=true so MEMORY_TOOLS fire and pull sid2!
+  // 6. Tool-Rescue FN Probe: disable web search so MEMORY_TOOLS fire and pull sid2!
   const rescueEvts = await sseEvents(await bot.chat({
     sessionId: sidLive,
     message: '请帮我触发工具补捞一次',
     model: 'deepseek-flash',
     thinking: true,
+    useSearch: false,
   }));
   const rescueEvt = rescueEvts.find((e) => e.type === 'recall_rescue');
   assert.ok(rescueEvt && rescueEvt.item?.wasMissed === true, 'MEMORY_TOOLS discovery must emit recall_rescue FN event');

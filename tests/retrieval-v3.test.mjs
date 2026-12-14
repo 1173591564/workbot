@@ -112,13 +112,15 @@ async function startV2FakeDeepSeek(t) {
       return;
     }
 
-    // 主聊天流：严禁非思考模式混发 client function 工具与 deepseek_web_search（DeepSeek 400 约束）
+    // 主聊天流：严禁将 client function 工具与 deepseek_web_search / deepseek_read_url 混发
+    // （非思考模式官方报 400；思考模式官方静默屏蔽联网工具导致联网彻底失效）
     if (body.stream === true) {
-      const hasWeb = Array.isArray(body.tools) && body.tools.some((x) => x.type === 'deepseek_web_search');
+      const hasWeb = Array.isArray(body.tools)
+        && body.tools.some((x) => x.type === 'deepseek_web_search' || x.type === 'deepseek_read_url');
       const hasFn = Array.isArray(body.tools) && body.tools.some((x) => x.type === 'function');
-      if (hasWeb && hasFn && body.thinking?.type !== 'enabled') {
+      if (hasWeb && hasFn) {
         res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: { message: 'client tools cannot mix with deepseek_web_search in non-thinking mode' } }));
+        res.end(JSON.stringify({ error: { message: 'client tools must not mix with deepseek_web_search / deepseek_read_url' } }));
         return;
       }
       state.mainStreamRequests.push(body);
@@ -337,12 +339,26 @@ test('V2 HTTP E2E：结构化提取、三路召回 7 字段 JSON、turnRecalls �
   const branchRecall = evBranch.find((e) => e.type === 'recall');
   assert.ok(branchRecall && branchRecall.items.some((x) => x.blockId === blkCam), '切到根新分支后窗口清空，应重新允许召回 blkCam');
 
-  // 6. 快速模式 5 统一只读工具客户端闭环（thinking=true 开启 MEMORY_TOOLS，调用 memory_read_block 读 reasoning）
+  // 5b. 联网搜索 + 思考模式同时开启时：只发官方服务端联网工具，绝不混发 client function tools（防服务端静默屏蔽联网）
+  const beforeWebReq = ds.state.mainStreamRequests.length;
+  await sseEvents(await bot.chat({
+    message: '帮我查一下今天的汇率新闻',
+    model: 'deepseek-flash',
+    thinking: true,
+    useSearch: true,
+    recall: true,
+  }));
+  const webReqTools = ds.state.mainStreamRequests[beforeWebReq]?.tools || [];
+  assert.ok(webReqTools.some((x) => x.type === 'deepseek_web_search'), '开启联网+思考时必须携带 deepseek_web_search');
+  assert.ok(!webReqTools.some((x) => x.type === 'function'), '开启联网时严禁混发 client function tools，避免 DeepSeek 服务端静默吞掉联网工具');
+
+  // 6. 快速模式 5 统一只读工具客户端闭环（关闭本轮联网时自动释放 MEMORY_TOOLS，调用 memory_read_block 读 reasoning）
   ds.state.triggerToolCallOnNext = blkCam;
   const evToolLoop = await sseEvents(await bot.chat({
     message: '帮我查一下之前 Sony A7R IV 那条回答的思考过程里记了什么核验码',
     model: 'deepseek-flash',
     thinking: true,
+    useSearch: false,
   }));
   const toolDoneText = evToolLoop.filter((e) => e.type === 'content').map((e) => e.text).join('');
   assert.match(toolDoneText, /SECRET_REASONING_PROOF_777/, '快速模式主模型应能调用 memory_read_block(part=reasoning) 并拿到完整推理原文');

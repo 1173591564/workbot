@@ -97,8 +97,12 @@ export function buildBody({
       hasServerWebTools = true;
     }
   }
-  // DeepSeek 官方约束：非思考模式下禁止将 client function tools 与 deepseek_web_search 混发
-  if (Array.isArray(clientTools) && clientTools.length > 0 && (!hasServerWebTools || cfg.thinking === true)) {
+  // DeepSeek 服务端实证约束：
+  //   - 非思考模式下混发 client function tools 与 deepseek_web_search 直接报 HTTP 400；
+  //   - 思考模式下虽不报 400，但服务端会静默丢弃 deepseek_web_search / deepseek_read_url，导致联网完全失效。
+  // 因此只要本轮启用了官方服务端联网工具，绝不混发客户端 function tools（自动跨会话记忆召回仍照常注入）；
+  // 关闭联网搜索或切换到不支持官方服务端工具的模型（如 V4 Pro）时，完整暴露客户端 MEMORY_TOOLS 逃生口。
+  if (Array.isArray(clientTools) && clientTools.length > 0 && !hasServerWebTools) {
     tools.push(...clientTools);
   }
   if (tools.length) {
