@@ -1,4 +1,13 @@
-/** 工作台 / html-form 提示词。聊天轮与动作轮按有没有活跃工作台选用。 */
+/** 工作台 / html-form / 嵌入式视觉提示词。 */
+
+/**
+ * 嵌入式视觉表达能力提示（对话模式与任务模式共用）：
+ * 引导模型在讲解链路/架构/流程时按需内联简洁 SVG 矢量图，以及在联网查证读到真实权威配图时嵌入图卡。
+ */
+export const INLINE_VISUAL_HINT =
+  '内联视觉表达能力（按需克制使用，不必每轮都画）：\n'
+  + '- 当解释多步骤链路、系统架构、协议交互或状态流转，且图示明显比纯文字直观时，可在正文中直接输出一个自包含的 ```svg 代码块（必须声明 viewBox，如 viewBox="0 0 720 260"；使用圆角卡片+清晰箭头+中文标签；配色兼顾深色与浅色背景，避免纯黑字画在深底或纯白字画在浅底；不用 <script>/<foreignObject>/<style>）。\n'
+  + '- 联网搜索或阅读网页时，若原文明确包含真实、可访问的权威架构图/示意图 URL，可用标准 Markdown `![图注说明 | 来源: 站点名](真实图片URL)` 内联展示；严禁猜测或编造任何图片 URL。';
 
 export const ARTIFACT_HINT = '\n\n[聊天界面能力] 需要用户审阅或补填多个非敏感字段时，可在最终回复末尾放一个 ```html-form 围栏，'
   + '内含 HTML 片段（不写 JS、CSS、链接或提交按钮）。用 label 包裹有英文 name 的 input（text、number、date、range、checkbox、radio）、textarea 或 select，可以用 fieldset / details 分组。'

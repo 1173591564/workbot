@@ -71,6 +71,235 @@ function mml(tex: string, display: unknown) {
   catch (e) { return null; }
 }
 
+/* --- 嵌入式 SVG 白名单安全净化 + 网页图片卡片辅助 --- */
+const SVG_ALLOWED_TAGS = new Set([
+  'svg', 'g', 'defs', 'title', 'desc',
+  'path', 'rect', 'circle', 'ellipse', 'line', 'polyline', 'polygon',
+  'text', 'tspan', 'textpath',
+  'marker', 'lineargradient', 'radialgradient', 'stop', 'clippath', 'mask', 'pattern',
+  'filter', 'fedropshadow', 'fegaussianblur', 'feoffset', 'feblend', 'fecolormatrix', 'femerge', 'femergenode',
+  'use',
+]);
+
+const SVG_ALLOWED_ATTRS = new Set([
+  'viewbox', 'preserveaspectratio', 'xmlns', 'id', 'class',
+  'x', 'y', 'x1', 'y1', 'x2', 'y2', 'cx', 'cy', 'r', 'rx', 'ry', 'dx', 'dy',
+  'width', 'height', 'd', 'points', 'transform', 'opacity',
+  'fill', 'fill-opacity', 'fill-rule', 'stroke', 'stroke-width', 'stroke-opacity',
+  'stroke-linecap', 'stroke-linejoin', 'stroke-dasharray', 'stroke-dashoffset',
+  'font-family', 'font-size', 'font-weight', 'font-style', 'letter-spacing',
+  'text-anchor', 'dominant-baseline', 'alignment-baseline', 'text-decoration',
+  'marker-start', 'marker-mid', 'marker-end', 'markerwidth', 'markerheight',
+  'refx', 'refy', 'orient', 'markerunits', 'clip-path', 'mask', 'filter',
+  'offset', 'stop-color', 'stop-opacity', 'gradientunits', 'gradienttransform',
+  'patternunits', 'patterntransform', 'stddeviation', 'flood-color', 'flood-opacity',
+  'in', 'in2', 'mode', 'result', 'type', 'values', 'href', 'xlink:href',
+]);
+
+const SVG_URL_REF_ATTRS = new Set(['fill', 'stroke', 'clip-path', 'mask', 'filter', 'marker-start', 'marker-mid', 'marker-end']);
+
+let svgScopeSeq = 0;
+
+function rewriteLocalIds(raw: string, prefix: string): string {
+  const ids = new Set<string>();
+  raw.replace(/\bid\s*=\s*(?:"([^"]+)"|'([^']+)')/gi, (_, a, b) => {
+    const v = (a || b || '').trim();
+    if (v && /^[\w-]+$/.test(v)) ids.add(v);
+    return '';
+  });
+  if (!ids.size) return raw;
+  let out = raw;
+  for (const id of ids) {
+    const esc = id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const scoped = `${prefix}_${id}`;
+    out = out
+      .replace(new RegExp(`(\\bid\\s*=\\s*)(["'])${esc}\\2`, 'gi'), `$1$2${scoped}$2`)
+      .replace(new RegExp(`url\\(\\s*#${esc}\\s*\\)`, 'g'), `url(#${scoped})`)
+      .replace(new RegExp(`((?:xlink:)?href\\s*=\\s*)(["'])#${esc}\\2`, 'gi'), `$1$2#${scoped}$2`);
+  }
+  return out;
+}
+
+/**
+ * 严格白名单净化内联 SVG：
+ * - 彻底剔除 <script>、<style>、<foreignObject>、<image>、on* 事件与任何外链 URL；
+ * - 为局部 id 加唯一作用域前缀，防止同一页面多个 SVG 互相覆盖箭头/渐变定义；
+ * - 归一化 viewBox 使其响应式自适应容器宽度。
+ * 返回 { svg, title } 或 null（不安全/不可解析时降级回普通代码块）。
+ */
+export function sanitizeSvg(raw: string): { svg: string; title: string } | null {
+  const src = String(raw || '').trim();
+  if (!src || src.length > 60_000) return null;
+  if (!/<svg\b/i.test(src) || !/<\/svg>\s*$/i.test(src)) return null;
+
+  // 静态快速拦截危险构造（同时在 Node 无 DOM 环境下作为兜底防线）
+  if (/<(?:script|foreignobject|iframe|object|embed|style|animate|set|handler)\b/i.test(src)) {
+    // 浏览器环境走 DOMParser 逐节点剥离；无 DOM 环境直接拒收含危险标签的 SVG
+    if (typeof DOMParser === 'undefined') return null;
+  }
+
+  const scopePrefix = `ksvg${(++svgScopeSeq).toString(36)}`;
+  const scopedSrc = rewriteLocalIds(src, scopePrefix);
+
+  if (typeof DOMParser !== 'undefined' && typeof document !== 'undefined') {
+    let doc: Document;
+    try {
+      doc = new DOMParser().parseFromString(scopedSrc, 'image/svg+xml');
+    } catch {
+      return null;
+    }
+    if (doc.querySelector('parsererror')) return null;
+    const root = doc.documentElement;
+    if (!root || root.localName.toLowerCase() !== 'svg') return null;
+
+    const SVG_NS = 'http://www.w3.org/2000/svg';
+    let titleText = '';
+
+    const cleanNode = (node: Node): Node | null => {
+      if (node.nodeType === 3) return document.createTextNode(node.nodeValue || '');
+      if (node.nodeType !== 1) return null;
+      const el = node as Element;
+      const tag = el.localName.toLowerCase();
+      if (!SVG_ALLOWED_TAGS.has(tag)) return null;
+      if (tag === 'title' && !titleText) {
+        titleText = (el.textContent || '').trim().slice(0, 120);
+      }
+
+      const outEl = document.createElementNS(SVG_NS, el.localName);
+      for (const attr of Array.from(el.attributes)) {
+        const name = attr.name.toLowerCase();
+        const val = attr.value.trim();
+        if (name.startsWith('on') || name === 'style') continue;
+        if (!SVG_ALLOWED_ATTRS.has(name)) continue;
+        if (/javascript:|vbscript:|data:/i.test(val)) continue;
+        if (name === 'href' || name === 'xlink:href') {
+          // 仅允许指向当前 SVG 内部 #id 的引用，严禁任何外部 URL
+          if (!/^#[\w-]+$/.test(val)) continue;
+          outEl.setAttribute('href', val);
+          continue;
+        }
+        if (SVG_URL_REF_ATTRS.has(name) && /url\s*\(/i.test(val)) {
+          if (!/^url\(\s*#[\w-]+\s*\)$/i.test(val)) continue;
+        }
+        outEl.setAttribute(attr.name, val);
+      }
+      for (const child of Array.from(el.childNodes)) {
+        const cleaned = cleanNode(child);
+        if (cleaned) outEl.appendChild(cleaned);
+      }
+      return outEl;
+    };
+
+    const safeRoot = cleanNode(root) as Element | null;
+    if (!safeRoot) return null;
+
+    // 归一化 viewBox，移除固定像素尺寸让 SVG 随卡片等比缩放
+    const vb = safeRoot.getAttribute('viewBox');
+    const wAttr = parseFloat(safeRoot.getAttribute('width') || '');
+    const hAttr = parseFloat(safeRoot.getAttribute('height') || '');
+    if (!vb && Number.isFinite(wAttr) && wAttr > 0 && Number.isFinite(hAttr) && hAttr > 0) {
+      safeRoot.setAttribute('viewBox', `0 0 ${wAttr} ${hAttr}`);
+    }
+    safeRoot.removeAttribute('width');
+    safeRoot.removeAttribute('height');
+    safeRoot.setAttribute('xmlns', SVG_NS);
+    safeRoot.setAttribute('role', 'img');
+    if (titleText && !safeRoot.getAttribute('aria-label')) {
+      safeRoot.setAttribute('aria-label', titleText);
+    }
+
+    const holder = document.createElement('div');
+    holder.appendChild(safeRoot);
+    return { svg: holder.innerHTML, title: titleText };
+  }
+
+  // Node 单测/SSR 环境兜底校验：拒绝任何危险属性与外链
+  if (/\son[a-z]+\s*=/i.test(scopedSrc)) return null;
+  if (/(?:javascript:|vbscript:|data:)/i.test(scopedSrc)) return null;
+  if (/\b(?:xlink:)?href\s*=\s*(?:"(?!#)|'(?!#))/i.test(scopedSrc)) return null;
+  if (/url\(\s*(?!#)/i.test(scopedSrc)) return null;
+  const titleMatch = /<title[^>]*>([^<]+)<\/title>/i.exec(scopedSrc);
+  return { svg: scopedSrc, title: titleMatch ? titleMatch[1].trim().slice(0, 120) : '' };
+}
+
+function hostLabel(url: string): string {
+  try {
+    return new URL(url).hostname.replace(/^www\./i, '');
+  } catch {
+    return '';
+  }
+}
+
+function renderFigureCard(rawAlt: string, rawUrl: string, extraCaption = ''): string {
+  const safe = sanitizeUrl(rawUrl);
+  if (!safe) return escapeHtml(rawAlt || extraCaption);
+  const decodedUrl = rawUrl.trim().replace(/&amp;/g, '&');
+  const rawDesc = String(extraCaption || rawAlt || '').trim();
+  let caption = rawDesc;
+  let source = '';
+  const srcMatch = /(?:^|\s*[|｜·—-]\s*|\s+)(?:来源|Source)\s*[:：]\s*(.+)$/i.exec(rawDesc);
+  if (srcMatch) {
+    source = srcMatch[1].trim();
+    caption = rawDesc.slice(0, srcMatch.index).trim();
+  }
+  const host = hostLabel(decodedUrl);
+  const sourceLabel = source || host;
+  const capHtml = caption || sourceLabel
+    ? `<figcaption class="md-figcaption">${caption ? `<span class="md-fig-text">${escapeHtml(caption)}</span>` : ''}${sourceLabel ? `<a class="md-fig-source" href="${safe}" target="_blank" rel="noopener noreferrer">来源：${escapeHtml(sourceLabel)}</a>` : ''}</figcaption>`
+    : '';
+  return `<figure class="md-figure" data-img-src="${safe}">` +
+    `<div class="md-figure-frame">` +
+      `<img class="md-figure-img" src="${safe}" alt="${escapeHtml(caption || rawAlt || '参考图示')}" loading="lazy" decoding="async" referrerpolicy="no-referrer">` +
+      `<div class="md-figure-tools">` +
+        `<button class="md-fig-btn md-fig-zoom" type="button" title="放大查看" aria-label="放大查看">` +
+          `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>` +
+        `</button>` +
+        `<a class="md-fig-btn" href="${safe}" target="_blank" rel="noopener noreferrer" title="打开原图" aria-label="打开原图">` +
+          `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14 5h5v5M19 5l-9 9M11 7H6a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h9a2 2 0 0 0 2-2v-5"/></svg>` +
+        `</a>` +
+      `</div>` +
+    `</div>` +
+    capHtml +
+  `</figure>`;
+}
+
+function renderSvgCard(code: string, metaCaption: string, closed: boolean): string {
+  const b64Payload = escapeHtml(code);
+  if (!closed) {
+    return `<figure class="svg-card is-streaming">` +
+      `<div class="svg-card-loading"><span class="svg-dot"></span><span>正在绘制矢量图示…</span></div>` +
+    `</figure>`;
+  }
+  const safe = sanitizeSvg(code);
+  if (!safe) {
+    return `<pre><div class="code-head"><span>svg</span>` +
+      `<button class="copy-code" type="button">复制</button></div>` +
+      `<code class="lang-svg">${highlight(code, 'svg')}</code></pre>`;
+  }
+  const caption = (metaCaption || safe.title || '').trim();
+  const capHtml = caption ? `<figcaption class="md-figcaption"><span class="md-fig-text">${escapeHtml(caption)}</span></figcaption>` : '';
+  return `<figure class="svg-card">` +
+    `<div class="svg-card-stage">` +
+      `<div class="svg-card-tools">` +
+        `<button class="svg-act svg-toggle-src" type="button" title="查看 SVG 源码" aria-label="查看 SVG 源码">&lt;/&gt;</button>` +
+        `<button class="svg-act svg-copy" type="button" title="复制 SVG" aria-label="复制 SVG">` +
+          `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>` +
+        `</button>` +
+        `<button class="svg-act svg-download" type="button" title="下载 SVG" aria-label="下载 SVG">` +
+          `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11M7.5 10.5 12 15l4.5-4.5M5 19h14"/></svg>` +
+        `</button>` +
+        `<button class="svg-act svg-zoom" type="button" title="放大查看" aria-label="放大查看">` +
+          `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>` +
+        `</button>` +
+      `</div>` +
+      `<div class="svg-canvas">${safe.svg}</div>` +
+    `</div>` +
+    `<pre class="svg-src-pre" hidden><div class="code-head"><span>svg</span><button class="copy-code" type="button">复制</button></div><code class="lang-svg">${highlight(code, 'svg')}</code></pre>` +
+    `<template class="svg-raw-tpl">${b64Payload}</template>` +
+    capHtml +
+  `</figure>`;
+}
+
 /* --- 行内元素 --- */
 function renderInline(text: unknown): string {
   const codes: string[] = [];
@@ -99,7 +328,7 @@ function renderInline(text: unknown): string {
   // URL 允许一层平衡括号——Wikipedia 的 ...(planet) 形式否则在第一个 ) 处被截断
   s = s.replace(/!\[([^\]]*)\]\(((?:[^()\s]|\([^()\s]*\))+)(?:\s+&quot;[^&]*&quot;)?\)/g, (_, alt, url) => {
     const safe = sanitizeUrl(url);
-    return safe ? `<img src="${safe}" alt="${alt}" loading="lazy" style="max-width:100%;border-radius:8px">` : alt;
+    return safe ? `<img class="md-inline-img" src="${safe}" alt="${alt}" loading="lazy" decoding="async" referrerpolicy="no-referrer">` : alt;
   });
   // 链接 [text](url)
   s = s.replace(/\[([^\]]+)\]\(((?:[^()\s]|\([^()\s]*\))+)(?:\s+&quot;[^&]*&quot;)?\)/g, (_, label, url) => {
@@ -180,24 +409,65 @@ export function renderMarkdown(src: unknown = ''): string {
   while (i < lines.length) {
     const line = lines[i];
 
-    /* 代码块 */
+    /* 代码块（含嵌入式 SVG 矢量图） */
     const fence = isFence(line);
     if (fence) {
       const marker = fence[1];
-      const lang = fence[2].trim().split(/\s+/)[0] || '';
+      const infoStr = fence[2].trim();
+      const lang = infoStr.split(/\s+/)[0] || '';
+      const langLow = lang.toLowerCase();
       const buf = [];
       i += 1;
-      while (i < lines.length && !new RegExp(`^\\s*${marker}\\s*$`).test(lines[i])) {
+      let closed = false;
+      while (i < lines.length) {
+        if (new RegExp(`^\\s*${marker}\\s*$`).test(lines[i])) {
+          closed = true;
+          i += 1;
+          break;
+        }
         buf.push(lines[i]);
         i += 1;
       }
-      i += 1; // 跳过结束围栏（流式未闭合时 i 已越界，安全）
       const code = buf.join('\n');
+      const isSvgBlock = langLow === 'svg' || ((langLow === 'xml' || langLow === 'html') && /^\s*<svg\b/i.test(code));
+      if (isSvgBlock) {
+        const titleM = /(?:title|caption)\s*=\s*(?:"([^"]+)"|'([^']+)')/i.exec(infoStr);
+        let metaCaption = titleM ? (titleM[1] || titleM[2] || '') : '';
+        // 兼容紧跟在 svg 块后面的单行斜体图注（*图注内容*）
+        if (!metaCaption && closed) {
+          let k = i;
+          while (k < lines.length && isBlank(lines[k])) k += 1;
+          const capLine = k < lines.length ? /^\s*(?:\*([^*\n]{2,120})\*|_([^_\n]{2,120})_)\s*$/.exec(lines[k]) : null;
+          if (capLine) {
+            metaCaption = (capLine[1] || capLine[2] || '').trim();
+            i = k + 1;
+          }
+        }
+        html.push(renderSvgCard(code, metaCaption, closed));
+        continue;
+      }
       html.push(
         `<pre><div class="code-head"><span>${escapeHtml(lang || 'text')}</span>` +
           `<button class="copy-code" type="button">复制</button></div>` +
           `<code class="lang-${escapeHtml(lang || 'text')}">${highlight(code, lang)}</code></pre>`
       );
+      continue;
+    }
+
+    /* 独立图片段落 → 升级为 Gemini 风格引用图卡（支持紧随其后的斜体图注） */
+    const imgOnly = /^\s*!\[([^\]]*)\]\(((?:[^()\s]|\([^()\s]*\))+)(?:\s+"[^"]*")?\)\s*$/.exec(line);
+    if (imgOnly) {
+      let extraCaption = '';
+      let nextIdx = i + 1;
+      while (nextIdx < lines.length && isBlank(lines[nextIdx])) nextIdx += 1;
+      const capLine = nextIdx < lines.length ? /^\s*(?:\*([^*\n]{2,140})\*|_([^_\n]{2,140})_)\s*$/.exec(lines[nextIdx]) : null;
+      if (capLine) {
+        extraCaption = (capLine[1] || capLine[2] || '').trim();
+        i = nextIdx + 1;
+      } else {
+        i += 1;
+      }
+      html.push(renderFigureCard(imgOnly[1], imgOnly[2], extraCaption));
       continue;
     }
 
@@ -337,7 +607,8 @@ export function renderMarkdown(src: unknown = ''): string {
       !/^\s*>/.test(lines[i]) &&
       !/^\s*([-*+]|\d+[.)])\s+/.test(lines[i]) &&
       !/^\s*(\$\$|\\\[)/.test(lines[i]) &&
-      !/^\s*([-*_])(\s*\1){2,}\s*$/.test(lines[i])
+      !/^\s*([-*_])(\s*\1){2,}\s*$/.test(lines[i]) &&
+      !/^\s*!\[([^\]]*)\]\(((?:[^()\s]|\([^()\s]*\))+)(?:\s+"[^"]*")?\)\s*$/.test(lines[i])
     ) {
       buf.push(lines[i]);
       i += 1;

@@ -650,11 +650,75 @@ function bindEvents() {
     if (!btn?.dataset.preset) return;
     applyEmbedPreset(btn.dataset.preset);
   });
+  /* 全屏媒体灯箱：点击嵌入式图片或 SVG 放大查看（支持 Esc 与安卓返回键关闭） */
+  let lightboxEl: HTMLElement | null = null;
+  const closeLightbox = () => {
+    if (!lightboxEl) return false;
+    lightboxEl.remove();
+    lightboxEl = null;
+    return true;
+  };
+  const openLightbox = (opts: { imgSrc?: string; svgHtml?: string; caption?: string; linkUrl?: string }) => {
+    closeLightbox();
+    const mask = document.createElement('div');
+    mask.className = 'media-lightbox';
+    mask.setAttribute('role', 'dialog');
+    mask.setAttribute('aria-modal', 'true');
+    mask.setAttribute('aria-label', '放大查看图示');
+    const stage = document.createElement('div');
+    stage.className = 'media-lightbox-stage';
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'media-lightbox-close';
+    closeBtn.setAttribute('aria-label', '关闭预览');
+    closeBtn.textContent = '×';
+    closeBtn.addEventListener('click', closeLightbox);
+
+    const body = document.createElement('div');
+    body.className = opts.svgHtml ? 'media-lightbox-body is-svg' : 'media-lightbox-body is-img';
+    if (opts.svgHtml) {
+      body.innerHTML = opts.svgHtml;
+    } else if (opts.imgSrc) {
+      const im = document.createElement('img');
+      im.src = opts.imgSrc;
+      im.alt = opts.caption || '参考图示';
+      im.referrerPolicy = 'no-referrer';
+      body.appendChild(im);
+    }
+
+    stage.append(closeBtn, body);
+    if (opts.caption || opts.linkUrl) {
+      const foot = document.createElement('div');
+      foot.className = 'media-lightbox-foot';
+      if (opts.caption) {
+        const sp = document.createElement('span');
+        sp.textContent = opts.caption;
+        foot.appendChild(sp);
+      }
+      if (opts.linkUrl) {
+        const a = document.createElement('a');
+        a.href = opts.linkUrl;
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        a.textContent = '打开原图 ↗';
+        foot.appendChild(a);
+      }
+      stage.appendChild(foot);
+    }
+    mask.appendChild(stage);
+    mask.addEventListener('click', (ev) => {
+      if (ev.target === mask) closeLightbox();
+    });
+    document.body.appendChild(mask);
+    lightboxEl = mask;
+  };
+
   /* 安卓壳返回键委派：能关 UI 就关 UI，没事可关才退出 app。
      MainActivity.onBackPressed 只看这个函数的返回值——返回 false 就 finish()。
      顺序按「离用户最近的浮层先关」排，并且必须覆盖所有会盖住聊天流的层级：
-     设置弹层 > 工作台/引用面板 > 浏览器预览 > 手机端抽屉 > 编辑态。 */
+     灯箱 > 确认框 > 用量/设置弹层 > 工作台/引用面板 > 浏览器预览 > 手机端抽屉 > 编辑态。 */
   window.__handleBack = function () {
+    if (closeLightbox()) return true;
     if (closeConfirmIfOpen()) return true;
     if (els.usageModal && !els.usageModal.hidden) { closeUsageModal(); return true; }
     if (!els.settingsModal.hidden) { closeSettings(); return true; }
@@ -713,6 +777,7 @@ function bindEvents() {
   });
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
+      if (closeLightbox()) return;
       if (closeConfirmIfOpen()) return;
       if (closeSlashMenu()) return;
       if (closeModelPopover()) return;
@@ -753,8 +818,105 @@ function bindEvents() {
     }
   });
 
+  /* 外链配图加载失败时优雅降级为干净外链卡，避免展示破损图片占位符 */
+  els.messages.addEventListener('error', (e) => {
+    const img = e.target as HTMLImageElement | null;
+    if (!img || img.tagName !== 'IMG' || !img.classList.contains('md-figure-img')) return;
+    const fig = img.closest<HTMLElement>('.md-figure');
+    if (!fig || fig.classList.contains('is-broken')) return;
+    fig.classList.add('is-broken');
+    const url = fig.dataset.imgSrc || img.getAttribute('src') || '';
+    const alt = img.getAttribute('alt') || '参考配图';
+    const frame = fig.querySelector('.md-figure-frame');
+    if (frame && url) {
+      frame.innerHTML = '';
+      const a = document.createElement('a');
+      a.className = 'md-figure-fallback';
+      a.href = url;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      const ico = document.createElement('span');
+      ico.className = 'md-fig-fb-ico';
+      ico.textContent = '🖼';
+      const txt = document.createElement('span');
+      txt.className = 'md-fig-fb-txt';
+      txt.textContent = `${alt}（站点限制直连预览，点击打开原图 ↗）`;
+      a.append(ico, txt);
+      frame.appendChild(a);
+    }
+  }, true);
+
   /* 消息操作（事件委托） */
   els.messages.addEventListener('click', async (e) => {
+    const svgCard = (e.target as Element).closest<HTMLElement>('.svg-card');
+    if (svgCard) {
+      const toggleSrc = (e.target as Element).closest<HTMLElement>('.svg-toggle-src');
+      if (toggleSrc) {
+        const pre = svgCard.querySelector<HTMLElement>('.svg-src-pre');
+        const stage = svgCard.querySelector<HTMLElement>('.svg-canvas');
+        if (pre && stage) {
+          const showingSrc = !pre.hidden;
+          pre.hidden = showingSrc;
+          stage.hidden = !showingSrc;
+          toggleSrc.classList.toggle('is-active', !showingSrc);
+        }
+        return;
+      }
+      const svgCopy = (e.target as Element).closest<HTMLElement>('.svg-copy');
+      if (svgCopy) {
+        const tpl = svgCard.querySelector<HTMLTemplateElement>('.svg-raw-tpl');
+        const rawSvg = tpl ? (tpl.content.textContent || '') : (svgCard.querySelector('.svg-canvas')?.innerHTML || '');
+        if (rawSvg) {
+          await nativeCopyText(rawSvg);
+          haptic('confirm');
+          toast('已复制 SVG 代码');
+        }
+        return;
+      }
+      const svgDl = (e.target as Element).closest<HTMLElement>('.svg-download');
+      if (svgDl) {
+        const tpl = svgCard.querySelector<HTMLTemplateElement>('.svg-raw-tpl');
+        const rawSvg = tpl ? (tpl.content.textContent || '') : (svgCard.querySelector('.svg-canvas')?.innerHTML || '');
+        if (rawSvg) {
+          if (inShell()) {
+            await nativeCopyText(rawSvg);
+            haptic('confirm');
+            toast('已复制 SVG 源码到剪贴板');
+          } else {
+            const blob = new Blob([rawSvg], { type: 'image/svg+xml;charset=utf-8' });
+            const u = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = u;
+            a.download = `kova-diagram-${Date.now()}.svg`;
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            setTimeout(() => URL.revokeObjectURL(u), 5000);
+            toast('已下载 SVG 图示');
+          }
+        }
+        return;
+      }
+      const svgZoom = (e.target as Element).closest<HTMLElement>('.svg-zoom');
+      if (svgZoom) {
+        const canvasHtml = svgCard.querySelector('.svg-canvas')?.innerHTML || '';
+        const cap = svgCard.querySelector('.md-fig-text')?.textContent || '';
+        if (canvasHtml) openLightbox({ svgHtml: canvasHtml, caption: cap });
+        return;
+      }
+    }
+
+    const mdFig = (e.target as Element).closest<HTMLElement>('.md-figure');
+    if (mdFig && !mdFig.classList.contains('is-broken')) {
+      const clickedZoom = !!(e.target as Element).closest('.md-fig-zoom') || (e.target as Element).classList?.contains('md-figure-img');
+      if (clickedZoom) {
+        const src = mdFig.dataset.imgSrc || mdFig.querySelector<HTMLImageElement>('.md-figure-img')?.src || '';
+        const cap = mdFig.querySelector('.md-fig-text')?.textContent || '';
+        if (src) openLightbox({ imgSrc: src, caption: cap, linkUrl: src });
+        return;
+      }
+    }
+
     const copyBtn = (e.target as Element).closest<HTMLElement>('.copy-code');
     if (copyBtn) {
       const code = copyBtn.closest('pre')?.querySelector('code')?.textContent || '';

@@ -32,6 +32,7 @@ import {
 import {
   ARTIFACT_HINT,
   GENUI_V2_ENABLED,
+  INLINE_VISUAL_HINT,
   WORKBENCH_ENABLED,
   SURFACE_HINT_BRIEF,
   SURFACE_HINT_HAS,
@@ -563,7 +564,10 @@ export async function handleChat(req: Req, res: Res, { pathname, method }: Route
     const memoryBlock = activeCp && hasMemoryContent(activeCp.memory)
       ? formatWorkingMemoryForPrompt(activeCp.memory)
       : '';
-    const messages: any[] = toApiMessages(session, cfg.systemPrompt, userNode.parentId || null, {
+    const effectiveSysPrompt = cfg.systemPrompt
+      ? `${cfg.systemPrompt}\n\n${INLINE_VISUAL_HINT}`
+      : INLINE_VISUAL_HINT;
+    const messages: any[] = toApiMessages(session, effectiveSysPrompt, userNode.parentId || null, {
       memoryBlock: memoryBlock || undefined,
       watermarkNodeId: activeCp?.watermarkNodeId || null,
       turnRecallEnvelopes: activeWindow.envelopeByUserNodeId,
