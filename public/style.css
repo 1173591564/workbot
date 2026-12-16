@@ -1357,14 +1357,16 @@ input[type="checkbox"]:checked::after { left: 17px; }
 }
 
 /* ---------- Toast ---------- */
+/* 全端统一放在顶栏正下方居中，绝不遮挡底部输入框、工具胶囊或弹窗底栏按钮 */
 .toast {
   position: fixed;
   left: 50%;
-  bottom: 26px;
-  transform: translateX(-50%) translateY(8px);
+  top: calc(60px + var(--safe-top, 0px));
+  bottom: auto;
+  transform: translateX(-50%) translateY(-8px);
   background: var(--text);
   color: var(--bg);
-  padding: 9px 15px;
+  padding: 9px 16px;
   border-radius: 12px;
   font-size: 12.5px;
   line-height: 1.45;
@@ -1373,7 +1375,7 @@ input[type="checkbox"]:checked::after { left: 17px; }
   transition: color .22s ease, background-color .22s ease, border-color .22s ease, opacity .22s ease, transform .22s ease;
   pointer-events: none;
   width: max-content;
-  max-width: min(380px, calc(100vw - 28px));
+  max-width: min(460px, calc(100vw - 32px));
   text-align: center;
   box-shadow: 0 8px 24px -8px rgba(0, 0, 0, .35);
 }
@@ -3890,13 +3892,10 @@ html[data-theme="dark"] .s-match-tag.is-rescue { color: #b2a3e8; }
   .ctx-meter { padding: 3px 8px; min-height: 24px; gap: 5px; }
   .ctx-meter-track { width: 24px; }
 
-  /* Toast：移动端挪到顶栏正下方，彻底告别遮挡输入栏/工具胶囊/弹窗底栏按钮 */
+  /* Toast：窄屏紧贴顶栏下方 56px 处（基础规则已全端置顶，这里仅微调间距） */
   .toast {
     top: calc(56px + var(--safe-top, 0px));
-    bottom: auto;
-    transform: translateX(-50%) translateY(-8px);
   }
-  .toast.show { transform: translateX(-50%) translateY(0); }
 
   /* 对话内压缩分割线：窄屏改紧凑卡片布局，允许自然换行绝不撑破视口 */
   .compact-divider {
