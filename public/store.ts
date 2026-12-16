@@ -32,6 +32,7 @@ export const hooks: {
   /** 会话列表刷新后重设「已看过」的基线（多设备提示用，见 session-watch.ts） */
   sessionBaseline: () => void;
   renderMessages: () => void;
+  renderWelcome: () => void;
 } = {
   applyAccurateCV: () => {},
   refreshSession: async () => {},
@@ -44,6 +45,7 @@ export const hooks: {
   surfaceExpanded: null,   // panel.js 装配：工作台展开/收回驱动面板开合
   sessionBaseline: () => {},
   renderMessages: () => {},
+  renderWelcome: () => {},
 };
 
 /** 纯 UI 瞬时状态（不进 localStorage） */
@@ -215,6 +217,8 @@ export const els = {
   keyDot: $('#keyDot'),
   toast: $('#toast'),
   btnThink: $('#btnThink'),
+  modeSwitch: $('#modeSwitch'),
+  btnChatMode: $('#btnChatMode'),
   btnDeep: $('#btnDeep'),
   btnScripts: $('#btnScripts'),
   btnBrowserPreview: $('#btnBrowserPreview'),

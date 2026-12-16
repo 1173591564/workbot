@@ -63,6 +63,7 @@ hooks.trackDeepRun = trackDeepRun;
 hooks.untrackDeepRun = untrackDeepRun;
 hooks.syncDeepUI = syncDeepUI;
 hooks.renderMessages = renderMessages;
+hooks.renderWelcome = renderWelcome;
 
 async function init() {
   initPanel();
@@ -478,15 +479,25 @@ function bindEvents() {
       () => {}
     );
   });
+  els.btnChatMode?.addEventListener('click', () => {
+    haptic('toggle');
+    if (state.deepLocked) {
+      toast('当前会话已进入任务模式，新建对话可切回对话模式');
+      return;
+    }
+    if (!state.deepMode) return;
+    state.deepMode = false;
+    syncDeepUI();
+  });
   els.btnDeep?.addEventListener('click', () => {
     haptic('toggle');
     if (state.deepLocked) {
-      toast('这个会话已经是深度任务线程，线性执行到底');
+      toast('当前会话已进入任务模式，新建对话可切回对话模式');
       return;
     }
-    state.deepMode = !state.deepMode;
+    if (state.deepMode) return;
+    state.deepMode = true;
     syncDeepUI();
-    if (state.deepMode) toast('深度任务模式：agent 在服务器端自主执行，分钟级，可锁屏等待');
   });
   els.btnBrowserPreview.addEventListener('click', () => {
     haptic('toggle');

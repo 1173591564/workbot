@@ -183,6 +183,14 @@
     </div>
 
     <div class="composer-wrap">
+      <div class="mode-switch-row" id="modeSwitchRow">
+        <div class="mode-switch" id="modeSwitch" role="group" aria-label="工作模式">
+          <button class="mode-seg is-active" id="btnChatMode" type="button" aria-pressed="true"
+                  title="对话模式：日常问答、联网查证与深度思考">对话</button>
+          <button class="mode-seg" id="btnDeep" type="button" aria-pressed="false"
+                  title="任务模式：交给 agent 在服务器端自主执行（写代码/跑命令/操作浏览器/生成工作台），分钟级，可锁屏等待">任务</button>
+        </div>
+      </div>
       <div class="attach-strip" id="attachStrip" hidden></div>
       <div class="composer" id="composer">
         <div class="attach-menu" id="attachMenu" hidden role="menu" aria-label="添加内容">
@@ -215,12 +223,6 @@
                  accept=".pdf,.doc,.docx,.ppt,.pptx,.png,.jpg,.jpeg,.webp,.gif,.bmp,.tiff,.txt,.md,.csv,.json,.xlsx,.xls,.epub,.mobi"
                  hidden>
           <div class="composer-pills" id="composerPills">
-            <button class="tool-pill mode-pill" id="btnDeep" type="button" aria-pressed="false" title="深度任务：交给 agent 在服务器端自主执行（写代码/跑命令/攒经验），分钟级，可锁屏等待">
-              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M14.5 6.5a4.2 4.2 0 0 0-5.6 5.3L3.5 17.2v3.3h3.3l5.4-5.4a4.2 4.2 0 0 0 5.3-5.6l-2.9 2.9-2.5-.6-.6-2.5z"/>
-              </svg>
-              <span>深度任务</span>
-            </button>
             <button class="tool-pill" id="btnBrowserPreview" type="button" aria-pressed="false"
                     title="为下一条深度任务附一张浏览器截图，只读、不录像" hidden>附浏览器截图</button>
             <button class="tool-pill" id="btnScripts" type="button" aria-pressed="true" hidden

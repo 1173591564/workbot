@@ -512,17 +512,32 @@ export function syncThinkBtn() {
   els.btnThink.title = `深度思考：${state.thinking ? '开启' : '关闭'}`;
 }
 
-/* 深度模式 UI: 开关态 + 互斥控件的显隐。
-   深度=agent 自主执行,思考/联网/附件这些快速模式的旋钮都不适用。 */
+/* 对话 / 任务双模式 UI：分段切换器状态 + 互斥控件显隐 + 欢迎页联动。
+   任务模式=agent 在服务端自主执行，思考/联网/附件这些快速对话旋钮均隐藏。 */
 export function syncDeepUI() {
   const on = state.deepLocked || state.deepMode;
+  document.body.classList.toggle('is-task-mode', on);
+  els.modeSwitch?.classList.toggle('is-task', on);
+  els.modeSwitch?.classList.toggle('is-locked', state.deepLocked);
+
+  els.btnChatMode?.setAttribute('aria-pressed', String(!on));
+  els.btnChatMode?.classList.toggle('is-active', !on);
+  els.btnChatMode?.classList.toggle('is-locked', state.deepLocked);
+  if (els.btnChatMode) {
+    els.btnChatMode.title = state.deepLocked
+      ? '当前会话已锁定为任务线程，新建对话可切回对话模式'
+      : '对话模式：日常问答、联网查证与深度思考';
+  }
+
   els.btnDeep?.setAttribute('aria-pressed', String(on));
+  els.btnDeep?.classList.toggle('is-active', on);
   if (els.btnDeep) {
     els.btnDeep.classList.toggle('locked', state.deepLocked);
     els.btnDeep.title = state.deepLocked
-      ? '这个会话已经是深度任务线程（线性执行，不可切回快速模式）'
-      : '深度任务：交给 agent 在服务器端自主执行（写代码/跑命令/攒经验），分钟级，可锁屏等待';
+      ? '当前会话已锁定为任务模式（线性执行，新建对话可切回对话模式）'
+      : '任务模式：交给 agent 在服务器端自主执行（写代码/跑命令/操作浏览器/生成工作台），分钟级，可锁屏等待';
   }
+
   for (const elx of [els.btnThink, els.btnSearch, els.btnAttach]) {
     if (elx) elx.hidden = on;
   }
@@ -533,7 +548,14 @@ export function syncDeepUI() {
   }
   if (els.btnBrowserPreview.hidden) els.btnBrowserPreview.setAttribute('aria-pressed', 'false');
   if (els.input) {
-    els.input.placeholder = on ? '描述一个复杂任务，agent 会自主执行到底…' : '给 Kova 发消息…';
+    els.input.placeholder = on ? '描述一个复杂任务，Kova 会在后台自主执行到底…' : '给 Kova 发消息…';
+  }
+
+  // 空会话停留在欢迎页时，切换对话 / 任务同步刷新欢迎语与专属建议卡片
+  const welcome = els.messages?.querySelector<HTMLElement>('.welcome');
+  if (welcome && !state.messages.length) {
+    const prevMode = welcome.dataset.mode === 'task';
+    if (prevMode !== on) renderWelcome();
   }
 }
 

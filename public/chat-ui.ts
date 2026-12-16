@@ -324,24 +324,43 @@ export function renderWelcome() {
   els.usageText.textContent = '';
   els.messages.innerHTML = '';
 
+  const isTask = !!(state.deepLocked || state.deepMode);
   const wrap = el('div', 'welcome');
-  wrap.innerHTML = `
+  wrap.dataset.mode = isTask ? 'task' : 'chat';
+  wrap.innerHTML = isTask
+    ? `
+    <div class="welcome-mark"><img src="/icon-192.png" alt="Kova" width="48" height="48"></div>
+    <h1>需要我为你完成什么任务？</h1>
+    <p class="welcome-sub">调研对比、写代码跑验证、操作浏览器或构建交互工作台，后台自主执行到底。</p>
+    <div class="suggests"></div>`
+    : `
     <div class="welcome-mark"><img src="/icon-192.png" alt="Kova" width="48" height="48"></div>
     <h1>今天想聊点什么？</h1>
     <p class="welcome-sub">问问题、查资料、读文档，或让它帮你写代码。${state.config?.webSearch ? '需要最新消息时会自动联网。' : ''}</p>
     <div class="suggests"></div>`;
 
-  const suggests = [
-    ['news', '查一下最新消息', '今天科技圈有什么值得关注的新闻？帮我汇总一下', '汇总今日要闻并附来源'],
-    ['book', '解释一个概念', '用打比方的方式解释什么是「向量数据库」', '用打比方的方式讲清抽象概念'],
-    ['code', '写点代码', '用 Node.js 写一个带重试和超时的 fetch 封装', '写出可以直接用的实现'],
-    ['link', '读一篇网页', '帮我总结 https://nodejs.org/en/blog 最近一篇文章的要点', '丢个链接，提炼重点'],
-  ];
+  const suggests = isTask
+    ? [
+        ['research', '深度调研对比', '帮我调研并对比目前主流的 3 款开源向量数据库（性能、部署复杂度、内存占用），整理成可筛选对比看板', '多源查证，沉淀结构化结论'],
+        ['script', '写脚本跑验证', '帮我写一个 Python 蒙特卡洛模拟脚本并实际运行验证结果，给出误差分析', '真机执行代码并核验输出'],
+        ['board', '搭一个交互看板', '帮我设计一个 5 天云南自由行预算与行程交互看板，支持按人数与酒店档次实时试算', '自动生成可操作交互工作台'],
+        ['plan', '拆解复杂方案', '帮我把一个个人知识库升级方案拆解成可执行里程碑、风险清单与验收标准', '分步推进，支持后台长时执行'],
+      ]
+    : [
+        ['news', '查一下最新消息', '今天科技圈有什么值得关注的新闻？帮我汇总一下', '汇总今日要闻并附来源'],
+        ['book', '解释一个概念', '用打比方的方式解释什么是「向量数据库」', '用打比方的方式讲清抽象概念'],
+        ['code', '写点代码', '用 Node.js 写一个带重试和超时的 fetch 封装', '写出可以直接用的实现'],
+        ['link', '读一篇网页', '帮我总结 https://nodejs.org/en/blog 最近一篇文章的要点', '丢个链接，提炼重点'],
+      ];
   const icons = {
     news: '<circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.5 2.3 3.8 5.2 3.8 8.5s-1.3 6.2-3.8 8.5c-2.5-2.3-3.8-5.2-3.8-8.5S9.5 5.8 12 3.5Z"/>',
     book: '<path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v15H6.5A2.5 2.5 0 0 0 4 20.5Z"/><path d="M4 5.5v15M8 7h8M8 11h6"/>',
     code: '<path d="m8 7-5 5 5 5M16 7l5 5-5 5M13 4l-2 16"/>',
     link: '<path d="M10 13.5a3.6 3.6 0 0 0 5.1 0l2.2-2.2a3.6 3.6 0 0 0-5.1-5.1L11 7.4"/><path d="M14 10.5a3.6 3.6 0 0 0-5.1 0L6.7 12.7a3.6 3.6 0 0 0 5.1 5.1l1.2-1.2"/>',
+    research: '<circle cx="11" cy="11" r="6.5"/><path d="m16 16 4 4M11 8v6M8 11h6"/>',
+    script: '<rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="m8 10 3 2.5L8 15M13 15h3"/>',
+    board: '<rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M3 9.5h18M9.5 9.5V20"/>',
+    plan: '<path d="M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01"/>',
   };
   const box = wrap.querySelector('.suggests');
   for (const [icon, title, text, desc] of suggests) {
